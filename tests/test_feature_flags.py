@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from PyQt5.QtWidgets import QMessageBox
@@ -29,7 +30,7 @@ from ui.platform.feature_flags import (
     PATCH_WRITE_EXPERIMENTAL,
     patch_write_enabled,
 )
-from ui.platform.project_controller import ProjectControllerMixin
+from ui.controllers.project_controller import ProjectControllerMixin
 from ui.patch_preview import ProjectPreviewDialog
 
 _app = qapp()
@@ -66,10 +67,21 @@ def _preview():
         kind="file",
         rollback_paths=(source,),
     )
-    return ProjectPatchPreview(project=project, items=(item,))
+    return ProjectPatchPreview(
+        project=project,
+        items=(item,),
+        revision_token="TOKEN",
+    )
 
 
 class FeatureFlagTest(unittest.TestCase):
+    def _cleanup_dialog(self, dialog):
+        try:
+            dialog.force_close()
+        except RuntimeError:
+            pass
+        _app.processEvents()
+
     def test_patch_write_flag_is_enabled_after_release_gate(self):
         self.assertTrue(PATCH_WRITE_EXPERIMENTAL)
         self.assertTrue(patch_write_enabled())
@@ -87,6 +99,7 @@ class FeatureFlagTest(unittest.TestCase):
             _preview(),
             on_write=calls.append,
         )
+        self.addCleanup(self._cleanup_dialog, dialog)
 
         self.assertFalse(dialog._write_enabled)
         self.assertFalse(dialog.write_button.isEnabled())
@@ -100,6 +113,7 @@ class FeatureFlagTest(unittest.TestCase):
             on_write=calls.append,
             write_enabled=False,
         )
+        self.addCleanup(self._cleanup_dialog, dialog)
 
         self.assertFalse(dialog.write_button.isEnabled())
         dialog._write()
@@ -112,6 +126,7 @@ class FeatureFlagTest(unittest.TestCase):
             on_write=calls.append,
             write_enabled=True,
         )
+        self.addCleanup(self._cleanup_dialog, dialog)
 
         dialog._write()
         self.assertEqual(len(calls), 1)
@@ -124,6 +139,7 @@ class FeatureFlagTest(unittest.TestCase):
             on_cancel=lambda: cancelled.append(True),
             write_enabled=True,
         )
+        self.addCleanup(self._cleanup_dialog, dialog)
 
         dialog._write()
         self.assertTrue(dialog._writing)
@@ -144,6 +160,7 @@ class FeatureFlagTest(unittest.TestCase):
             on_write=calls.append,
             write_enabled=True,
         )
+        self.addCleanup(self._cleanup_dialog, dialog)
 
         self.assertFalse(dialog.write_button.isEnabled())
         dialog._write()
@@ -169,6 +186,7 @@ class FeatureFlagTest(unittest.TestCase):
             on_write=calls.append,
             write_enabled=True,
         )
+        self.addCleanup(self._cleanup_dialog, dialog)
 
         self.assertFalse(dialog.write_button.isEnabled())
         dialog._write()
@@ -182,9 +200,21 @@ class _Controller(ProjectControllerMixin):
         self.window = None
         self._forest = None
         self.project = None
+        self._patch_preview_stale = False
+        self._patch_preview_token = "TOKEN"
+        self._patch_preview_dialog = None
+        self._patch_preview_theme_sub = None
+        self.events = SimpleNamespace(
+            subscribe=lambda *_args, **_kwargs: SimpleNamespace(
+                unsubscribe=lambda: None,
+            ),
+        )
 
     def show_error(self, message):
         self.errors.append(message)
+
+    def open_window(self, _spec, _widget, owner=None):
+        return True
 
 
 def _risky_preview(project):
@@ -224,7 +254,11 @@ def _risky_preview(project):
         generated=generated,
         kind="file",
     )
-    return ProjectPatchPreview(project=project, items=(item,))
+    return ProjectPatchPreview(
+        project=project,
+        items=(item,),
+        revision_token="TOKEN",
+    )
 
 
 class ProjectControllerWriteGateTest(unittest.TestCase):
@@ -233,10 +267,10 @@ class ProjectControllerWriteGateTest(unittest.TestCase):
         controller.window = None
 
         with patch(
-            "ui.platform.project_controller.patch_write_enabled",
+            "ui.controllers.project_controller.patch_write_enabled",
             return_value=True,
         ), patch(
-            "ui.platform.project_controller.ProjectPreviewDialog",
+            "ui.controllers.project_controller.ProjectPreviewDialog",
         ) as dialog_cls:
             controller._show_preview_dialog(_preview())
 
@@ -247,7 +281,7 @@ class ProjectControllerWriteGateTest(unittest.TestCase):
         controller = _Controller(services)
 
         with patch(
-            "ui.platform.project_controller.patch_write_enabled",
+            "ui.controllers.project_controller.patch_write_enabled",
             return_value=False,
         ):
             result = controller.write_preview(None)
@@ -268,16 +302,16 @@ class ProjectControllerWriteGateTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as d:
             with patch(
-                "ui.platform.project_controller.patch_write_enabled",
+                "ui.controllers.project_controller.patch_write_enabled",
                 return_value=True,
             ), patch(
-                "ui.platform.project_controller.QFileDialog.getExistingDirectory",
+                "ui.controllers.project_controller.QFileDialog.getExistingDirectory",
                 return_value=d,
             ), patch(
-                "ui.platform.project_controller.QMessageBox.question",
+                "ui.controllers.project_controller.QMessageBox.question",
                 return_value=QMessageBox.No,
             ), patch(
-                "ui.platform.project_controller.write_preview_use_case",
+                "ui.controllers.project_controller.write_preview_use_case",
             ) as use_case:
                 result = controller.write_preview(preview)
 

@@ -13,6 +13,7 @@ from sdk.features.items.models import (
     ItemCreationPlan,
     ItemEntry,
     ItemIcon,
+    ItemTextEditPlan,
     TextureRegion,
 )
 
@@ -128,6 +129,34 @@ class ItemCatalogApi(Protocol):
 
     def creation_paths(self, scan_dir, project_name):
         """Пути файлов проекта для нового предмета."""
+
+    def item_text_edit_path(
+        self,
+        entry: ItemEntry,
+        field: str,
+        project_name: str,
+        scan_dir,
+    ) -> Optional[Path]:
+        """Путь project-XML для правки имени/описания предмета.
+
+        ``field`` — ``name`` или ``description``. Возвращает ``None``,
+        если у предмета нет ключа локализации.
+        """
+
+    def plan_item_text_edit(
+        self,
+        entry: ItemEntry,
+        field: str,
+        value: str,
+        project_name: str,
+        xml_path: Path,
+        xml_text: str,
+    ) -> ItemTextEditPlan:
+        """Спланировать правку текста существующего предмета.
+
+        Возвращает готовый текст project-XML и правки полей LTX. Запись
+        в проект выполняет вызывающая сторона через ``ctx.documents``.
+        """
 
     def parent_fields(self, catalog, parent):
         """Поля родительской секции/предмета для новой секции."""

@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import threading
 from collections import OrderedDict
@@ -86,6 +87,7 @@ class PreviewSnapshot:
     drafts: Tuple[ProjectDraft, ...]
     resolved_drafts: Tuple[ProjectResolvedDraft, ...]
     assets: Tuple[ProjectAssetDraft, ...]
+    content_revision: int = 0
 
     @classmethod
     def capture(
@@ -95,6 +97,7 @@ class PreviewSnapshot:
         save_mode,
         xml_patch_mode,
         module_settings,
+        content_revision=0,
     ) -> "PreviewSnapshot":
         """Снять снимок. Вызывающий держит блокировку состояния проекта."""
         drafts = tuple(
@@ -169,7 +172,81 @@ class PreviewSnapshot:
             drafts=drafts,
             resolved_drafts=resolved_drafts,
             assets=assets,
+            content_revision=int(content_revision or 0),
         )
+
+    def revision_token(self, snapshot_id="") -> str:
+        """Подпись состояния проекта и снимка VFS для этого предпросмотра.
+
+        В токен входит содержимое, а не только ревизии: автосохранение
+        может увеличить ревизию, не меняя патч. Одинаковое содержимое даёт
+        одинаковый токен, а любая правка проекта или смена снимка — новый.
+        """
+        digest = hashlib.sha1()
+
+        def add(value):
+            digest.update(str(value).encode("utf-8", "replace"))
+            digest.update(b"\0")
+
+        def add_json(value):
+            try:
+                text = json.dumps(
+                    value,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    default=repr,
+                )
+            except (TypeError, ValueError):
+                text = repr(value)
+            add(text)
+
+        def add_text(text):
+            digest.update(
+                hashlib.sha1(
+                    str(text or "").encode("utf-8", "replace")
+                ).digest()
+            )
+            digest.update(b"\1")
+
+        add("ace-preview-token-v2")
+        add(self.project_id)
+        add(self.project_name)
+        add(self.save_mode)
+        add(self.xml_patch_mode)
+        add(str(snapshot_id or ""))
+        add(int(self.content_revision))
+        for key, value in sorted(
+            self.module_settings.items(),
+            key=lambda item: str(item[0]),
+        ):
+            add(str(key))
+            add_json(value)
+        for draft in self.drafts:
+            add(path_key(draft.path))
+            add(bool(draft.is_new))
+            add_text(draft.original_text)
+            add_text(draft.current_text)
+        for draft in self.resolved_drafts:
+            add(path_key(draft.root_path))
+            add(str(draft.tab_id))
+            add_text(draft.original_text)
+            add_text(draft.current_text)
+            for source in draft.line_sources or ():
+                if source is None:
+                    add("none")
+                    continue
+                for attr in ("kind", "display", "path", "line", "open_raw"):
+                    value = getattr(source, attr, None)
+                    add_json(
+                        str(value) if isinstance(value, Path) else value
+                    )
+        for draft in self.assets:
+            add(path_key(draft.path))
+            add(bool(draft.is_new))
+            add(str(draft.original_sha1))
+            add(str(draft.current_sha1))
+        return digest.hexdigest()
 
 
 class ProjectPreviewBuilder:
@@ -357,20 +434,29 @@ class ProjectPreviewBuilder:
         """Собрать предпросмотр по снимку в выбранном режиме проекта."""
         mode = normalize_save_mode(snapshot.save_mode or "root")
         if mode == "root":
-            return self._build_preview_root(
+            preview = self._build_preview_root(
                 patch,
                 forest,
                 snapshot,
                 mode,
                 log=log,
             )
-        return self._build_preview_per_file(
-            patch,
-            forest,
-            snapshot,
-            mode,
-            log=log,
+        else:
+            preview = self._build_preview_per_file(
+                patch,
+                forest,
+                snapshot,
+                mode,
+                log=log,
+            )
+        result = replace(
+            preview,
+            revision_token=snapshot.revision_token(
+                str(getattr(forest, "cache_id", "") or "")
+            ),
+            content_revision=snapshot.content_revision,
         )
+        return replace(result, view_cache=result.view)
 
     @staticmethod
     def _preview_draft_items(add_item, *args, **kwargs):
@@ -1244,3 +1330,49 @@ class ProjectPreviewBuilder:
         return ProjectPatchPreview(project=base.project, items=tuple(items))
 
     # -------------------------------------------------- служебное
+
+
+def verify_preview_roundtrip(preview, verifier, log=None):
+    """Полный round-trip по элементам предпросмотра.
+
+    Возвращает список ``(item, report)``: UI передаёт его обратно в
+    :func:`apply_roundtrip_reports`, не читая ``generated``/``roundtrip``.
+    """
+    reports = []
+    for item in preview.items:
+        report = None
+        if item.is_patch and item.generated is not None:
+            if log:
+                log("Патч: полная проверка — %s" % item.title)
+            report = verifier.verify_report(item.generated)
+        reports.append((item, report))
+    return reports
+
+
+def apply_roundtrip_reports(preview, reports):
+    """Приложить отчёты полной проверки к элементам предпросмотра."""
+    reports = list(reports or ())
+    items = tuple(
+        replace(
+            item,
+            roundtrip=(
+                reports[index][1]
+                if index < len(reports)
+                else None
+            ),
+        )
+        for index, item in enumerate(preview.items)
+    )
+    return replace(preview, items=items, view_cache=None)
+
+
+def preview_risk_keys(preview, patch_commit):
+    """Ключи опасных изменений включённых элементов предпросмотра."""
+    risks = []
+    for item in preview.items:
+        if not item.is_patch or item.excluded or not item.ok:
+            continue
+        if item.plan is None:
+            continue
+        risks.extend(patch_commit.risk_keys(item.plan))
+    return tuple(dict.fromkeys(risks))

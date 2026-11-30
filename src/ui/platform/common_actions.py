@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from sdk.contracts.events import PLATFORM_OWNER
+
 
 class CommonActions:
     def __init__(self, api, services, tasks):
@@ -51,6 +53,7 @@ class CommonActions:
             on_log=self.api.log,
             operation_key="platform.assemble:%s" % self.api.paths.key(path),
             title="Сборка: %s" % path.name,
+            owner=PLATFORM_OWNER,
         )
 
     def _on_assemble_done(self, out, err):

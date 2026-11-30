@@ -7,7 +7,12 @@ from tests.support import SRC  # noqa: F401
 
 from tests.qt_support import qapp
 from ui.operation_center import OperationCenter
-from ui.operations import DONE, RUNNING, OperationRegistry, OperationSnapshot
+from ui.platform.operations import (
+    DONE,
+    RUNNING,
+    OperationRegistry,
+    OperationSnapshot,
+)
 from ui.platform.theme import theme_service
 
 

@@ -293,8 +293,12 @@ class LtxLexer(QsciLexerCustom):
                 raw = bytes(editor.bytes(start, chunk_end))
 
         if raw.endswith(b"\x00"):
+            # QScintilla.bytes(start, end) возвращает диапазон [start, end)
+            # плюс завершающий NUL. Убираем только NUL: chunk_end уже
+            # указывает на конец диапазона. Уменьшать его нельзя — на
+            # последнем байте это оставляло _next тем же и крутило
+            # таймер покраски бесконечно.
             raw = raw[:-1]
-            chunk_end = max(start, chunk_end - 1)
 
         text = raw.decode("utf-8", errors="replace")
         if not text:

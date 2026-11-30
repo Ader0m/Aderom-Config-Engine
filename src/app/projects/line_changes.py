@@ -11,9 +11,21 @@
 from __future__ import annotations
 
 import difflib
-from typing import Iterable, Optional, Tuple
+import time
+from typing import Optional
+
+from .change_ranges import line_numbers_to_ranges
 
 LINE_CHANGE_MAP_VERSION = 1
+
+# Карта строк — украшение UI, а не источник истины. Очень большие
+# тексты не должны надолго занимать GIL фонового потока: для них карта
+# не строится, а редактор остаётся с инкрементальными метками.
+_MAX_DIFF_CHARS = 16 * 1024 * 1024
+_MAX_DIFF_MIDDLE_LINES = 20_000
+
+# Как часто отдавать GIL во время линейного прохода по строкам.
+_YIELD_EVERY = 4096
 
 
 def _split_lines(text) -> list:
@@ -37,6 +49,11 @@ def changed_line_numbers(
     new_text = str(current_text or "")
     if old_text == new_text:
         return set()
+    if (
+        max_lines is None
+        and len(old_text) + len(new_text) > _MAX_DIFF_CHARS
+    ):
+        return None
     if max_lines is not None and (
         max(old_text.count("\n"), new_text.count("\n")) + 1 > max_lines
     ):
@@ -49,6 +66,8 @@ def changed_line_numbers(
     prefix = 0
     while prefix < limit and old_lines[prefix] == new_lines[prefix]:
         prefix += 1
+        if prefix % _YIELD_EVERY == 0:
+            time.sleep(0)
 
     suffix = 0
     max_suffix = limit - prefix
@@ -57,14 +76,17 @@ def changed_line_numbers(
         and old_lines[-1 - suffix] == new_lines[-1 - suffix]
     ):
         suffix += 1
+        if suffix % _YIELD_EVERY == 0:
+            time.sleep(0)
 
     old_end = len(old_lines) - suffix if suffix else len(old_lines)
     new_end = len(new_lines) - suffix if suffix else len(new_lines)
     middle_old = old_lines[prefix:old_end]
     middle_new = new_lines[prefix:new_end]
-    if max_middle is not None and (
-        max(len(middle_old), len(middle_new)) > max_middle
-    ):
+    middle_limit = (
+        _MAX_DIFF_MIDDLE_LINES if max_middle is None else max_middle
+    )
+    if max(len(middle_old), len(middle_new)) > middle_limit:
         return None
 
     changed = set()
@@ -86,25 +108,6 @@ def changed_line_numbers(
             continue
         changed.update(range(prefix + j1, prefix + j2))
     return changed
-
-
-def line_numbers_to_ranges(
-    lines: Iterable[int],
-) -> Tuple[Tuple[int, int], ...]:
-    """Схлопнуть номера строк в полуинтервалы без пересечений."""
-    values = sorted({int(line) for line in lines or () if int(line) >= 0})
-    if not values:
-        return ()
-    ranges = []
-    start = previous = values[0]
-    for line in values[1:]:
-        if line == previous + 1:
-            previous = line
-            continue
-        ranges.append((start, previous + 1))
-        start = previous = line
-    ranges.append((start, previous + 1))
-    return tuple(ranges)
 
 
 def changed_line_ranges(
@@ -164,24 +167,10 @@ def deserialize_change_map(value, revision):
     return tuple(result)
 
 
-def expand_change_ranges(ranges, line_count=None) -> set:
-    """Развернуть диапазоны в номера строк для Scintilla-маркеров."""
-    lines = set()
-    for start, end in ranges or ():
-        for line in range(int(start), int(end)):
-            if line_count is not None and line >= int(line_count):
-                break
-            if line >= 0:
-                lines.add(line)
-    return lines
-
-
 __all__ = [
     "LINE_CHANGE_MAP_VERSION",
     "changed_line_numbers",
     "changed_line_ranges",
     "deserialize_change_map",
-    "expand_change_ranges",
-    "line_numbers_to_ranges",
     "serialize_change_map",
 ]

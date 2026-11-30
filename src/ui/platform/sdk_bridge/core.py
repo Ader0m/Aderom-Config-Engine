@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import threading
 import weakref
+from pathlib import Path
 
 from sdk.contracts.forest import forest_ref, unwrap_forest
 from sdk.contracts.models import (

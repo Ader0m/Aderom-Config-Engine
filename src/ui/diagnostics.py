@@ -1,5 +1,11 @@
 # -*- coding: utf-8 -*-
-"""Окно диагностики с плавным затуханием новых строк."""
+"""Окно диагностики с плавным затуханием новых строк.
+
+Подсветка рисуется через ``QTextEdit.ExtraSelection``, а не через
+изменение формата документа. Перекраска каждого блока через
+``QTextCursor.mergeCharFormat`` в видимом журнале стоила миллисекунды на
+строку и блокировала UI; extra selections — только слой отрисовки.
+"""
 
 import time
 
@@ -14,19 +20,24 @@ except ImportError:  # запуск как пакета
 
 
 class DiagnosticsLog(QTextEdit):
-    """QTextEdit, где каждая новая строка гаснет из accent_amber в text."""
+    """QTextEdit, где новые строки плавно гаснут из accent_amber в text."""
 
     FADE_SECONDS = 5.0
-    TICK_MS = 100
+    TICK_MS = 250
+    MAX_BLOCKS = 5000
+    # Больше не нужно: extra selections дешёвые. Лимит защищает только
+    # от гигантских stack trace в одном сообщении.
+    MAX_HIGHLIGHTS = 256
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setReadOnly(True)
+        self.document().setMaximumBlockCount(self.MAX_BLOCKS)
 
         palette = theme_service().palette
         self._amber = QColor(palette.accent_amber)
         self._base = QColor(palette.text)
-        self._fades = []  # [{"block": int, "start": monotonic}]
+        self._highlights = []  # [{"block": int, "start": monotonic}]
         self._status_blocks = {}  # key -> block number
 
         self._timer = QTimer(self)
@@ -38,20 +49,20 @@ class DiagnosticsLog(QTextEdit):
         palette = theme_service().palette
         self._amber = QColor(palette.accent_amber)
         self._base = QColor(palette.text)
-        self.update()
+        self._refresh_highlights()
+
     def append_message(self, message):
         lines = self._split_lines(message)
-        self._insert_lines(lines, self._amber)
+        blocks = self._insert_lines(lines)
+        self._start_highlights(blocks)
         self.ensureCursorVisible()
-
-        if self._fades and not self._timer.isActive():
-            self._timer.start()
 
     def set_lines(self, lines):
         """Заменить содержимое пачкой строк без анимации затухания."""
         self._timer.stop()
-        self._fades = []
+        self._highlights = []
         self._status_blocks = {}
+        self.setExtraSelections([])
         self.clear()
         text = "\n".join(str(line) for line in (lines or ()))
         if not text:
@@ -82,32 +93,23 @@ class DiagnosticsLog(QTextEdit):
 
         if block is None or not block.isValid():
             self._status_blocks.pop(key, None)
-            blocks = self._insert_lines([text], self._amber)
+            blocks = self._insert_lines([text])
             if blocks:
                 self._status_blocks[key] = blocks[-1]
+                self._start_highlights(blocks[-1:])
                 self.ensureCursorVisible()
-        else:
-            cursor = QTextCursor(block)
-            cursor.movePosition(QTextCursor.StartOfBlock)
-            cursor.movePosition(
-                QTextCursor.EndOfBlock,
-                QTextCursor.KeepAnchor,
-            )
-            fmt = QTextCharFormat()
-            fmt.setForeground(self._amber)
-            cursor.insertText(text, fmt)
+            return
 
-            self._fades = [
-                item for item in self._fades
-                if item["block"] != block_number
-            ]
-            self._fades.append({
-                "block": block_number,
-                "start": time.monotonic(),
-            })
-
-        if self._fades and not self._timer.isActive():
-            self._timer.start()
+        cursor = QTextCursor(block)
+        cursor.movePosition(QTextCursor.StartOfBlock)
+        cursor.movePosition(
+            QTextCursor.EndOfBlock,
+            QTextCursor.KeepAnchor,
+        )
+        fmt = QTextCharFormat()
+        fmt.setForeground(self._base)
+        cursor.insertText(text, fmt)
+        self._start_highlights([block_number])
 
     def append(self, message):
         """Совместимость с QTextEdit.append."""
@@ -120,65 +122,101 @@ class DiagnosticsLog(QTextEdit):
         lines = text.split("\n")
         return lines or [""]
 
-    def _insert_lines(self, lines, color):
-        now = time.monotonic()
+    def _insert_lines(self, lines):
         blocks = []
+        document = self.document()
+        before = document.blockCount()
+        old_highlights = self._highlights
+        old_status = self._status_blocks
+        self._highlights = []
+        self._status_blocks = {}
 
         cursor = self.textCursor()
         cursor.movePosition(QTextCursor.End)
 
         for line in lines:
-            if not self.document().isEmpty():
+            if not document.isEmpty():
                 cursor.insertBlock()
 
             fmt = QTextCharFormat()
-            fmt.setForeground(color)
+            fmt.setForeground(self._base)
             cursor.insertText(line, fmt)
+            blocks.append(cursor.block().blockNumber())
 
-            block = cursor.block()
-            blocks.append(block.blockNumber())
-            self._fades.append({
-                "block": block.blockNumber(),
-                "start": now,
-            })
+        after = document.blockCount()
+        inserted = len(lines) - 1 if before == 0 else len(lines)
+        trimmed = max(0, before + inserted - after)
+        for item in old_highlights:
+            block_number = item["block"] - trimmed
+            if block_number >= 0:
+                self._highlights.append({
+                    "block": block_number,
+                    "start": item["start"],
+                })
+        for key, block_number in old_status.items():
+            block_number -= trimmed
+            if block_number >= 0:
+                self._status_blocks[key] = block_number
 
         self.setTextCursor(cursor)
         return blocks
 
-    # -------------------------------------------------- затухание
+    # -------------------------------------------------- подсветка
+    def _start_highlights(self, blocks):
+        wanted = {int(block) for block in blocks or ()}
+        self._highlights = [
+            item for item in self._highlights
+            if item["block"] not in wanted
+        ]
+        now = time.monotonic()
+        for block_number in blocks or ():
+            self._highlights.append({
+                "block": int(block_number),
+                "start": now,
+            })
+        if len(self._highlights) > self.MAX_HIGHLIGHTS:
+            self._highlights = self._highlights[-self.MAX_HIGHLIGHTS:]
+        self._refresh_highlights()
+        if self._highlights and not self._timer.isActive():
+            self._timer.start()
+
     def _on_tick(self):
+        self._refresh_highlights()
+
+    def _refresh_highlights(self):
         now = time.monotonic()
         remaining = []
+        selections = []
+        document = self.document()
 
-        for item in self._fades:
+        for item in self._highlights:
             elapsed = now - item["start"]
             if elapsed >= self.FADE_SECONDS:
-                self._apply_color(item["block"], self._base)
+                continue
+
+            block = document.findBlockByNumber(item["block"])
+            if not block.isValid():
                 continue
 
             ratio = max(0.0, min(1.0, elapsed / self.FADE_SECONDS))
-            self._apply_color(
-                item["block"],
-                self._blend(self._amber, self._base, ratio),
+            cursor = QTextCursor(block)
+            cursor.movePosition(QTextCursor.StartOfBlock)
+            cursor.movePosition(
+                QTextCursor.EndOfBlock,
+                QTextCursor.KeepAnchor,
             )
+            selection = QTextEdit.ExtraSelection()
+            selection.cursor = cursor
+            selection.format.setForeground(
+                self._blend(self._amber, self._base, ratio)
+            )
+            selections.append(selection)
             remaining.append(item)
 
-        self._fades = remaining
-        if not self._fades:
+        self._highlights = remaining
+        self.setExtraSelections(selections)
+        if not remaining:
             self._timer.stop()
-
-    def _apply_color(self, block_number, color):
-        block = self.document().findBlockByNumber(block_number)
-        if not block.isValid():
-            return
-
-        cursor = QTextCursor(self.document())
-        cursor.setPosition(block.position())
-        cursor.movePosition(QTextCursor.EndOfBlock, QTextCursor.KeepAnchor)
-
-        fmt = QTextCharFormat()
-        fmt.setForeground(color)
-        cursor.mergeCharFormat(fmt)
 
     @staticmethod
     def _blend(start, end, ratio):

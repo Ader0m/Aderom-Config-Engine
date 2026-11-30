@@ -287,6 +287,21 @@ class BuiltinModuleManifestTest(unittest.TestCase):
         self.assertEqual(manifests["item_browser"].requires, ())
         self.assertEqual(manifests["item_browser"].optional_requires, ())
 
+        from modules.item_browser.module import ItemBrowserModule
+
+        versions = {
+            item.name: item.version
+            for item in manifests["item_browser"].provides
+        }
+        self.assertEqual(
+            versions["items.catalog"],
+            ItemBrowserModule.ITEMS_CATALOG_VERSION,
+        )
+        self.assertEqual(
+            versions["item.section.dragdrop"],
+            ItemBrowserModule.ITEM_SECTION_DRAGDROP_VERSION,
+        )
+
     def test_base_does_not_own_item_viewer(self):
         source = (SRC / "modules" / "base" / "module.py").read_text(
             encoding="utf-8"

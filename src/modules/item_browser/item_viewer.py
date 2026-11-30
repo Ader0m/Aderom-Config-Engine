@@ -109,6 +109,16 @@ _PENDING_FETCH = object()
 
 log = logging.getLogger(__name__)
 
+_RESOLVED_TITLE_PREFIX = "[Res]"
+
+
+def _document_display_title(title):
+    """Имя исходного файла без визуального тега resolved-вкладки."""
+    text = str(title or "").strip()
+    if text.startswith(_RESOLVED_TITLE_PREFIX):
+        return text[len(_RESOLVED_TITLE_PREFIX):].lstrip()
+    return text
+
 
 class KindListWidget(QListWidget):
     """Список kind, который не сбрасывает выбор по клику в пустоте."""
@@ -1831,13 +1841,13 @@ class ItemViewerFeature:
 
         field = str(field).lower()
         if field == "name":
-            source = getattr(entry, "name_source", None)
+            source = entry.name_source
             label = "названия"
         else:
-            source = getattr(entry, "description_source", None)
+            source = entry.description_source
             label = "описания"
 
-        if source is None or getattr(source, "path", None) is None:
+        if source is None or source.path is None:
             self.ctx.ui.show_error(
                 "Не найден ключ локализации для %s секции [%s]."
                 % (label, section)
@@ -1845,7 +1855,7 @@ class ItemViewerFeature:
             return False
 
         path = Path(source.path)
-        key = str(getattr(source, "key", "") or "")
+        key = str(source.key or "")
         if not key:
             self.ctx.ui.show_error(
                 "У строки локализации отсутствует id."
@@ -1854,18 +1864,13 @@ class ItemViewerFeature:
 
         reader = self.ctx.documents.read_project_text
         editor = self.ctx.items.edit_localization_text
-        if not callable(reader) or not callable(editor):
-            self.ctx.ui.show_error(
-                "Платформа не предоставляет доступ к черновикам XML."
-            )
-            return False
 
-        context = self._project_localization_context(path)
+        context = self._item_text_edit_context()
         if (
             context is not None
             and not self._is_project_owned_localization(path)
         ):
-            return self._save_item_text_retarget(
+            return self._save_item_text_plan(
                 tab_id,
                 section,
                 field,
@@ -1901,13 +1906,8 @@ class ItemViewerFeature:
             updated,
         )
 
-    def _project_localization_context(self, source_path):
-        """Параметры проектного XML для текста предмета.
-
-        Возвращает ``(project_name, scan_dir, xml_path)`` или ``None``,
-        если проектная сессия недоступна. ``None`` означает прежнюю
-        правку исходного XML: без сессии новый ключ некуда записать.
-        """
+    def _item_text_edit_context(self):
+        """Проект и каталог конфигов для правки текста предмета."""
         if self.session is None:
             return None
 
@@ -1922,31 +1922,7 @@ class ItemViewerFeature:
         scan_dir = self.ctx.services.forest_scan_dir(forest)
         if scan_dir is None:
             return None
-
-        _item_path, project_xml = self.ctx.items.creation_paths(
-            scan_dir,
-            project_name,
-        )
-        if project_xml is None:
-            return None
-
-        # Язык берём из исходной строки, а имя файла — из правил проекта.
-        # Новый XML кладём в корень языка, иначе загрузчик локализации не
-        # увидит файл, если исходник был include-фрагментом в подпапке.
-        text_dir = self._project_text_dir(source_path)
-        xml_path = self._unique_project_xml_path(
-            text_dir / Path(project_xml).name
-        )
-        return project_name, Path(scan_dir), xml_path
-
-    @staticmethod
-    def _project_text_dir(source_path):
-        """Каталог ``text/<lang>`` для нового файла локализации."""
-        parts = Path(source_path).parts
-        for index in range(len(parts) - 2, -1, -1):
-            if parts[index].lower() == "text":
-                return Path(*parts[: index + 2])
-        return Path(source_path).parent
+        return project_name, Path(scan_dir)
 
     def _is_project_owned_localization(self, path):
         """Создан ли XML-файл самим проектом, а не взят из VFS."""
@@ -1957,33 +1933,7 @@ class ItemViewerFeature:
             for item in (overlay.new_files or ())
         )
 
-    @staticmethod
-    def _unique_project_xml_path(path):
-        """Не занимать уже существующий файл VFS чужим XML-патчем."""
-        path = Path(path)
-        if not path.is_file():
-            return path
-
-        index = 2
-        while True:
-            candidate = path.with_name(
-                "%s_%d%s" % (path.stem, index, path.suffix)
-            )
-            if not candidate.is_file():
-                return candidate
-            index += 1
-
-    @staticmethod
-    def _localization_source_text(source, fallback=""):
-        """Исходный ``<text>`` с ``\\n`` и ``%c[...]`` для нового ключа."""
-        if source is not None:
-            for attr in ("raw_text", "text"):
-                text = str(getattr(source, attr, "") or "")
-                if text:
-                    return text
-        return str(fallback or "")
-
-    def _save_item_text_retarget(
+    def _save_item_text_plan(
         self,
         tab_id,
         section,
@@ -1993,34 +1943,34 @@ class ItemViewerFeature:
         value,
         context,
     ):
-        """Создать проектные ключи и перевести на них поля предмета."""
-        project_name, _scan_dir, xml_path = context
-        creator = self.ctx.items.plan_item_creation
-        reader = self.ctx.documents.read_project_text
-        editor = self.ctx.items.edit_localization_text
-        if (
-            not callable(creator)
-            or not callable(reader)
-            or not callable(editor)
-        ):
+        """Получить доменный план и записать его через документы."""
+        project_name, scan_dir = context
+        try:
+            xml_path = self.ctx.items.item_text_edit_path(
+                entry,
+                field,
+                project_name,
+                scan_dir,
+            )
+        except ValueError as exc:
+            self.ctx.ui.show_error(str(exc))
+            return False
+        if xml_path is None:
             self.ctx.ui.show_error(
-                "Платформа не предоставляет проектные ключи локализации."
+                "Не найден ключ локализации для %s секции [%s]."
+                % (label, section)
             )
             return False
 
-        xml_text = reader(xml_path) or ""
+        current = self.ctx.documents.read_project_text(xml_path) or ""
         try:
-            # Из плана нужны только новые ключи и готовый каркас XML.
-            # Секция уже существует, поэтому проверка known_sections
-            # намеренно не применяется.
-            plan = creator(
-                "",
-                xml_text,
-                (),
-                section,
-                None,
-                (),
+            plan = self.ctx.items.plan_item_text_edit(
+                entry,
+                field,
+                value,
                 project_name,
+                xml_path,
+                current,
             )
         except ValueError as exc:
             self.ctx.ui.show_error(str(exc))
@@ -2035,63 +1985,16 @@ class ItemViewerFeature:
             )
             return False
 
-        name_value = self._localization_source_text(
-            getattr(entry, "name_source", None),
-            getattr(entry, "name_text", ""),
-        )
-        description_value = self._localization_source_text(
-            getattr(entry, "description_source", None),
-            getattr(entry, "description_text", ""),
-        )
-        if field == "name":
-            name_value = str(value or "")
-        else:
-            description_value = str(value or "")
-
-        updated = editor(plan.xml_text, plan.name_key, name_value)
-        if updated is not None:
-            updated = editor(
-                updated,
-                plan.description_key,
-                description_value,
-            )
-        if updated is None:
-            self.ctx.ui.show_error(
-                "Не удалось записать проектные ключи в %s."
-                % xml_path.name
-            )
-            return False
-
-        old_name_key = str(
-            getattr(entry, "name_key", "")
-            or getattr(
-                getattr(entry, "name_source", None),
-                "key",
-                "",
-            )
-            or ""
-        )
-        if field == "name":
-            fields = [("inv_name", plan.name_key)]
-            short_key = str(entry.field("inv_name_short") or "").strip()
-            if short_key and short_key.lower() == old_name_key.lower():
-                fields.append(("inv_name_short", plan.name_key))
-        else:
-            fields = [("description", plan.description_key)]
-
+        key = plan.field_edits[0].key if plan.field_edits else field
         return self._write_item_text(
             tab_id,
             section,
-            xml_path,
-            (
-                plan.name_key
-                if field == "name"
-                else plan.description_key
-            ),
+            plan.xml_path,
+            key,
             label,
-            xml_text,
-            updated,
-            fields=tuple(fields),
+            current,
+            plan.xml_text,
+            fields=plan.field_edits,
         )
 
     def _write_item_text(
@@ -2289,14 +2192,14 @@ class ItemViewerFeature:
             5000,
         )
         if job.get("fields"):
-            self._apply_item_text_fields(job)
+            self._apply_item_field_edits(job)
             return
         self._refresh_item_text_async(job)
 
-    def _apply_item_text_fields(self, job):
-        """Перевести поля предмета на ключи только что записанного XML."""
-        fields = list(job.get("fields") or ())
-        if not fields:
+    def _apply_item_field_edits(self, job):
+        """Перевести поля resolved-документа на ключи из плана."""
+        edits = list(job.get("fields") or ())
+        if not edits:
             self._refresh_item_text_async(job)
             return
 
@@ -2328,11 +2231,13 @@ class ItemViewerFeature:
             self._refresh_item_text_async(job)
 
         def process(index):
-            if index >= len(fields):
+            if index >= len(edits):
                 complete()
                 return
 
-            key, value = fields[index]
+            edit = edits[index]
+            key = edit.key
+            value = edit.value
             state = {"called": False}
 
             def done(ok, error=None):
@@ -2344,37 +2249,34 @@ class ItemViewerFeature:
                     return
                 process(index + 1)
 
-            async_edit = self.ctx.documents.apply_resolved_field_edit_async
-            if callable(async_edit):
-                try:
-                    started = async_edit(
+            try:
+                started = (
+                    self.ctx.documents.apply_resolved_field_edit_async(
                         job["tab_id"],
                         job["section"],
                         key,
                         value,
                         on_done=done,
                     )
-                except Exception as exc:
-                    self.ctx.ui.log(
-                        "Предметы: поле %s не поставлено в очередь: %s"
-                        % (key, exc)
-                    )
-                    started = False
-                if started or state["called"]:
-                    return
-
-            sync_edit = self.ctx.documents.apply_resolved_field_edit
-            if not callable(sync_edit):
-                fail("платформа не предоставляет правку resolved-поля")
+                )
+            except Exception as exc:
+                self.ctx.ui.log(
+                    "Предметы: поле %s не поставлено в очередь: %s"
+                    % (key, exc)
+                )
+                started = False
+            if started or state["called"]:
                 return
 
             try:
-                ok = bool(sync_edit(
-                    job["tab_id"],
-                    job["section"],
-                    key,
-                    value,
-                ))
+                ok = bool(
+                    self.ctx.documents.apply_resolved_field_edit(
+                        job["tab_id"],
+                        job["section"],
+                        key,
+                        value,
+                    )
+                )
             except Exception as exc:
                 fail(str(exc))
                 return
@@ -2483,12 +2385,8 @@ class ItemViewerFeature:
         self.ctx.documents.open_resolved_document(tab_id, int(line_number))
 
     def _save_now(self):
-        saved = self.ctx.ui.save_project_now()
-        if saved:
-            self.ctx.ui.set_status(
-                "Проект сохранён: %d файл(ов)" % saved,
-                4000,
-            )
+        # Запись идёт фоновой задачей: итоговый статус покажет платформа.
+        self.ctx.ui.save_project_now()
 
     # -------------------------------------------------- создание предмета
     def _create_item(self, section, parent):
@@ -3120,10 +3018,11 @@ class ItemCardView(QWidget):
         self.source_label = QLabel()
         self.source_label.setProperty("role", "muted")
         self.source_label.setWordWrap(True)
-        self.source_label.setVisible(bool(self._document_title))
-        if self._document_title:
+        display_title = _document_display_title(self._document_title)
+        self.source_label.setVisible(bool(display_title))
+        if display_title:
             self.source_label.setText(
-                "Документ: %s" % self._document_title
+                "Документ: %s" % display_title
             )
         title_box.addWidget(self.source_label)
         top.addLayout(title_box, 1)

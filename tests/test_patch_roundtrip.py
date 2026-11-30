@@ -66,7 +66,7 @@ class _Adapter:
         )
 
 
-def _generated(change=None, patch_text="[w]\ncost = 150\n"):
+def _generated(change=None, patch_text="[w]\ncost = 150\n", format="ltx"):
     source = Path("C:/game/gamedata/configs/a.ltx")
     plan = PatchPlan(
         source_path=source,
@@ -78,6 +78,7 @@ def _generated(change=None, patch_text="[w]\ncost = 150\n"):
         patch_file_rel=Path("mod_a.ltx"),
         changes=(change,) if change is not None else (),
         snapshot_id="SNAP",
+        format=format,
     )
     return GeneratedPatch(
         plan=plan,
@@ -310,6 +311,68 @@ class PatchRoundTripVerifierTest(unittest.TestCase):
         self.assertFalse(report.ok)
         self.assertIn(
             "roundtrip_value_mismatch",
+            [issue.code for issue in report.issues],
+        )
+
+    def test_override_unplanned_parent_change_is_an_error(self):
+        change = _Change(
+            kind="set_key",
+            section="child",
+            key="remove_after_use",
+            new_value="true",
+        )
+        adapter = _Adapter(
+            {
+                "addon": {"remove_after_use": "false"},
+                "child": {"remove_after_use": "false"},
+            },
+            {
+                "addon": {"remove_after_use": "true"},
+                "child": {"remove_after_use": "true"},
+            },
+            {
+                "addon": {"remove_after_use": "mod_a"},
+                "child": {"remove_after_use": "mod_a"},
+            },
+        )
+        report = PatchRoundTripVerifier(adapter=adapter).verify(
+            _generated(change, format="ltx_override"),
+        )
+
+        self.assertFalse(report.ok)
+        self.assertIn(
+            "roundtrip_override_value_changed",
+            [issue.code for issue in report.issues],
+        )
+
+    def test_non_override_unplanned_change_stays_warning(self):
+        change = _Change(
+            kind="set_key",
+            section="child",
+            key="remove_after_use",
+            new_value="true",
+        )
+        adapter = _Adapter(
+            {
+                "addon": {"remove_after_use": "false"},
+                "child": {"remove_after_use": "false"},
+            },
+            {
+                "addon": {"remove_after_use": "true"},
+                "child": {"remove_after_use": "true"},
+            },
+            {
+                "addon": {"remove_after_use": "mod_a"},
+                "child": {"remove_after_use": "mod_a"},
+            },
+        )
+        report = PatchRoundTripVerifier(adapter=adapter).verify(
+            _generated(change),
+        )
+
+        self.assertTrue(report.ok, report.issues)
+        self.assertIn(
+            "roundtrip_value_changed",
             [issue.code for issue in report.issues],
         )
 

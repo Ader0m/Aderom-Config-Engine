@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from sdk.contracts.events import Events
+from sdk.contracts.events import Events, PLATFORM_OWNER
 from ui.platform.tree_summary import summarize_forest
 
 UPSTREAM_GAME_DIR = Path("Anomaly 1.5.3 up") / "gamedata"
@@ -130,6 +130,7 @@ class WorkspaceActions:
             on_log=self.api.log,
             operation_key="vfs.rebuild",
             title="Пересборка VFS",
+            owner=PLATFORM_OWNER,
         )
 
     def _scan(self, log, overlay=None):

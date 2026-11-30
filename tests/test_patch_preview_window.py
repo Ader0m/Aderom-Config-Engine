@@ -24,7 +24,7 @@ from core.patching.models import (
 )
 from ui.editor import _CHANGE_MARKER
 from ui.patch_preview import ProjectPreviewDialog
-from ui.platform.project_controller import ProjectControllerMixin
+from ui.controllers.project_controller import ProjectControllerMixin
 from ui.platform_api import PlatformApi
 
 _app = qapp()
@@ -65,7 +65,11 @@ def _preview(paths):
                 rollback_paths=(source,),
             )
         )
-    return ProjectPatchPreview(project=project, items=tuple(items))
+    return ProjectPatchPreview(
+        project=project,
+        items=tuple(items),
+        revision_token="TOKEN",
+    )
 
 
 class PatchPreviewTreeTest(unittest.TestCase):
@@ -104,6 +108,8 @@ class PatchPreviewTreeTest(unittest.TestCase):
                     Path("configs/items/medkit.ltx"),
                 ),
             )
+            self.assertIsNone(dialog.tree.forest)
+            self.assertIsNotNone(dialog.tree._projection)
         finally:
             dialog.force_close()
 
@@ -280,17 +286,119 @@ class PatchPreviewTreeTest(unittest.TestCase):
             dialog.force_close()
 
 
+class PatchPreviewStaleTest(unittest.TestCase):
+    def test_stale_preview_blocks_write_and_shows_reason(self):
+        calls = []
+        dialog = ProjectPreviewDialog(
+            _preview(((Path("configs/a.ltx"), "[a]\n"),)),
+            on_write=calls.append,
+            write_enabled=True,
+        )
+        try:
+            self.assertTrue(dialog.write_button.isEnabled())
+
+            dialog.set_stale(True, "Проект изменился")
+
+            self.assertFalse(dialog.write_button.isEnabled())
+            self.assertEqual(dialog.stale_label.text(), "Проект изменился")
+            self.assertFalse(dialog.stale_label.isHidden())
+            dialog._write()
+            self.assertEqual(calls, [])
+        finally:
+            dialog.force_close()
+
+    def test_new_preview_clears_stale_state(self):
+        preview = _preview(((Path("configs/a.ltx"), "[a]\n"),))
+        dialog = ProjectPreviewDialog(
+            preview,
+            on_write=lambda _preview: True,
+            write_enabled=True,
+        )
+        try:
+            dialog.set_stale(True, "Проект изменился")
+            self.assertFalse(dialog.write_button.isEnabled())
+
+            dialog.set_preview(preview)
+
+            self.assertTrue(dialog.write_button.isEnabled())
+            self.assertTrue(dialog.stale_label.isHidden())
+        finally:
+            dialog.force_close()
+
+
+class PatchPreviewManagedWindowTest(unittest.TestCase):
+    class _Controller(ProjectControllerMixin):
+        def __init__(self, dialog, events=None):
+            self._patch_preview_dialog = dialog
+            self._patch_preview_theme_sub = None
+            self.events = events
+            self.opened = []
+
+        def open_window(self, spec, widget, owner=None):
+            self.opened.append((spec, widget, owner))
+            return True
+
+    def test_present_uses_platform_window_spec(self):
+        dialog = SimpleNamespace(
+            windowTitle=lambda: "Предпросмотр патча — Demo",
+        )
+        controller = self._Controller(dialog)
+
+        self.assertTrue(controller._present_patch_preview())
+
+        spec, widget, owner = controller.opened[0]
+        self.assertEqual(
+            spec.key,
+            ProjectControllerMixin.PATCH_PREVIEW_WINDOW_KEY,
+        )
+        self.assertEqual(spec.kind, "floating")
+        self.assertEqual(spec.state_key, spec.key)
+        self.assertEqual(spec.owner, "<platform>")
+        self.assertEqual(owner, "<platform>")
+        self.assertIs(widget, dialog)
+
+    def test_theme_event_refreshes_dialog(self):
+        calls = []
+        handlers = {}
+
+        class _Events:
+            def subscribe(self, name, handler, **_kwargs):
+                handlers[name] = handler
+                return SimpleNamespace(unsubscribe=lambda: None)
+
+        dialog = SimpleNamespace(
+            refresh_theme=lambda: calls.append(True),
+        )
+        controller = self._Controller(dialog, events=_Events())
+
+        controller._ensure_patch_preview_theme_subscription()
+        handlers["ui.theme_changed"](None)
+
+        self.assertEqual(calls, [True])
+
+
 class _ReuseController(ProjectControllerMixin):
     def __init__(self, project, forest, dialog):
         self.window = object()
         self.project = SimpleNamespace(
             active=project,
             has_changes=lambda: True,
+            has_dirty=lambda: False,
+            is_active=True,
+            update_draft=lambda _path, _text: None,
         )
+        self._autosave_running = False
+        self._autosave_pending = False
+        self._text_save_jobs = {}
+        self._close_flush_running = False
+        self._resolved_edit_active = set()
+        self._resolved_edit_queues = {}
         self._forest = forest
         self._patch_preview_dialog = dialog
         self._patch_preview_stale = False
         self._patch_preview_snapshot = "SNAP"
+        self._patch_preview_token = "TOKEN"
+        self._patch_preview_epoch = 0
         self.operations = SimpleNamespace(is_active=lambda _key: False)
         self.presented = []
         self.autosaved = False
@@ -311,6 +419,9 @@ class _ReuseController(ProjectControllerMixin):
     def log(self, _message):
         pass
 
+    def _update_project_status(self):
+        pass
+
 
 class PatchPreviewReuseTest(unittest.TestCase):
     def test_reopen_without_invalidation_reuses_window(self):
@@ -324,10 +435,70 @@ class PatchPreviewReuseTest(unittest.TestCase):
         self.assertEqual(controller.presented, [True])
         self.assertFalse(controller.autosaved)
 
+    def test_document_change_marks_live_preview_stale(self):
+        preview = _preview(((Path("configs/a.ltx"), "[a]\n"),))
+        stale_calls = []
+        dialog = SimpleNamespace(
+            preview=preview,
+            set_stale=lambda stale, reason="": stale_calls.append(
+                (stale, reason)
+            ),
+        )
+        controller = _ReuseController(
+            preview.project,
+            SimpleNamespace(cache_id="SNAP"),
+            dialog,
+        )
+
+        controller.on_document_changed(
+            Path("configs/a.ltx"),
+            "[a]\nx = 1\n",
+        )
+
+        self.assertTrue(controller._patch_preview_stale)
+        self.assertEqual(controller._patch_preview_token, "")
+        self.assertTrue(stale_calls)
+        self.assertTrue(stale_calls[0][0])
+
+    def test_saved_paths_do_not_mark_preview_stale(self):
+        api = object.__new__(PlatformApi)
+        stale_calls = []
+        api._patch_preview_dialog = SimpleNamespace(
+            set_stale=lambda *args: stale_calls.append(args),
+        )
+        api._patch_preview_stale = False
+        api._patch_preview_token = "TOKEN"
+        api._patch_preview_content_revision = 5
+        api._patch_preview_epoch = 3
+        api._project_prebuild_roots = None
+        api.workspace = SimpleNamespace(
+            roots_for=lambda _paths: {Path("configs")}
+        )
+        api.services = SimpleNamespace(
+            cache_control=SimpleNamespace(
+                invalidate_paths=lambda _roots: None,
+                invalidate_resolver_cache=lambda: None,
+            )
+        )
+        api.log = lambda _message: None
+
+        api._invalidate_saved_paths([Path("configs/a.ltx")])
+        api.workspace = SimpleNamespace(roots_for=lambda _paths: set())
+        api._invalidate_saved_paths([Path("external/a.ltx")])
+
+        self.assertFalse(api._patch_preview_stale)
+        self.assertEqual(api._patch_preview_token, "TOKEN")
+        self.assertEqual(api._patch_preview_content_revision, 5)
+        self.assertEqual(api._patch_preview_epoch, 3)
+        self.assertEqual(stale_calls, [])
+
     def test_invalidation_marks_live_preview_stale(self):
         api = object.__new__(PlatformApi)
-        api._patch_preview_dialog = object()
+        api._patch_preview_dialog = SimpleNamespace(
+            set_stale=lambda *_args: None,
+        )
         api._patch_preview_stale = False
+        api._patch_preview_token = "TOKEN"
         api._project_prebuild_roots = None
         api.workspace = SimpleNamespace(
             roots_for=lambda _paths: {Path("configs")}

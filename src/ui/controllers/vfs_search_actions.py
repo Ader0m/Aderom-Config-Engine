@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Платформенный сценарий поиска по содержимому собранного VFS.
+"""UI-сценарий поиска по содержимому собранного VFS.
 
 Поиск выполняется в фоновой задаче и показывается в собственном окне.
 Окно не читает файлы и не знает о ядре: сценарий передаёт ему готовые
@@ -11,10 +11,11 @@ from __future__ import annotations
 import hashlib
 import time
 
+from sdk.contracts.events import Events, PLATFORM_OWNER
 from sdk.ui import WindowSpec
 
-from ..operations import CANCELLED
-from ..tasks import current_task
+from ..platform.operations import CANCELLED
+from ..platform.tasks import current_task
 from ..vfs_search import VfsSearchDialog
 
 
@@ -31,6 +32,22 @@ class VfsSearchAction:
         self._dialog = None
         self._request_seq = 0
         self._active_key = ""
+        self._result_snapshot = ""
+        self._result_overlay = ""
+        self._subscriptions = [
+            self.api.events.subscribe(
+                Events.TREE_READY,
+                self._on_snapshot_changed,
+            ),
+            self.api.events.subscribe(
+                Events.PROJECT_CHANGED,
+                self._on_snapshot_changed,
+            ),
+            self.api.events.subscribe(
+                Events.PROJECT_SAVED,
+                self._on_snapshot_changed,
+            ),
+        ]
 
     # -------------------------------------------------- окно
     def show(self):
@@ -58,8 +75,50 @@ class VfsSearchAction:
             self._dialog = VfsSearchDialog(
                 self._search,
                 self._open_match,
+                on_close=self._on_dialog_closed,
             )
         return self._dialog
+
+    def _on_snapshot_changed(self, _payload=None):
+        self._invalidate_results(
+            "Снимок VFS или проект изменились: результаты поиска сброшены."
+        )
+
+    def _on_dialog_closed(self):
+        self._request_seq += 1
+        if self._active_key:
+            self.api.cancel_operation(self._active_key)
+            self._active_key = ""
+        self._result_snapshot = ""
+        self._result_overlay = ""
+
+    def _invalidate_results(self, message):
+        self._request_seq += 1
+        if self._active_key:
+            self.api.cancel_operation(self._active_key)
+            self._active_key = ""
+        self._result_snapshot = ""
+        self._result_overlay = ""
+        if self._dialog is not None:
+            self._dialog.show_stale(message)
+
+    def _current_tokens(self):
+        forest = self.api.workspace.forest
+        if forest is None:
+            return "", ""
+        snapshot = str(getattr(forest, "cache_id", "") or "")
+        overlay = self.api.project_overlay()
+        return snapshot, str(getattr(overlay, "revision_token", "") or "")
+
+    def _result_is_current(self):
+        if not self._result_snapshot and not self._result_overlay:
+            return True
+        snapshot, overlay = self._current_tokens()
+        if self._result_snapshot and self._result_snapshot != snapshot:
+            return False
+        if self._result_overlay and self._result_overlay != overlay:
+            return False
+        return True
 
     # -------------------------------------------------- поиск
     def _search(self, query, case_sensitive):
@@ -72,12 +131,15 @@ class VfsSearchAction:
 
         overlay = self.api.project_overlay()
         source_files = overlay.source_files
+        overlay_revision = str(overlay.revision_token or "")
         operation_key = self._operation_key(
             forest,
-            overlay.revision_token,
+            overlay_revision,
             query,
             case_sensitive,
         )
+        self._result_snapshot = ""
+        self._result_overlay = ""
 
         if self._active_key and self._active_key != operation_key:
             self.api.cancel_operation(self._active_key)
@@ -95,14 +157,22 @@ class VfsSearchAction:
         started = time.monotonic()
 
         def work(log):
+            current_forest = self.api.workspace.forest
+            if current_forest is None:
+                raise RuntimeError("Дерево не построено.")
+            snapshot_id = str(
+                getattr(current_forest, "cache_id", "") or ""
+            )
             return self.services.tree.search_text(
-                forest,
+                current_forest,
                 query,
                 source_files=source_files,
                 case_sensitive=case_sensitive,
                 log=log,
                 cancel_check=self._cancelled,
                 progress=self._progress,
+                snapshot_id=snapshot_id,
+                overlay_revision=overlay_revision,
             )
 
         def done(result, err):
@@ -122,6 +192,34 @@ class VfsSearchAction:
                 self.api.show_error(str(err))
                 return
 
+            snapshot_now, overlay_now = self._current_tokens()
+            result_snapshot = str(
+                getattr(result, "snapshot_id", "") or ""
+            )
+            result_overlay = str(
+                getattr(result, "overlay_revision", "") or ""
+            )
+            if (
+                (result_snapshot and result_snapshot != snapshot_now)
+                or (result_overlay and result_overlay != overlay_now)
+            ):
+                self._result_snapshot = ""
+                self._result_overlay = ""
+                dialog.show_stale(
+                    "Снимок VFS или проект изменились: "
+                    "результаты поиска устарели."
+                )
+                self.api.set_status(
+                    "Поиск по VFS: результаты устарели",
+                    5000,
+                )
+                self.api.log(
+                    "Поиск по VFS: результат отброшен — снимок изменился"
+                )
+                return
+
+            self._result_snapshot = result_snapshot
+            self._result_overlay = result_overlay
             elapsed = time.monotonic() - started
             dialog.show_results(result, elapsed)
             if result.matches:
@@ -152,14 +250,25 @@ class VfsSearchAction:
                 on_log=self.api.log,
                 operation_key=operation_key,
                 title="Поиск по VFS: %s" % _short_query(query),
+                owner=PLATFORM_OWNER,
+                depends_on=self._dependencies,
             )
         except Exception as exc:
             if self._active_key == operation_key:
                 self._active_key = ""
+            self._result_snapshot = ""
+            self._result_overlay = ""
             dialog.show_error(str(exc))
             self.api.set_status("Ошибка поиска по VFS")
             self.api.log("Не удалось запустить поиск по VFS: %s" % exc)
             return
+
+    def _dependencies(self):
+        return tuple(
+            key
+            for key in ("vfs.rebuild", "vfs.prebuild")
+            if self.api.operations.is_active(key)
+        )
 
     @staticmethod
     def _operation_key(forest, overlay_revision, query, case_sensitive):
@@ -193,6 +302,16 @@ class VfsSearchAction:
     # -------------------------------------------------- открытие
     def _open_match(self, match, query):
         if not query:
+            return
+        if not self._result_is_current():
+            self._invalidate_results(
+                "Снимок VFS или проект изменились: "
+                "результаты поиска устарели."
+            )
+            self.api.set_status(
+                "Поиск по VFS: результаты устарели",
+                5000,
+            )
             return
         self.api.log(
             "Поиск по VFS: открытие %s:%s"

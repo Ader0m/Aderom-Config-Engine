@@ -6,6 +6,7 @@ import unittest
 from tests.qt_support import qapp
 from tests.support import SRC  # noqa: F401
 
+from PyQt5 import sip
 from PyQt5.Qsci import QsciScintilla
 from PyQt5.QtCore import QEvent, Qt
 from PyQt5.QtWidgets import QApplication, QPlainTextEdit, QWidget
@@ -204,6 +205,40 @@ class ColorHintPopupTest(unittest.TestCase):
         self.handle.detach()
         self.window.close()
         self.service.close()
+
+    def test_popup_model_reset_while_visible(self):
+        popup = self.handle._popup
+        items = list(popup.model.items)
+        items.append(
+            HintItem(label="ui_extra", insert_text="%c[ui_extra]")
+        )
+        popup.set_items(items, len(items))
+        self.handle._refresh()
+        _app.processEvents()
+        self.assertFalse(sip.isdeleted(popup))
+        self.assertTrue(popup.isVisible())
+
+    def test_repeated_refresh_keeps_popup(self):
+        first = self.handle._popup
+        self.assertIsNotNone(first)
+        self.handle._refresh()
+        _app.processEvents()
+        self.assertIsNotNone(self.handle._popup)
+        self.assertFalse(sip.isdeleted(self.handle._popup))
+        self.assertTrue(self.handle._popup.isVisible())
+
+    def test_deleted_popup_is_recreated(self):
+        popup = self.handle._popup
+        self.assertIsNotNone(popup)
+        popup.deleteLater()
+        _app.processEvents()
+
+        self.handle._refresh()
+        _app.processEvents()
+
+        self.assertIsNotNone(self.handle._popup)
+        self.assertFalse(sip.isdeleted(self.handle._popup))
+        self.assertTrue(self.handle._popup.isVisible())
 
     def test_navigation_and_commit_keep_editing(self):
         popup = self.handle._popup

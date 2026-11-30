@@ -16,7 +16,7 @@ from app.hints import (
     EMPTY_LOCALIZATION,
     EMPTY_SECTIONS,
 )
-from sdk.contracts.events import Events
+from sdk.contracts.events import Events, PLATFORM_OWNER
 from sdk.ui.hints import NullHintsHandle
 from ui.platform.hints.registry import HintRegistry
 
@@ -229,6 +229,7 @@ class HintCatalogs:
                     on_done=apply,
                     operation_key="platform.hints.%s" % key,
                     title=self._TITLES.get(key, "Подсказки: %s" % key),
+                    owner=PLATFORM_OWNER,
                 )
                 if handle is not None:
                     self._handles[key] = handle
@@ -269,6 +270,7 @@ class HintService:
             on_changed=self.catalogs_changed,
         )
         self._controllers = weakref.WeakSet()
+        self._controllers_refresh_scheduled = False
         self._subs = []
         if events is not None:
             self._subs.append(
@@ -349,6 +351,17 @@ class HintService:
                 self.catalogs.refresh_localization(background=True)
         if suffix == ".ltx" or kind in ("file", "resolved"):
             self.catalogs.refresh_includes()
+        self._schedule_controllers_refresh()
+
+    def _schedule_controllers_refresh(self):
+        """Обновить подсказки один раз на пачку PROJECT_SAVED."""
+        if self._controllers_refresh_scheduled:
+            return
+        self._controllers_refresh_scheduled = True
+        QTimer.singleShot(0, self._flush_controllers_refresh)
+
+    def _flush_controllers_refresh(self):
+        self._controllers_refresh_scheduled = False
         self._refresh_controllers()
 
     def _refresh_controllers(self):

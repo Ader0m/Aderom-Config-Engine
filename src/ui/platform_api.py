@@ -40,11 +40,11 @@ from app.workspace import SnapshotService, WorkspaceSession
 from .file_open_router import FileOpenRouter
 from .input_bindings import MouseBindingManager, ShortcutManager
 from .module_windows import ModuleWindowManager
-from .operations import OperationRegistry
-from .platform.project_controller import ProjectControllerMixin
+from .controllers.project_controller import ProjectControllerMixin
+from .controllers.resolved import ResolvedDocumentMixin
+from .controllers.section_card import SectionCardMixin
+from .platform.operations import OperationRegistry
 from .platform.registration import RegistrationHub
-from .platform.resolved import ResolvedDocumentMixin
-from .platform.section_card import SectionCardMixin
 from .platform.tree_summary import summarize_forest
 
 
@@ -166,10 +166,14 @@ class PlatformApi(
         # Асинхронная запись патч-мода: один активный проход.
         self._patch_write_running = False
         self._patch_preview_dialog = None
+        self._patch_preview_theme_sub = None
         # Окно предпросмотра живёт между открытиями: инвалидация файлов
         # проекта только помечает его данные устаревшими.
         self._patch_preview_stale = False
         self._patch_preview_snapshot = ""
+        self._patch_preview_token = ""
+        self._patch_preview_content_revision = 0
+        self._patch_preview_epoch = 0
         self._patch_log_lines = []
         self._close_pending = False
         self._close_flush_running = False
@@ -177,12 +181,22 @@ class PlatformApi(
         self._close_flush_failed = False
         self._closing = False
         self._prebuild_last_state = "idle"
-        # Асинхронное автосохранение: один активный проход и один
-        # отложенный; повторные запросы объединяются (coalescing).
+        self._prebuild_last_signature = None
+        # Асинхронное сохранение (Ctrl+S, автосохранение, закрытие
+        # вкладки): один активный проход и один отложенный. Повторные
+        # запросы объединяются, отложенный запускается только если после
+        # активного прохода остались реальные изменения.
         self._autosave_running = False
         self._autosave_pending = False
         self._autosave_project = None
         self._autosave_pending_project = None
+        self._save_reason = ""
+        self._save_pending_reason = ""
+        # Пока проект активируется, закрытие вкладок не должно
+        # запускать сохранение старого проекта.
+        self._project_activation_running = False
+        # «Сформировать патч» ждёт завершения сохранения и повторяется.
+        self._patch_preview_after_save = False
 
         # Отложенная навигация: ключ — id запроса открытия.
         # Несколько запросов на один путь не перетирают друг друга:
@@ -220,6 +234,13 @@ class PlatformApi(
         self._tab_closed_sub = events.subscribe(
             Events.UI_TAB_CLOSED,
             self._on_tab_closed,
+        )
+        # Закрытие dirty-вкладки сохраняет зафиксированный текст общей
+        # задачей. Отдельная подписка не расширяет контракт
+        # _on_tab_closed для частичных хостов (карточки, тесты).
+        self._tab_closed_save_sub = events.subscribe(
+            Events.UI_TAB_CLOSED,
+            self._save_after_tab_close,
         )
         self._project_changed_sub = events.subscribe(
             Events.PROJECT_CHANGED,
@@ -499,20 +520,22 @@ class PlatformApi(
         self._update_project_status()
 
     # -------------------------------------------------- проект
-    def _invalidate_resolver_cache(self):
+    def _invalidate_resolver_cache(self, *, mark_preview_stale=True):
         """Сбросить кеш и пометить предсборку устаревшей."""
         # Полная инвалидация отменяет и точечный набор корней: иначе
         # следующая предсборка соберёт только старый «затронутый» корень
         # и оставит остальной кеш пустым.
-        self._mark_patch_preview_stale()
+        if mark_preview_stale:
+            self._mark_patch_preview_stale()
         self._project_prebuild_roots = None
         self.services.cache_control.invalidate_resolver_cache()
 
-    def _invalidate_paths(self, paths):
+    def _invalidate_paths(self, paths, *, mark_preview_stale=True):
         """Инвалидировать только корни, в поддеревья которых входят пути."""
         paths = [Path(path) for path in (paths or ()) if path is not None]
         roots = self.workspace.roots_for(paths)
-        self._mark_patch_preview_stale()
+        if mark_preview_stale:
+            self._mark_patch_preview_stale()
         if roots:
             self.services.cache_control.invalidate_paths(roots)
             self._project_prebuild_roots = roots
@@ -526,7 +549,9 @@ class PlatformApi(
         else:
             reason = "сервис не поддерживает точечную инвалидацию"
         self.log("Проект: полная инвалидация кэша (%s)" % reason)
-        self._invalidate_resolver_cache()
+        self._invalidate_resolver_cache(
+            mark_preview_stale=mark_preview_stale,
+        )
         return False
 
 
@@ -556,11 +581,23 @@ class PlatformApi(
         """Показать фоновую предсборку в общем центре операций."""
         status = self.services.prebuild.status()
         state = str(status.get("state") or "idle")
-        previous_state = self._prebuild_last_state
-        self._prebuild_last_state = state
         done = int(status.get("done") or 0)
         total = int(status.get("total") or 0)
         error = status.get("error")
+        signature = (
+            state,
+            done,
+            total,
+            str(error or ""),
+            status.get("pending"),
+            status.get("generation"),
+            status.get("done_generation"),
+        )
+        if signature == self._prebuild_last_signature:
+            return
+        self._prebuild_last_signature = signature
+        previous_state = self._prebuild_last_state
+        self._prebuild_last_state = state
         key = "vfs.prebuild"
         if state == "running":
             self.operations.upsert_external(
@@ -1125,6 +1162,7 @@ class PlatformApi(
             self.events.publish(Events.UI_WINDOW_CLOSED, key)
             closed += 1
         if owner is None:
+            self.close_patch_preview_dialog()
             self._window_manager.close_all()
             return closed
         return closed + self._window_manager.close_owner(owner)

@@ -13,7 +13,7 @@ from sdk import FileOpenHandler, ForestRef
 from sdk.features.projects import ProjectSetting, ProjectSettingChoice
 from sdk.contracts.events import Events
 from ui.bus import EventBus
-from ui.operations import DONE
+from ui.platform.operations import DONE
 from ui.platform_api import PlatformApi
 from app.patching.models import PreviewItem
 from app.projects import ProjectService
@@ -83,8 +83,16 @@ class FakeEditor:
     def mark_tab_clean(self, tab_id):
         self.dirty[tab_id] = False
 
-    def mark_clean(self, path):
+    def mark_clean(self, path, text=None):
         self.clean_paths.append(Path(path))
+
+    def mark_clean_many(self, saved_texts, edit_states=None):
+        for path in saved_texts:
+            self.clean_paths.append(Path(path))
+        return len(saved_texts)
+
+    def edit_states(self):
+        return {}
 
     def setCurrentWidget(self, widget):
         self.current = widget
@@ -272,9 +280,14 @@ class PlatformApiTest(unittest.TestCase):
 
         status.update(state="done", done=4)
         api.sync_prebuild_operation()
-        self.assertEqual(
-            api.operation_snapshot("vfs.prebuild").state,
-            "done",
+        done_snapshot = api.operation_snapshot("vfs.prebuild")
+        self.assertEqual(done_snapshot.state, "done")
+
+        # Повторный тик с тем же статусом не пересобирает операцию.
+        api.sync_prebuild_operation()
+        self.assertIs(
+            api.operation_snapshot("vfs.prebuild"),
+            done_snapshot,
         )
 
     def test_rejected_show_text_does_not_claim_request_id(self):
@@ -937,6 +950,33 @@ class ResolvedDocumentPlatformTest(unittest.TestCase):
                 "[sec]\nx = 9\n",
             )
 
+    def test_resolved_edit_marks_patch_preview_stale(self):
+        with tempfile.TemporaryDirectory() as d:
+            api, _events = self._api(d)
+            calls = []
+            api._patch_preview_dialog = SimpleNamespace(
+                set_stale=lambda stale, reason="": calls.append((stale, reason)),
+            )
+            api._patch_preview_stale = False
+            tab_id = "base.resolved:system.ltx"
+
+            api.ensure_resolved_document(
+                tab_id,
+                Path(d) / "system.ltx",
+                "[Res]system.ltx",
+                "[sec]\nx = 1\n",
+                (None, None, None),
+            )
+            api.apply_resolved_line_edit(
+                tab_id,
+                "replace",
+                2,
+                "x = 9",
+            )
+
+            self.assertTrue(api._patch_preview_stale)
+            self.assertTrue(calls)
+
     def test_update_with_line_edit_ignores_stale_full_text(self):
         with tempfile.TemporaryDirectory() as d:
             api, _events = self._api(d)
@@ -1036,6 +1076,37 @@ class ResolvedDocumentPlatformTest(unittest.TestCase):
             draft = api.project.get_resolved_draft(tab_id)
             self.assertEqual(draft.saved_text, "[sec]\nx = 2\n")
 
+    def test_ctrl_s_saves_through_background_task(self):
+        """Ctrl+S не пишет файл и не считает diff в UI-потоке."""
+        with tempfile.TemporaryDirectory() as d:
+            api, _events = self._api(d)
+            tasks = _DeferredTasks()
+            api.tasks = tasks
+            path = Path(d) / "a.ltx"
+            path.write_text("[a]\n", encoding="cp1251")
+            api.project.save_draft = Mock()
+            api._schedule_change_map = Mock()
+
+            api.save_current_document(path, "[a]\nx = 1\n")
+
+            api.project.save_draft.assert_not_called()
+            api._schedule_change_map.assert_not_called()
+            self.assertEqual(len(tasks.calls), 1)
+            self.assertEqual(
+                tasks.last_kwargs.get("operation_key"),
+                "project.autosave:%s" % api.project.active.id,
+            )
+            self.assertEqual(
+                api.project.get_draft(path).current_text,
+                "[a]\nx = 1\n",
+            )
+
+            work, on_done = tasks.calls[0]
+            saved = work(lambda _message: None)
+            on_done(saved, None)
+
+            self.assertFalse(api.project.get_draft(path).is_dirty)
+
     def test_write_project_texts_rolls_back_on_failure(self):
         from unittest.mock import patch
 
@@ -1050,11 +1121,11 @@ class ResolvedDocumentPlatformTest(unittest.TestCase):
             original_save = api.project.save_draft
             calls = {"count": 0}
 
-            def failing_save(path, text=None):
+            def failing_save(path, text=None, **kwargs):
                 calls["count"] += 1
                 if calls["count"] == 2:
                     raise ProjectError("disk full")
-                return original_save(path, text)
+                return original_save(path, text, **kwargs)
 
             with patch.object(
                 api.project,
@@ -1226,7 +1297,7 @@ class ProjectAutosaveTest(unittest.TestCase):
                     return {}
 
             with patch(
-                "ui.platform.project_controller.ProjectCreateDialog",
+                "ui.controllers.project_controller.ProjectCreateDialog",
                 _Dialog,
             ):
                 api.create_project()
@@ -1266,7 +1337,7 @@ class ProjectAutosaveTest(unittest.TestCase):
                     return project.id
 
             with patch(
-                "ui.platform.project_controller.ProjectLoadDialog",
+                "ui.controllers.project_controller.ProjectLoadDialog",
                 _Dialog,
             ):
                 api.load_project()
@@ -1318,7 +1389,7 @@ class ProjectAutosaveTest(unittest.TestCase):
             )
 
             with patch(
-                "ui.platform.project_controller.ProjectCreateDialog",
+                "ui.controllers.project_controller.ProjectCreateDialog",
             ) as dialog_type:
                 api.create_project()
 
@@ -1348,7 +1419,7 @@ class ProjectAutosaveTest(unittest.TestCase):
             self.assertEqual(len(events), 1)
             self.assertIn(source, api.window.editor.clean_paths)
 
-    def test_repeated_requests_are_coalesced(self):
+    def test_repeated_requests_without_changes_are_cancelled(self):
         with tempfile.TemporaryDirectory() as d:
             tasks = _DeferredTasks()
             api = self._api(tasks)
@@ -1365,9 +1436,65 @@ class ProjectAutosaveTest(unittest.TestCase):
             saved = work(lambda _message: None)
             on_done(saved, None)
 
-            self.assertEqual(len(tasks.calls), 2)
+            # После записи изменений не осталось: отложенный проход
+            # отменяется, второй задачи нет.
+            self.assertEqual(len(tasks.calls), 1)
             self.assertFalse(api._autosave_pending)
             self.assertIn(source, api.window.editor.clean_paths)
+
+    def test_pending_save_runs_when_new_changes_arrived(self):
+        with tempfile.TemporaryDirectory() as d:
+            tasks = _DeferredTasks()
+            api = self._api(tasks)
+            source = self._dirty_project(api, d)
+
+            api.autosave_project()
+            api.autosave_project()
+            work, on_done = tasks.calls[0]
+            saved = work(lambda _message: None)
+
+            # Пока первая задача писала, пользователь изменил файл ещё раз.
+            api.project.update_draft(source, "[a]\nx = 3\n")
+            on_done(saved, None)
+
+            self.assertEqual(len(tasks.calls), 2)
+            self.assertFalse(api._autosave_pending)
+
+            work, on_done = tasks.calls[1]
+            saved = work(lambda _message: None)
+            on_done(saved, None)
+
+            self.assertFalse(api.project.get_draft(source).is_dirty)
+            self.assertIn(source, api.window.editor.clean_paths)
+
+    def test_closing_dirty_tab_starts_save(self):
+        with tempfile.TemporaryDirectory() as d:
+            tasks = _DeferredTasks()
+            api = self._api(tasks)
+            source = self._dirty_project(api, d)
+
+            api.events.publish(Events.UI_TAB_CLOSED, "ui.editor")
+
+            self.assertEqual(len(tasks.calls), 1)
+            self.assertEqual(
+                tasks.last_kwargs.get("operation_key"),
+                "project.autosave:%s" % api.project.active.id,
+            )
+
+            work, on_done = tasks.calls[0]
+            saved = work(lambda _message: None)
+            on_done(saved, None)
+
+            self.assertFalse(api.project.get_draft(source).is_dirty)
+
+    def test_closing_clean_tab_does_not_start_save(self):
+        with tempfile.TemporaryDirectory() as d:
+            tasks = _DeferredTasks()
+            api = self._api(tasks)
+            api.project.create("clean")
+            api.events.publish(Events.UI_TAB_CLOSED, "ui.editor")
+
+            self.assertEqual(tasks.calls, [])
 
     def test_stale_save_does_not_mark_editor_clean(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1588,7 +1715,7 @@ class ProjectAutosaveTest(unittest.TestCase):
             api.show_error = errors.append
 
             with patch(
-                "ui.platform.project_controller.ProjectLoadDialog",
+                "ui.controllers.project_controller.ProjectLoadDialog",
                 _Dialog,
             ):
                 api.load_project()
@@ -1665,6 +1792,7 @@ class PatchPreviewVfsDependencyTest(unittest.TestCase):
         api.project = SimpleNamespace(
             active=project,
             has_changes=lambda: True,
+            has_dirty=lambda: False,
         )
         api.errors = []
         api.show_error = api.errors.append
@@ -1732,6 +1860,7 @@ class PatchPreviewVfsDependencyTest(unittest.TestCase):
             preview=SimpleNamespace(project=project),
             set_log_lines=lambda _lines: None,
             append_log=lambda _message: None,
+            set_stale=lambda *_args: None,
         )
         api._patch_preview_stale = False
         api._patch_preview_snapshot = "OLD"
@@ -1793,6 +1922,63 @@ class PatchPreviewVfsDependencyTest(unittest.TestCase):
         self.assertEqual(tasks.calls, [])
         self.assertTrue(api.errors)
         self.assertIn("Дерево не построено", api.errors[0])
+
+    def _patch_ready_api(self, tasks):
+        api, project = self._api(tasks)
+        api._forest = SimpleNamespace(
+            cache_id="SNAP",
+            scan_dir=Path("gamedata"),
+        )
+        saves = []
+        api.request_project_save = lambda reason="manual": (
+            saves.append(reason) or 0
+        )
+        return api, project, saves
+
+    def test_build_patch_preview_waits_for_dirty_project(self):
+        tasks = _DeferredTasks()
+        api, _project, saves = self._patch_ready_api(tasks)
+        api.project.has_dirty = lambda: True
+
+        api.build_patch_preview()
+
+        self.assertEqual(tasks.calls, [])
+        self.assertEqual(saves, ["manual"])
+        self.assertTrue(api._patch_preview_after_save)
+
+    def test_build_patch_preview_waits_for_running_save(self):
+        tasks = _DeferredTasks()
+        api, _project, saves = self._patch_ready_api(tasks)
+        api._autosave_running = True
+
+        api.build_patch_preview()
+
+        self.assertEqual(tasks.calls, [])
+        self.assertEqual(saves, ["manual"])
+        self.assertTrue(api._patch_preview_after_save)
+
+    def test_build_patch_preview_waits_for_document_edit(self):
+        tasks = _DeferredTasks()
+        api, _project, saves = self._patch_ready_api(tasks)
+        api._resolved_edit_active.add("tab-1")
+
+        api.build_patch_preview()
+
+        self.assertEqual(tasks.calls, [])
+        self.assertEqual(saves, ["manual"])
+        self.assertTrue(api._patch_preview_after_save)
+
+    def test_build_patch_preview_resumes_after_save(self):
+        tasks = _DeferredTasks()
+        api, project, _saves = self._patch_ready_api(tasks)
+        api._patch_preview_after_save = True
+        built = []
+        api.build_patch_preview = lambda: built.append(True)
+
+        api._resume_patch_preview_after_save(project, None)
+
+        self.assertEqual(built, [True])
+        self.assertFalse(api._patch_preview_after_save)
 
 
 class DocumentTextReaderTest(unittest.TestCase):

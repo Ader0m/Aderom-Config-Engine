@@ -45,7 +45,7 @@ class EditorTabs(QTabWidget):
     """Контейнер вкладок. Содержимое вкладок создают модули."""
 
     document_changed = pyqtSignal(str, str)
-    save_requested = pyqtSignal(str, str)
+    save_requested = pyqtSignal(str)
     lexer_status = pyqtSignal(str)
 
     def __init__(self, events=None, commands=None, parent=None, can_edit=None,
@@ -138,7 +138,9 @@ class EditorTabs(QTabWidget):
     def _on_editor_save(self, editor):
         path = editor.current_file
         if path:
-            self.save_requested.emit(str(path), editor.text())
+            # Текст уже отдан в проектный черновик через flush_pending();
+            # повторно копировать его здесь не нужно.
+            self.save_requested.emit(str(path))
 
     def _on_editor_dirty(self, editor, dirty):
         tab_id = self._tab_id_for_widget(editor)
@@ -284,17 +286,76 @@ class EditorTabs(QTabWidget):
         self._busy_icon_cache = QIcon(pixmap)
         return self._busy_icon_cache
 
-    def mark_clean(self, path, text=None):
-        """Снять признак несохранённых изменений у вкладки файла."""
+    def mark_clean(self, path, text=None, edit_states=None):
+        """Снять признак несохранённых изменений у вкладки файла.
+
+        ``edit_states`` — снимок ``edit_states()`` на момент запуска
+        сохранения. Для вкладок из снимка полный текст не копируется.
+        """
         path = str(path)
-        for widget in self._tab_ids.values():
+        marked = 0
+        for tab_id, widget in self._tab_ids.items():
             if not isinstance(widget, CodeEditor):
                 continue
             if str(widget.current_file) != path:
                 continue
-            if text is not None and widget.text() != str(text):
+            if edit_states is not None:
+                state = edit_states.get(tab_id)
+                if state is None or state[1]:
+                    # Вкладка появилась после снимка или её текст ещё
+                    # не отдан в черновик: не помечаем её сохранённой.
+                    continue
+                if widget.mark_clean(
+                    text,
+                    expected_generation=state[0],
+                ):
+                    marked += 1
                 continue
-            widget.mark_clean(text)
+            if widget.mark_clean(text):
+                marked += 1
+        return marked
+
+    def mark_clean_many(self, saved_texts, edit_states=None):
+        """Снять dirty сразу у нескольких файлов за один проход.
+
+        ``saved_texts``: путь -> сохранённый текст. Один проход по
+        вкладкам дешевле, чем отдельный ``mark_clean`` на каждый файл.
+        """
+        if not saved_texts:
+            return 0
+        wanted = {
+            str(Path(path)): text
+            for path, text in saved_texts.items()
+            if path is not None
+        }
+        marked = 0
+        for tab_id, widget in self._tab_ids.items():
+            if not isinstance(widget, CodeEditor):
+                continue
+            path = str(widget.current_file or "")
+            if path not in wanted:
+                continue
+            if edit_states is not None:
+                state = edit_states.get(tab_id)
+                if state is None or state[1]:
+                    continue
+                if widget.mark_clean(
+                    wanted[path],
+                    expected_generation=state[0],
+                ):
+                    marked += 1
+                continue
+            if widget.mark_clean(wanted[path]):
+                marked += 1
+        return marked
+
+    def edit_states(self):
+        """Снимок поколений правок и pending-текста по вкладкам."""
+        return {
+            tab_id: (widget.edit_generation, widget.has_pending)
+            for tab_id, widget in self._tab_ids.items()
+            if isinstance(widget, CodeEditor)
+        }
 
     def reload_path(self, path, text, baseline_text=None, change_ranges=None):
         """Перечитать открытую вкладку файла из проекта."""
@@ -520,9 +581,29 @@ class EditorTabs(QTabWidget):
         )
         return True
 
-    def flush_pending(self):
-        """Зафиксировать отложенный текст всех вкладок."""
-        for widget in list(self._tab_ids.values()):
+    def flush_pending(self, paths=None):
+        """Зафиксировать отложенный текст вкладок.
+
+        ``paths=None`` — все вкладки. Иначе только вкладки указанных
+        файлов: Ctrl+S и закрытие вкладки не должны копировать текст
+        остальных больших документов.
+        """
+        wanted = None
+        if paths is not None:
+            wanted = {
+                str(Path(path))
+                for path in paths
+                if path is not None
+            }
+            if not wanted:
+                return
+        for tab_id, widget in list(self._tab_ids.items()):
+            if wanted is not None:
+                path = self._tab_source_paths.get(tab_id)
+                if path is None:
+                    path = getattr(widget, "current_file", None)
+                if path is None or str(Path(path)) not in wanted:
+                    continue
             flush = getattr(widget, "flush_pending", None)
             if callable(flush):
                 try:

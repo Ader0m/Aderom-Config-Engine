@@ -118,6 +118,7 @@ class FileTreeWidget(QTreeWidget):
         )
 
         self.forest = None
+        self._projection = None
         self._drive_item = None
         self._path_to_item = {}     # str(Path) реального узла -> item
         self._folder_items = {}     # key виртуальной папки -> item
@@ -184,6 +185,7 @@ class FileTreeWidget(QTreeWidget):
     # -------------------------------------------------- загрузка проекции
     def load_forest(self, forest):
         self.forest = forest
+        self._projection = None
         self.clear()
         self._path_to_item.clear()
         self._folder_items.clear()
@@ -211,6 +213,103 @@ class FileTreeWidget(QTreeWidget):
             item = self._path_to_item.get(str(Path(forest.system_root)))
             if item is not None:
                 item.setExpanded(True)
+
+    def load_projection(self, projection):
+        """Загрузить лёгкую проекцию путей без построения ``LtxForest``."""
+        self.forest = None
+        self._projection = projection
+        self.clear()
+        self._path_to_item.clear()
+        self._folder_items.clear()
+        self._child_index.clear()
+        self._group_children.clear()
+        self._populated.clear()
+
+        paths = [
+            Path(path)
+            for path in (getattr(projection, "paths", ()) or ())
+        ]
+        self._drive_item = SortableTreeWidgetItem(
+            self,
+            [
+                str(getattr(projection, "title", "Проекция")),
+                str(len(paths)),
+                "",
+            ],
+        )
+        self._drive_item.setData(0, Qt.UserRole, DRIVE_KEY)
+        self._drive_item.setIcon(
+            0,
+            self.style().standardIcon(QStyle.SP_DirIcon),
+        )
+        self._drive_item.setExpanded(True)
+
+        tree = {"dirs": {}, "files": []}
+        for path in paths:
+            parts = path.parts
+            if not parts:
+                continue
+            node = tree
+            for part in parts[:-1]:
+                node = node["dirs"].setdefault(
+                    part,
+                    {"dirs": {}, "files": []},
+                )
+            node["files"].append(path)
+
+        self._populate_projection(self._drive_item, DRIVE_KEY, tree)
+        self.sortByColumn(
+            self.sortColumn(),
+            self.header().sortIndicatorOrder(),
+        )
+
+    @staticmethod
+    def _projection_count(node):
+        return len(node["files"]) + sum(
+            FileTreeWidget._projection_count(child)
+            for child in node["dirs"].values()
+        )
+
+    def _populate_projection(self, parent_item, parent_key, node):
+        sorting_was = self.isSortingEnabled()
+        self.setSortingEnabled(False)
+        self.setUpdatesEnabled(False)
+        try:
+            for name in sorted(node["dirs"], key=str.casefold):
+                child = node["dirs"][name]
+                folder_key = (
+                    FOLDER_PREFIX + parent_key + ">::" + name
+                )
+                total = self._projection_count(child)
+                direct = len(child["dirs"]) + len(child["files"])
+                item = SortableTreeWidgetItem(
+                    [name, str(total), str(direct)]
+                )
+                item.setData(0, Qt.UserRole, folder_key)
+                item.setIcon(
+                    0,
+                    self.style().standardIcon(QStyle.SP_DirIcon),
+                )
+                self._folder_items[folder_key] = item
+                self._child_index[(parent_key, name)] = item
+                parent_item.addChild(item)
+                self._populate_projection(item, folder_key, child)
+
+            for path in sorted(node["files"], key=lambda p: str(p).lower()):
+                key = str(path)
+                item = SortableTreeWidgetItem([path.name, "1", "0"])
+                item.setData(0, Qt.UserRole, key)
+                item.setIcon(
+                    0,
+                    self.style().standardIcon(QStyle.SP_FileIcon),
+                )
+                self._path_to_item[key] = item
+                self._child_index[(parent_key, path.name)] = item
+                parent_item.addChild(item)
+        finally:
+            self.setUpdatesEnabled(True)
+            if sorting_was:
+                self.setSortingEnabled(True)
 
     # -------------------------------------------------- наполнение узлов
     def _populate(self, parent_item, parent_key, entries):
@@ -379,6 +478,18 @@ class FileTreeWidget(QTreeWidget):
 
     def reveal_path(self, path):
         """Раскрыть цепочку реальных родителей и виртуальных папок, выделить узел."""
+        if self._projection is not None:
+            item = self._path_to_item.get(str(Path(path)))
+            if item is None:
+                return
+            parent = item.parent()
+            while parent is not None:
+                parent.setExpanded(True)
+                parent = parent.parent()
+            self.setCurrentItem(item)
+            self.scrollToItem(item)
+            return
+
         if self.forest is None or self._drive_item is None:
             return
 

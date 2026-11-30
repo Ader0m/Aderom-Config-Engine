@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 
+from PyQt5 import sip
 from PyQt5.QtCore import QEvent, QObject, QPoint, QRect, QTimer, Qt
 from PyQt5.QtWidgets import QApplication
 
@@ -229,7 +230,8 @@ class HintController(QObject):
         return False
 
     def _popup_visible(self):
-        if self._popup is None:
+        if self._popup is None or sip.isdeleted(self._popup):
+            self._popup = None
             return False
         try:
             return self._popup.isVisible()
@@ -405,13 +407,18 @@ class HintController(QObject):
                 previous_insert = current.insert_text
 
         popup = self._ensure_popup()
-        if popup is None:
+        if popup is None or sip.isdeleted(popup):
             return
-        popup.set_items(items, total)
-        if previous_insert:
-            popup.select_insert(previous_insert)
-        else:
-            popup.select_first()
+        try:
+            popup.set_items(items, total)
+            if previous_insert:
+                popup.select_insert(previous_insert)
+            else:
+                popup.select_first()
+        except RuntimeError:
+            # Popup удалён вместе с окном между _ensure_popup и вызовом.
+            self._popup = None
+            return
 
         self._result = result
         self._signature = signature
@@ -424,6 +431,8 @@ class HintController(QObject):
         self._showing_popup = True
         try:
             popup.show_for(anchor)
+        except RuntimeError:
+            self._popup = None
         finally:
             self._showing_popup = False
 
@@ -512,7 +521,8 @@ class HintController(QObject):
                 pass
 
     def _commit_row_impl(self, row):
-        if self._popup is None:
+        if self._popup is None or sip.isdeleted(self._popup):
+            self._popup = None
             return
         index = self._popup.model.index(int(row), 0)
         if index.isValid():
@@ -522,10 +532,18 @@ class HintController(QObject):
     # -------------------------------------------------- popup
     def _ensure_popup(self):
         if self._popup is not None:
-            return self._popup
+            if sip.isdeleted(self._popup):
+                # Окно-владелец могло быть закрыто, а popup удалён
+                # вместе с ним. Старый wrapper нельзя использовать:
+                # setCurrentIndex/scrollTo по нему падают в C++.
+                self._popup = None
+            else:
+                return self._popup
         try:
             window = self._adapter.widget().window()
         except Exception:
+            return None
+        if window is None or sip.isdeleted(window):
             return None
         self._popup = HintPopup(window)
         self._popup.item_activated.connect(self._commit_row)
@@ -533,10 +551,13 @@ class HintController(QObject):
 
     def _hide_popup(self):
         if self._popup is not None:
-            try:
-                self._popup.hide_popup()
-            except RuntimeError:
+            if sip.isdeleted(self._popup):
                 self._popup = None
+            else:
+                try:
+                    self._popup.hide_popup()
+                except RuntimeError:
+                    self._popup = None
         self._remove_window_filter()
 
     def _install_window_filter(self):

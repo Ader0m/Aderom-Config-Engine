@@ -14,8 +14,8 @@ from PyQt5.QtCore import QEvent
 from PyQt5.QtWidgets import QMainWindow
 
 from core.semantic.query import SectionQueryService
-from ui.platform.resolved import ResolvedDocumentMixin
-from ui.platform.section_card import SectionCardMixin
+from ui.controllers.resolved import ResolvedDocumentMixin
+from ui.controllers.section_card import SectionCardMixin
 from ui.section_card import SectionCardDialog
 
 _app = qapp()

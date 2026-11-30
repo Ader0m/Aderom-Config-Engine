@@ -247,19 +247,47 @@ class DraftStore:
         return Path(project_dir) / DRAFTS_DIR / self.text_filename(path)
 
     @staticmethod
+    def apply_change_map(payload, change_ranges, revision) -> Dict[str, object]:
+        """Записать карту изменений в payload черновика.
+
+        Единственный владелец сериализации ``change_map``: вызывающий
+        передаёт только диапазоны и ревизию.
+        """
+        result = dict(payload)
+        revision = int(revision)
+        result["revision"] = revision
+        change_map = serialize_change_map(change_ranges, revision)
+        if change_map is not None:
+            result["change_map"] = change_map
+        else:
+            result.pop("change_map", None)
+        return result
+
+    @classmethod
     def build_text_payload(
+        cls,
         draft: ProjectDraft,
         saved_text=None,
         saved_at=None,
+        change_ranges=None,
+        revision=None,
     ) -> Dict[str, object]:
         current = str(draft.current_text or "")
         original = str(draft.original_text or "")
         saved = current if saved_text is None else str(saved_text)
+        effective_revision = int(
+            draft.revision if revision is None else revision
+        )
+        effective_ranges = (
+            draft.change_ranges
+            if change_ranges is None
+            else change_ranges
+        )
         payload = {
             "path": str(draft.path),
             "current_text": _pack_text(current),
             "is_new": bool(draft.is_new),
-            "revision": int(draft.revision),
+            "revision": effective_revision,
             "updated_at": draft.updated_at,
             "saved_at": (
                 draft.saved_at if saved_at is None else float(saved_at)
@@ -269,13 +297,11 @@ class DraftStore:
             payload["original_text"] = _pack_text(original)
         if saved != current:
             payload["saved_text"] = _pack_text(saved)
-        change_map = serialize_change_map(
-            draft.change_ranges,
-            draft.revision,
+        return cls.apply_change_map(
+            payload,
+            effective_ranges,
+            effective_revision,
         )
-        if change_map is not None:
-            payload["change_map"] = change_map
-        return payload
 
     def read_text_drafts(self, project_dir) -> List[ProjectDraft]:
         folder = Path(project_dir) / DRAFTS_DIR
@@ -441,17 +467,28 @@ class DraftStore:
             / self.resolved_filename(draft)
         )
 
-    @staticmethod
+    @classmethod
     def build_resolved_payload(
+        cls,
         draft: ProjectResolvedDraft,
         saved_text=None,
         saved_at=None,
+        change_ranges=None,
+        revision=None,
     ) -> Dict[str, object]:
         current = str(draft.current_text or "")
         original = str(draft.original_text or "")
         saved = current if saved_text is None else str(saved_text)
         if saved == current + current:
             saved = current
+        effective_revision = int(
+            draft.revision if revision is None else revision
+        )
+        effective_ranges = (
+            draft.change_ranges
+            if change_ranges is None
+            else change_ranges
+        )
 
         data = {
             "version": RESOLVED_DRAFT_VERSION,
@@ -460,7 +497,7 @@ class DraftStore:
             "title": draft.title,
             "current_text": _pack_text(current),
             "line_sources": _serialize_line_sources(draft.line_sources),
-            "revision": int(draft.revision),
+            "revision": effective_revision,
             "updated_at": draft.updated_at,
             "saved_at": (
                 draft.saved_at if saved_at is None else float(saved_at)
@@ -472,13 +509,11 @@ class DraftStore:
             data["original_text"] = _pack_text(original)
         if saved != current:
             data["saved_text"] = _pack_text(saved)
-        change_map = serialize_change_map(
-            draft.change_ranges,
-            draft.revision,
+        return cls.apply_change_map(
+            data,
+            effective_ranges,
+            effective_revision,
         )
-        if change_map is not None:
-            data["change_map"] = change_map
-        return data
 
     def read_resolved_drafts(
         self,

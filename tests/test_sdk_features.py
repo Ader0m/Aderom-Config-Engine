@@ -113,6 +113,8 @@ class CapabilityProtocolsTest(unittest.TestCase):
                 "item_entry",
                 "plan_item_creation",
                 "creation_paths",
+                "item_text_edit_path",
+                "plan_item_text_edit",
                 "parent_fields",
             },
             ItemSectionDropApi: {"accept_item_section"},

@@ -29,6 +29,7 @@ from core.tools.paths import path_key
 
 SNIPPET_LIMIT = 240
 PROGRESS_EVERY = 25
+DEFAULT_MAX_RESULT_FILES = 500
 
 
 class TextSearchCancelled(Exception):
@@ -48,19 +49,26 @@ class TextSearchMatch:
 
 @dataclass(frozen=True)
 class TextSearchResult:
-    """Результат поиска: список файлов и агрегаты для статуса."""
+    """Результат поиска: показанные файлы и агрегаты для статуса."""
 
     query: str
     files_scanned: int
     matches: tuple
+    snapshot_id: str = ""
+    overlay_revision: str = ""
+    matched_files: int = 0
+    matched_total: int = 0
+    truncated: bool = False
 
     @property
     def files_matched(self) -> int:
-        return len(self.matches)
+        return self.matched_files or len(self.matches)
 
     @property
     def total_matches(self) -> int:
-        return sum(item.matches for item in self.matches)
+        return self.matched_total or sum(
+            item.matches for item in self.matches
+        )
 
 
 def search_text_files(
@@ -73,21 +81,45 @@ def search_text_files(
     log: Optional[Callable[[str], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
     progress: Optional[Callable[[int, int, str], None]] = None,
+    snapshot_id: str = "",
+    overlay_revision: str = "",
+    max_files: Optional[int] = DEFAULT_MAX_RESULT_FILES,
 ) -> TextSearchResult:
     """Найти литеральную подстроку во всех текстовых файлах VFS.
 
     ``root_dir`` — каталог сканирования VFS (``forest.scan_dir``).
     ``source_files`` — карта ``{path: text}`` из overlay проекта.
+    ``snapshot_id``/``overlay_revision`` привязывают результат к снимку.
     ``cancel_check`` вызывается перед чтением каждого файла и внутри
     строк; ``progress(done, total, message)`` — по мере обхода.
+    ``max_files`` ограничивает число файлов в ``matches``; ``0``/``None``
+    — без ограничения. Полные счётчики сохраняются в результате.
     """
+    snapshot_id = str(snapshot_id or "")
+    overlay_revision = str(overlay_revision or "")
+    limit = int(max_files or 0)
+    if limit < 0:
+        limit = 0
+
     needle = str(query or "")
     if not needle:
-        return TextSearchResult(query="", files_scanned=0, matches=())
+        return TextSearchResult(
+            query="",
+            files_scanned=0,
+            matches=(),
+            snapshot_id=snapshot_id,
+            overlay_revision=overlay_revision,
+        )
 
     root = normalize_path(root_dir) if root_dir else None
     if root is None:
-        return TextSearchResult(query=needle, files_scanned=0, matches=())
+        return TextSearchResult(
+            query=needle,
+            files_scanned=0,
+            matches=(),
+            snapshot_id=snapshot_id,
+            overlay_revision=overlay_revision,
+        )
 
     allowed = {
         str(suffix).lower()
@@ -125,6 +157,8 @@ def search_text_files(
     )
     total = len(paths)
     found = []
+    matched_files = 0
+    matched_total = 0
     scanned = 0
 
     for index, path in enumerate(paths, 1):
@@ -154,19 +188,32 @@ def search_text_files(
             cancel_check,
         )
         if match is not None:
-            found.append(match)
+            matched_files += 1
+            matched_total += match.matches
+            if not limit or len(found) < limit:
+                found.append(match)
         _report_progress(progress, index, total, path, root)
 
     result = TextSearchResult(
         query=needle,
         files_scanned=scanned,
         matches=tuple(found),
+        snapshot_id=snapshot_id,
+        overlay_revision=overlay_revision,
+        matched_files=matched_files,
+        matched_total=matched_total,
+        truncated=bool(limit and matched_files > len(found)),
     )
     if log is not None:
         log(
             "поиск по VFS: проверено файлов %d, совпадений %d в %d"
             % (scanned, result.total_matches, result.files_matched)
         )
+        if result.truncated:
+            log(
+                "поиск по VFS: показано файлов %d из %d"
+                % (len(result.matches), result.files_matched)
+            )
     return result
 
 

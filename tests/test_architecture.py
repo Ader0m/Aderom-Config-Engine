@@ -719,6 +719,33 @@ class ArchitectureBoundaryTest(unittest.TestCase):
 class PlatformBoundaryTest(unittest.TestCase):
     """Платформа не знает команды конкретного модуля и его виджеты."""
 
+    def test_platform_does_not_import_ui(self):
+        """``ui/platform`` — платформа, а не UI: импорт ``ui.*`` запрещён."""
+        offenders = []
+        for path in _files("ui/platform"):
+            for name in _import_names(path):
+                if name == "ui":
+                    offenders.append("%s -> %s" % (_rel(path), name))
+                    continue
+                if not name.startswith("ui."):
+                    continue
+                if name == "ui.platform" or name.startswith(
+                    "ui.platform."
+                ):
+                    continue
+                offenders.append("%s -> %s" % (_rel(path), name))
+        self.assertEqual(offenders, [])
+
+    def test_platform_does_not_import_qt_widgets(self):
+        offenders = []
+        for path in _files("ui/platform"):
+            for name in _import_names(path):
+                if name == "PyQt5.QtWidgets" or name.startswith(
+                    "PyQt5.QtWidgets."
+                ):
+                    offenders.append("%s -> %s" % (_rel(path), name))
+        self.assertEqual(offenders, [])
+
     def test_platform_does_not_reference_base_namespace(self):
         offenders = []
         for path in _files("ui/platform"):

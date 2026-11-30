@@ -7,7 +7,7 @@
   "author": "ACE",
   "entrypoint": "module:MODULE",
   "sdk": {
-    "min": "0.14.0"
+    "min": "0.15.0"
   },
   "requires": [],
   "optional_requires": [],
@@ -16,7 +16,7 @@
   "provides": [
     {
       "name": "items.catalog",
-      "version": "1.0.0"
+      "version": "1.1.0"
     },
     {
       "name": "item.section.dragdrop",

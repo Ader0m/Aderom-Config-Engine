@@ -10,7 +10,7 @@ from tests.qt_support import qapp
 
 from PyQt5.QtCore import QEventLoop, QTimer
 
-from ui.operations import (
+from ui.platform.operations import (
     CANCELLED,
     DONE,
     FAILED,
@@ -18,7 +18,7 @@ from ui.operations import (
     RUNNING,
     OperationRegistry,
 )
-from ui.tasks import TaskService, current_task
+from ui.platform.tasks import TaskService, current_task
 from ui.platform.sdk_bridge.tasks import TaskApiAdapter
 
 
@@ -183,7 +183,7 @@ class TaskServiceTest(unittest.TestCase):
         def bad_log(_message):
             raise RuntimeError("log failed")
 
-        with self.assertLogs("ui.tasks", level="ERROR"):
+        with self.assertLogs("ui.platform.tasks", level="ERROR"):
             service.run(
                 lambda log: (log("progress"), 42)[1],
                 on_done=lambda result, error: done.append((result, error)),
@@ -204,7 +204,7 @@ class TaskServiceTest(unittest.TestCase):
             called.append(True)
             raise RuntimeError("done failed")
 
-        with self.assertLogs("ui.tasks", level="ERROR"):
+        with self.assertLogs("ui.platform.tasks", level="ERROR"):
             service.run(lambda _log: 1, on_done=bad_done)
             self.assertTrue(self._wait_until(lambda: called))
             self.assertTrue(self._wait_until(

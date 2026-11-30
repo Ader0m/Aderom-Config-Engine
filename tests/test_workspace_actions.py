@@ -7,7 +7,11 @@ from pathlib import Path
 from tests.support import SRC  # noqa: F401
 
 from sdk.contracts import Events
-from ui.operations import OperationRegistry, OperationSnapshot, RUNNING
+from ui.platform.operations import (
+    OperationRegistry,
+    OperationSnapshot,
+    RUNNING,
+)
 from ui.platform.workspace_actions import WorkspaceActions
 
 

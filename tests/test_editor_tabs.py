@@ -286,6 +286,90 @@ class EditorTabsTest(unittest.TestCase):
         self.assertEqual(closed, {"a", "b", "c", "ui.editor"})
         tabs.close()
 
+    def test_flush_pending_can_target_one_path(self):
+        tabs = EditorTabs()
+        self.addCleanup(tabs.deleteLater)
+        path_a = Path("a.ltx")
+        path_b = Path("b.ltx")
+        tabs.show_text(
+            "[a]\n",
+            "A",
+            readonly=False,
+            source_path=path_a,
+            tab_id="a",
+        )
+        tabs.show_text(
+            "[b]\n",
+            "B",
+            readonly=False,
+            source_path=path_b,
+            tab_id="b",
+        )
+        editor_a = tabs.get_tab("a")
+        editor_b = tabs.get_tab("b")
+        seen = []
+        editor_a.content_changed.connect(
+            lambda text: seen.append(("a", text))
+        )
+        editor_b.content_changed.connect(
+            lambda text: seen.append(("b", text))
+        )
+        editor_a.editor.setText("[a]\nx = 1\n")
+        editor_b.editor.setText("[b]\ny = 1\n")
+
+        tabs.flush_pending([path_a])
+
+        self.assertEqual(seen, [("a", "[a]\nx = 1\n")])
+
+    def test_mark_clean_many_marks_only_saved_paths(self):
+        tabs = EditorTabs()
+        self.addCleanup(tabs.deleteLater)
+        path = Path("a.ltx")
+        tabs.show_text(
+            "[a]\n",
+            "A",
+            readonly=False,
+            source_path=path,
+            tab_id="a",
+        )
+        editor = tabs.get_tab("a")
+        editor.editor.setText("[a]\nx = 1\n")
+        editor.flush_pending()
+        states = tabs.edit_states()
+
+        marked = tabs.mark_clean_many(
+            {str(path): "[a]\nx = 1\n"},
+            states,
+        )
+
+        self.assertEqual(marked, 1)
+        self.assertFalse(editor.is_dirty)
+
+    def test_mark_clean_many_skips_pending_text(self):
+        tabs = EditorTabs()
+        self.addCleanup(tabs.deleteLater)
+        path = Path("a.ltx")
+        tabs.show_text(
+            "[a]\n",
+            "A",
+            readonly=False,
+            source_path=path,
+            tab_id="a",
+        )
+        editor = tabs.get_tab("a")
+        editor.editor.setText("[a]\nx = 1\n")
+        editor.flush_pending()
+        editor.editor.setText("[a]\nx = 2\n")
+        states = tabs.edit_states()
+
+        marked = tabs.mark_clean_many(
+            {str(path): "[a]\nx = 1\n"},
+            states,
+        )
+
+        self.assertEqual(marked, 0)
+        self.assertTrue(editor.is_dirty)
+
 
 class EditorTabsOpenPublishTest(unittest.TestCase):
     def setUp(self):

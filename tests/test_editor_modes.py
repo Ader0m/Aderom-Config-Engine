@@ -2,6 +2,7 @@
 """Режимы редактора: raw, draft, resolved, preview."""
 
 import unittest
+from unittest.mock import patch
 
 from tests.support import SRC  # noqa: F401
 
@@ -86,7 +87,8 @@ class EditorModeTest(unittest.TestCase):
         self.assertTrue(self._has_change_marker(editor.editor, 1))
         self.assertFalse(self._has_change_marker(editor.editor, 0))
 
-    def test_code_editor_marks_draft_changes_on_reopen(self):
+    def test_code_editor_does_not_compute_diff_without_app_ranges(self):
+        """Diff — ответственность app; UI без готовой карты не угадывает."""
         editor = CodeEditor()
         self.addCleanup(editor.deleteLater)
         editor.open_file(
@@ -95,9 +97,45 @@ class EditorModeTest(unittest.TestCase):
             baseline_text="one\ntwo\nthree\n",
         )
 
+        self.assertFalse(self._has_change_marker(editor.editor, 1))
+        self.assertFalse(self._has_change_marker(editor.editor, 0))
+        self.assertFalse(self._has_change_marker(editor.editor, 2))
+
+        editor.set_change_ranges(((1, 2),))
         self.assertTrue(self._has_change_marker(editor.editor, 1))
         self.assertFalse(self._has_change_marker(editor.editor, 0))
         self.assertFalse(self._has_change_marker(editor.editor, 2))
+
+    def test_scroll_markers_reposition_after_vertical_resize(self):
+        editor = CodeEditor()
+        self.addCleanup(editor.deleteLater)
+        editor.resize(500, 500)
+        editor.show()
+        editor.show_text(
+            "".join("line %d\n" % i for i in range(1, 101)),
+            "a.ltx",
+            readonly=True,
+            change_ranges=((10, 20),),
+        )
+        self.app.processEvents()
+
+        markers = editor._change_margin._scroll_markers
+        before = markers._mark_rects()
+        self.assertTrue(before)
+
+        editor.resize(500, 250)
+        self.app.processEvents()
+        after = markers._mark_rects()
+        self.assertTrue(after)
+        self.assertNotEqual(
+            [rect.y() for rect in before],
+            [rect.y() for rect in after],
+        )
+        scrollbar = editor.editor.verticalScrollBar()
+        for rect in after:
+            self.assertGreaterEqual(rect.top(), 0)
+            self.assertLessEqual(rect.bottom(), scrollbar.height() - 1)
+        editor.hide()
 
     def test_resolved_view_marks_draft_changes_after_save(self):
         view = ResolvedView()
@@ -177,6 +215,48 @@ class EditorModeTest(unittest.TestCase):
 
         editor.mark_clean()
         self.assertFalse(editor.is_dirty)
+
+    def test_mark_clean_generation_does_not_copy_full_text(self):
+        editor = CodeEditor()
+        self.addCleanup(editor.deleteLater)
+        editor.set_editable(True)
+        editor.open_file("a.ltx", text="[a]\nx = 1\n")
+
+        editor.editor.setText("[a]\nx = 2\n")
+        editor.flush_pending()
+        generation = editor.edit_generation
+
+        with patch.object(
+            editor,
+            "text",
+            side_effect=AssertionError("полный текст не должен копироваться"),
+        ):
+            self.assertTrue(
+                editor.mark_clean(
+                    "[a]\nx = 2\n",
+                    expected_generation=generation,
+                )
+            )
+        self.assertFalse(editor.is_dirty)
+
+    def test_mark_clean_generation_keeps_dirty_after_new_edit(self):
+        editor = CodeEditor()
+        self.addCleanup(editor.deleteLater)
+        editor.set_editable(True)
+        editor.open_file("a.ltx", text="[a]\nx = 1\n")
+
+        editor.editor.setText("[a]\nx = 2\n")
+        editor.flush_pending()
+        generation = editor.edit_generation
+
+        editor.editor.setText("[a]\nx = 3\n")
+        self.assertFalse(
+            editor.mark_clean(
+                "[a]\nx = 2\n",
+                expected_generation=generation,
+            )
+        )
+        self.assertTrue(editor.is_dirty)
 
     def test_resolved_view_mode(self):
         view = ResolvedView()

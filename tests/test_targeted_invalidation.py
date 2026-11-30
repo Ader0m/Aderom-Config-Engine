@@ -157,6 +157,27 @@ class ProjectEditInvalidationTest(unittest.TestCase):
             self.assertEqual(services.full_invalidations, 0)
             self.assertIsNone(api._project_prebuild_roots)
 
+    def test_document_change_marks_patch_preview_stale(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "configs" / "system.ltx"
+            child = Path(d) / "configs" / "misc" / "shared.ltx"
+            forest = _Forest(
+                [root],
+                include_parents={child: {root}},
+            )
+            api, _services = self._api(d, forest)
+            calls = []
+            api._patch_preview_dialog = SimpleNamespace(
+                set_stale=lambda stale, reason="": calls.append((stale, reason)),
+            )
+            api._patch_preview_stale = False
+
+            api.on_document_changed(child, "[sec]\nx = 1\n")
+
+            self.assertTrue(api._patch_preview_stale)
+            self.assertTrue(calls)
+            self.assertEqual(api._patch_preview_token, "")
+
     def test_saving_child_invalidates_only_its_root(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d) / "configs" / "system.ltx"

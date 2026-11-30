@@ -3,6 +3,7 @@
 
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -12,7 +13,12 @@ from PyQt5.QtWidgets import QMessageBox
 from tests.qt_support import qapp
 from tests.support import SRC  # noqa: F401
 
-from app.patching.models import PreviewItem, ProjectPatchPreview
+from app.patching.models import (
+    PreviewItem,
+    PreviewStaleError,
+    ProjectPatchPreview,
+)
+from app.patching.preview import apply_roundtrip_reports
 from app.projects import Project
 from core.patching.models import (
     GeneratedPatch,
@@ -21,7 +27,7 @@ from core.patching.models import (
     PatchTarget,
     VerificationResult,
 )
-from ui.platform.project_controller import ProjectControllerMixin
+from ui.controllers.project_controller import ProjectControllerMixin
 
 _app = qapp()
 
@@ -57,7 +63,11 @@ def _preview(project):
         kind="file",
         rollback_paths=(source,),
     )
-    return ProjectPatchPreview(project=project, items=(item,))
+    return ProjectPatchPreview(
+        project=project,
+        items=(item,),
+        revision_token="TOKEN",
+    )
 
 
 class _Tasks:
@@ -96,6 +106,9 @@ class _Controller(ProjectControllerMixin):
         self._forest = forest
         self.asset_types = _AssetTypes()
         self._patch_write_running = False
+        self._patch_preview_stale = False
+        self._patch_preview_token = "TOKEN"
+        self._patch_preview_dialog = None
         self.errors = []
         self.statuses = []
         self.logs = []
@@ -140,16 +153,16 @@ class PatchWriteAsyncTest(unittest.TestCase):
             )
 
             with patch(
-                "ui.platform.project_controller.patch_write_enabled",
+                "ui.controllers.project_controller.patch_write_enabled",
                 return_value=True,
             ), patch(
-                "ui.platform.project_controller.QFileDialog.getExistingDirectory",
+                "ui.controllers.project_controller.QFileDialog.getExistingDirectory",
                 return_value=d,
             ), patch(
-                "ui.platform.project_controller.write_preview_use_case",
+                "ui.controllers.project_controller.write_preview_use_case",
                 return_value=result,
             ) as use_case, patch(
-                "ui.platform.project_controller.QMessageBox.information",
+                "ui.controllers.project_controller.QMessageBox.information",
             ):
                 started = controller.write_preview(preview)
 
@@ -165,8 +178,100 @@ class PatchWriteAsyncTest(unittest.TestCase):
                 call["on_done"](background, None)
 
             self.assertFalse(controller._patch_write_running)
+            self.assertTrue(controller._patch_preview_stale)
+            self.assertEqual(controller._patch_preview_token, "")
             self.assertTrue(controller.statuses)
             self.assertIn("Патч-мод создан", controller.statuses[-1])
+
+    def test_preview_stale_error_from_task_marks_dialog_stale(self):
+        with tempfile.TemporaryDirectory() as d:
+            project, _forest, _services, controller = self._controller(d)
+            stale_calls = []
+            finish_calls = []
+            controller._patch_preview_dialog = SimpleNamespace(
+                set_stale=lambda stale, reason="": stale_calls.append(
+                    (stale, reason)
+                ),
+                finish_write=lambda result, error: finish_calls.append(
+                    (result, error)
+                ),
+                set_log_lines=lambda _lines: None,
+                append_log=lambda _message: None,
+            )
+
+            with patch(
+                "ui.controllers.project_controller.patch_write_enabled",
+                return_value=True,
+            ), patch(
+                "ui.controllers.project_controller."
+                "QFileDialog.getExistingDirectory",
+                return_value=d,
+            ), patch(
+                "ui.controllers.project_controller.write_preview_use_case",
+                side_effect=PreviewStaleError("Проект изменился"),
+            ):
+                started = controller.write_preview(_preview(project))
+                self.assertTrue(started)
+                call = controller.tasks.calls[-1]
+                with self.assertRaises(PreviewStaleError) as ctx:
+                    call["fn"](lambda _message: None)
+                call["on_done"](None, ctx.exception)
+
+            self.assertFalse(controller._patch_write_running)
+            self.assertTrue(controller._patch_preview_stale)
+            self.assertEqual(controller._patch_preview_token, "")
+            self.assertTrue(finish_calls)
+            self.assertTrue(stale_calls)
+            self.assertTrue(controller.errors)
+
+    def test_stale_preview_is_rejected_before_write(self):
+        with tempfile.TemporaryDirectory() as d:
+            project, _forest, _services, controller = self._controller(d)
+            controller._patch_preview_stale = True
+
+            with patch(
+                "ui.controllers.project_controller.patch_write_enabled",
+                return_value=True,
+            ):
+                started = controller.write_preview(_preview(project))
+
+            self.assertFalse(started)
+            self.assertTrue(controller.errors)
+            self.assertIn("устарел", controller.errors[0])
+
+    def test_preview_token_mismatch_marks_preview_stale(self):
+        with tempfile.TemporaryDirectory() as d:
+            project, _forest, _services, controller = self._controller(d)
+            controller._patch_preview_token = "OTHER"
+
+            with patch(
+                "ui.controllers.project_controller.patch_write_enabled",
+                return_value=True,
+            ):
+                started = controller.write_preview(_preview(project))
+
+            self.assertFalse(started)
+            self.assertTrue(controller._patch_preview_stale)
+            self.assertEqual(controller._patch_preview_token, "")
+            self.assertTrue(controller.errors)
+            self.assertIn("устарел", controller.errors[0])
+
+    def test_direct_project_change_marks_preview_stale_before_write(self):
+        with tempfile.TemporaryDirectory() as d:
+            project, _forest, _services, controller = self._controller(d)
+            controller.project.content_revision = 2
+            preview = replace(_preview(project), content_revision=1)
+
+            with patch(
+                "ui.controllers.project_controller.patch_write_enabled",
+                return_value=True,
+            ):
+                started = controller.write_preview(preview)
+
+            self.assertFalse(started)
+            self.assertTrue(controller._patch_preview_stale)
+            self.assertTrue(controller.errors)
+            self.assertIn("устарел", controller.errors[0])
 
     def test_second_write_is_rejected_while_running(self):
         with tempfile.TemporaryDirectory() as d:
@@ -174,7 +279,7 @@ class PatchWriteAsyncTest(unittest.TestCase):
             controller._patch_write_running = True
 
             with patch(
-                "ui.platform.project_controller.patch_write_enabled",
+                "ui.controllers.project_controller.patch_write_enabled",
                 return_value=True,
             ):
                 started = controller.write_preview(_preview(project))
@@ -200,11 +305,13 @@ class PatchWriteAsyncTest(unittest.TestCase):
             project, forest, services, controller = self._controller(d)
             preview = _preview(project)
             report = VerificationResult(ok=True)
+            reports = [(preview.items[0], report)]
+            updated = apply_roundtrip_reports(preview, reports)
             controller._show_preview_dialog = Mock()
 
             controller._on_roundtrip_done(
                 preview,
-                [(preview.items[0], report)],
+                (reports, updated, updated.view),
                 None,
                 project,
                 forest,
@@ -212,6 +319,25 @@ class PatchWriteAsyncTest(unittest.TestCase):
 
             shown = controller._show_preview_dialog.call_args[0][0]
             self.assertIs(shown.items[0].roundtrip, report)
+
+    def test_roundtrip_result_from_old_epoch_is_not_shown(self):
+        with tempfile.TemporaryDirectory() as d:
+            project, forest, _services, controller = self._controller(d)
+            controller._patch_preview_epoch = 2
+            controller._patch_preview_stale = True
+            controller._show_preview_dialog = Mock()
+
+            controller._on_roundtrip_done(
+                _preview(project),
+                ([], None, None),
+                None,
+                project,
+                forest,
+                preview_epoch=1,
+            )
+
+            controller._show_preview_dialog.assert_not_called()
+            self.assertTrue(controller._patch_preview_stale)
 
     def test_task_error_resets_running_state(self):
         with tempfile.TemporaryDirectory() as d:

@@ -1,0 +1,275 @@
+{
+  "version": 1,
+  "description": "Единственный реестр архитектурных правил ACE. ID правила обязателен в сообщении проверки и в AGENTS.md.",
+  "rules": [
+    {
+      "id": "LAY-001",
+      "severity": "blocker",
+      "statement": "core не импортирует sdk, app, platform, ui, modules",
+      "layers": ["core"],
+      "check": "imports_forbidden",
+      "params": {
+        "package": "core",
+        "forbidden": ["sdk", "app", "platform", "ui", "modules"]
+      },
+      "doc": "docs/Целевая архитектура приложения.md"
+    },
+    {
+      "id": "LAY-002",
+      "severity": "blocker",
+      "statement": "sdk не импортирует внутренние слои",
+      "layers": ["sdk"],
+      "check": "imports_forbidden",
+      "params": {
+        "package": "sdk",
+        "forbidden": ["core", "app", "platform", "ui", "modules"]
+      },
+      "doc": "docs/Целевая архитектура приложения.md"
+    },
+    {
+      "id": "LAY-003",
+      "severity": "blocker",
+      "statement": "app не импортирует ui, platform, modules",
+      "layers": ["app"],
+      "check": "imports_forbidden",
+      "params": {
+        "package": "app",
+        "forbidden": ["ui", "platform", "modules"]
+      },
+      "doc": "docs/Целевая архитектура приложения.md"
+    },
+    {
+      "id": "LAY-004",
+      "severity": "blocker",
+      "statement": "ui не импортирует core напрямую",
+      "layers": ["ui"],
+      "check": "imports_forbidden",
+      "params": {
+        "package": "ui",
+        "forbidden": ["core"],
+        "allowlist": []
+      },
+      "doc": "docs/Целевая архитектура приложения.md"
+    },
+    {
+      "id": "LAY-005",
+      "severity": "blocker",
+      "statement": "platform не импортирует ui",
+      "layers": ["platform"],
+      "check": "ui_platform_imports",
+      "params": {},
+      "doc": "docs/Целевая архитектура приложения.md"
+    },
+    {
+      "id": "LAY-006",
+      "severity": "blocker",
+      "statement": "modules импортируют только sdk, PyQt и свой пакет",
+      "layers": ["modules"],
+      "check": "modules_imports",
+      "params": {},
+      "doc": "docs/Целевая архитектура модулей.md"
+    },
+    {
+      "id": "LAY-007",
+      "severity": "blocker",
+      "statement": "пакет modules импортирует только ModuleLoader",
+      "layers": ["modules"],
+      "check": "modules_package_isolation",
+      "params": {
+        "allowlist": ["src/ui/module_loader.py"]
+      },
+      "doc": "docs/Целевая архитектура приложения.md"
+    },
+    {
+      "id": "API-001",
+      "severity": "blocker",
+      "statement": "контракты не ищутся через getattr/hasattr по имени",
+      "layers": ["ui", "platform", "app", "core", "modules"],
+      "check": "api_fallback",
+      "params": {
+        "scopes": [
+          {
+            "path": "src/ui/main_window.py",
+            "targets": ["self.api"]
+          },
+          {
+            "path": "src/ui/platform",
+            "targets": ["self.api", "self.tasks", "self._tasks"]
+          },
+          {
+            "path": "src/ui/controllers",
+            "targets": ["self.api", "self.tasks", "self.services"]
+          },
+          {
+            "path": "src/modules",
+            "targets": ["ctx", "self.ctx", "ctx.*", "self.ctx.*"]
+          },
+          {
+            "path": "src/core",
+            "targets": ["self.services"]
+          },
+          {
+            "path": "src/app",
+            "targets": ["self.services"]
+          }
+        ]
+      },
+      "doc": "docs/Целевая архитектура приложения.md"
+    },
+    {
+      "id": "API-002",
+      "severity": "blocker",
+      "statement": "модуль не выбирает необязательный контракт ctx через callable",
+      "layers": ["modules"],
+      "check": "callable_fallback",
+      "params": {
+        "scope": "src/modules"
+      },
+      "doc": "docs/Целевая архитектура модулей.md"
+    },
+    {
+      "id": "DTO-001",
+      "severity": "blocker",
+      "statement": "UI не читает plan/generated/roundtrip предпросмотра",
+      "layers": ["ui"],
+      "check": "preview_dto",
+      "params": {
+        "scope": "src/ui",
+        "attrs": ["plan", "generated", "roundtrip"]
+      },
+      "doc": "docs/Целевая архитектура приложения.md"
+    },
+    {
+      "id": "UI-001",
+      "severity": "blocker",
+      "statement": "UI не вычисляет доменный diff в UI-потоке",
+      "layers": ["ui"],
+      "check": "ui_line_changes",
+      "params": {
+        "scope": "src/ui",
+        "forbidden_modules": ["app.projects.line_changes"],
+        "forbidden_calls": ["changed_line_numbers"]
+      },
+      "doc": "docs/Целевая архитектура приложения.md"
+    },
+    {
+      "id": "TASK-001",
+      "severity": "blocker",
+      "statement": "raw tasks.run имеет operation_key, title и owner; ctx.tasks подставляет owner модуля",
+      "layers": ["ui", "platform", "modules"],
+      "check": "task_metadata",
+      "params": {
+        "scope": "src",
+        "required": ["operation_key", "title", "owner"]
+      },
+      "doc": "docs/Целевая архитектура приложения.md"
+    },
+    {
+      "id": "TASK-002",
+      "severity": "blocker",
+      "statement": "провайдер зависимостей не превращает None в пустой кортеж",
+      "layers": ["ui", "platform", "modules"],
+      "check": "dependency_provider",
+      "params": {
+        "scope": "src"
+      },
+      "doc": "docs/Целевая архитектура приложения.md"
+    },
+    {
+      "id": "WIN-001",
+      "severity": "blocker",
+      "statement": "каждое окно зарегистрировано с owner и kind",
+      "layers": ["ui"],
+      "check": "window_registry",
+      "params": {
+        "scope": "src/ui",
+        "registry": "docs/architecture/windows.json"
+      },
+      "doc": "docs/Целевая архитектура приложения.md"
+    },
+    {
+      "id": "PAT-001",
+      "severity": "blocker",
+      "statement": "app и ui не собирают патч-модели вручную",
+      "layers": ["app", "ui"],
+      "check": "patch_construction",
+      "params": {
+        "scope": ["src/app", "src/ui"],
+        "forbidden": [
+          "GeneratedPatch",
+          "PatchFile",
+          "PatchPlan",
+          "PatchResult",
+          "PatchTarget",
+          "VerificationCheck",
+          "VerificationResult"
+        ]
+      },
+      "doc": "docs/Целевая архитектура приложения.md"
+    },
+    {
+      "id": "PAT-002",
+      "severity": "blocker",
+      "statement": "запись патча не обходит PatchWriter и CommitAuthorization",
+      "layers": ["app", "ui"],
+      "check": "commit_bypass",
+      "params": {
+        "scope": ["src/app", "src/ui"]
+      },
+      "doc": "docs/Целевая архитектура приложения.md"
+    },
+    {
+      "id": "PAT-003",
+      "severity": "blocker",
+      "statement": "write_preview отклоняет устаревший предпросмотр по revision_token",
+      "layers": ["app"],
+      "check": "preview_token",
+      "params": {
+        "path": "src/app/patching/commit.py",
+        "function": "write_preview",
+        "required": ["revision_token", "PreviewStaleError"]
+      },
+      "doc": "docs/Целевая архитектура приложения.md"
+    },
+    {
+      "id": "SNAP-002",
+      "severity": "blocker",
+      "statement": "результат поиска по VFS привязан к snapshot_id и overlay_revision",
+      "layers": ["core", "ui"],
+      "check": "search_snapshot",
+      "params": {
+        "core": "src/core/tools/text_search.py",
+        "wrapper": "src/core/services/tree.py",
+        "ui": "src/ui/controllers/vfs_search_actions.py"
+      },
+      "doc": "docs/Целевая архитектура приложения.md"
+    },
+    {
+      "id": "MOD-001",
+      "severity": "blocker",
+      "statement": "модуль не содержит доменных правил проекта",
+      "layers": ["modules"],
+      "check": "module_domain",
+      "params": {
+        "scope": "src/modules",
+        "functions": [
+          "_project_text_dir",
+          "_unique_project_xml_path",
+          "_apply_item_text_fields"
+        ]
+      },
+      "doc": "docs/Целевая архитектура модулей.md"
+    },
+    {
+      "id": "DOC-001",
+      "severity": "warning",
+      "statement": "ссылки на пути в документации существуют",
+      "layers": [],
+      "check": "doc_paths",
+      "params": {
+        "files": ["docs/README.md", "AGENTS.md"]
+      },
+      "doc": "docs/README.md"
+    }
+  ]
+}

@@ -40,6 +40,7 @@ LEGACY_SCHEMA_VERSION = 1
 PROJECT_SCHEMA_VERSION = 3
 
 MIGRATION_BACKUP_PREFIX = ".migration_backup_"
+CHANGE_MAP_MARKER = ".change_maps_v1"
 _MIGRATION_BACKUP_ITEMS = (
     META_NAME,
     DRAFTS_DIR,
@@ -177,7 +178,7 @@ class ProjectRepository:
             data["save_mode"] = normalize_save_mode(data["save_mode"])
         data["schema_version"] = PROJECT_SCHEMA_VERSION
 
-        backup_dir = self._backup(project_dir)
+        backup_dir = self.create_backup(project_dir)
         try:
             with self._write_lock:
                 write_json_atomic(project_dir / META_NAME, data)
@@ -194,7 +195,7 @@ class ProjectRepository:
         )
         return data
 
-    def _backup(self, project_dir: Path) -> Path:
+    def create_backup(self, project_dir: Path) -> Path:
         """Скопировать данные проекта перед миграцией."""
         stamp = time.strftime("%Y%m%d_%H%M%S")
         backup_dir = project_dir / (MIGRATION_BACKUP_PREFIX + stamp)
@@ -224,6 +225,7 @@ class ProjectRepository:
 
 __all__ = [
     "ASSETS_DIR",
+    "CHANGE_MAP_MARKER",
     "DRAFTS_DIR",
     "LEGACY_SCHEMA_VERSION",
     "META_NAME",

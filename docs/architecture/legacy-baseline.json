@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "description": "Legacy-долг архитектурных правил. Ratchet: число нарушений может только уменьшаться. Обновляйте baseline только вместе с осознанным исправлением legacy, не для обхода проверки.",
+  "counts": {
+    "API-001": {
+      "src/core/patching/ltx/in_place.py": 1,
+      "src/core/patching/ltx/service.py": 1,
+      "src/core/patching/xml/fork.py": 2,
+      "src/modules/base/ltx_open.py": 2,
+      "src/modules/base/section_graph.py": 3,
+      "src/modules/base/session.py": 1,
+      "src/modules/base/xml_open.py": 3,
+      "src/modules/item_browser/item_viewer.py": 8,
+      "src/modules/item_browser/session.py": 1,
+      "src/modules/ogg_editor/explorer.py": 5,
+      "src/modules/ogg_editor/module.py": 3,
+      "src/ui/controllers/project_controller.py": 4,
+      "src/ui/controllers/resolved.py": 2,
+      "src/ui/main_window.py": 9,
+      "src/ui/platform/workspace_actions.py": 1
+    },
+    "API-002": {
+      "src/modules/item_browser/item_viewer.py": 5
+    }
+  }
+}

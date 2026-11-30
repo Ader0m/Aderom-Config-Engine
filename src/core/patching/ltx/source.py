@@ -19,6 +19,7 @@ from core.patching.ltx.changes import (
 )
 from core.patching.ltx.document import (
     parse_key_line,
+    parse_ltx_document,
     parse_section_header,
     parse_value,
 )
@@ -304,6 +305,90 @@ def apply_replacements(
         lines[index] = str(new_text) + ending
 
     return "".join(lines), encoding
+
+
+def insert_section_lines(
+    text: str,
+    section: str,
+    lines,
+):
+    """Вставить строки в последний блок секции, сохранив EOL и отступ.
+
+    Нужен Override: наследуемое значение нельзя писать в секцию-предка,
+    но можно добавить локальную строку в существующую целевую секцию.
+
+    Возвращает ``(новый_текст, номера_вставленных_строк)``. Если секции
+    нет, возвращает ``(None, ())``.
+    """
+    wanted = str(section or "").strip().lower()
+    values = [str(line).rstrip("\r\n") for line in (lines or ())]
+    values = [line for line in values if line.strip()]
+    if not wanted or not values:
+        return text, ()
+
+    document = parse_ltx_document(text)
+    blocks = [
+        (index, line)
+        for index, (name, line) in enumerate(document.headers)
+        if name == wanted
+    ]
+    if not blocks:
+        return None, ()
+
+    raw_lines = text.splitlines(keepends=True)
+    header_index, header_line = blocks[-1]
+    start = header_line - 1
+    if start < 0 or start >= len(raw_lines):
+        return None, ()
+
+    if header_index + 1 < len(document.headers):
+        end_line = document.headers[header_index + 1][1]
+        end = min(end_line - 1, len(raw_lines))
+    else:
+        end = len(raw_lines)
+
+    insert_at = start + 1
+    indent = ""
+    eol = "\r\n" if "\r\n" in text else "\n"
+
+    for index in range(start + 1, end):
+        body, ending = split_line_ending(raw_lines[index])
+        clean = strip_comments(body).strip()
+        if not clean:
+            continue
+        if parse_section_header(clean) is not None:
+            break
+        if parse_key_line(clean) is None:
+            continue
+        insert_at = index + 1
+        indent = body[: len(body) - len(body.lstrip())]
+        if ending:
+            eol = ending
+
+    if insert_at == start + 1:
+        _body, header_ending = split_line_ending(raw_lines[start])
+        if header_ending:
+            eol = header_ending
+
+    new_lines = []
+    for value in values:
+        leading = value[: len(value) - len(value.lstrip())]
+        prefix = leading or indent
+        new_lines.append(prefix + value.strip() + eol)
+
+    if insert_at > 0:
+        previous, previous_ending = split_line_ending(
+            raw_lines[insert_at - 1]
+        )
+        if not previous_ending:
+            raw_lines[insert_at - 1] = previous + eol
+
+    raw_lines[insert_at:insert_at] = new_lines
+    first_line = insert_at + 1
+    return (
+        "".join(raw_lines),
+        tuple(range(first_line, first_line + len(new_lines))),
+    )
 
 
 def replace_values(

@@ -18,6 +18,10 @@ from .creation import (
     plan_item_creation,
     project_tag,
 )
+from .text_edit import (
+    item_text_edit_path as plan_item_text_edit_path,
+    plan_item_text_edit as build_item_text_edit_plan,
+)
 from .icons import ItemIconService
 
 
@@ -131,6 +135,38 @@ class ItemFeatureService:
 
     def creation_paths(self, scan_dir, project_name):
         return creation_paths(scan_dir, project_name)
+
+    def item_text_edit_path(
+        self,
+        entry,
+        field,
+        project_name,
+        scan_dir,
+    ):
+        return plan_item_text_edit_path(
+            entry,
+            field,
+            project_name,
+            scan_dir,
+        )
+
+    def plan_item_text_edit(
+        self,
+        entry,
+        field,
+        value,
+        project_name,
+        xml_path,
+        xml_text,
+    ):
+        return build_item_text_edit_plan(
+            entry,
+            field,
+            value,
+            project_name,
+            xml_path,
+            xml_text,
+        )
 
     def parent_fields(self, catalog, parent):
         return parent_fields(catalog, parent)

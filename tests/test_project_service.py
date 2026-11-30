@@ -601,6 +601,26 @@ class ProjectServiceTest(unittest.TestCase):
                 service.get_resolved_draft("resolved:tab").is_dirty
             )
 
+    def test_content_revision_tracks_changes_not_saves(self):
+        with tempfile.TemporaryDirectory() as d:
+            service = ProjectService(Path(d) / "projects")
+            service.create("Revision")
+            source = Path(d) / "configs" / "a.ltx"
+
+            before = service.content_revision
+            service.update_draft(source, "[a]\nx = 1\n")
+            changed = service.content_revision
+            self.assertGreater(changed, before)
+
+            service.save_draft(source)
+            self.assertEqual(service.content_revision, changed)
+
+            service.update_draft(source, "[a]\nx = 1\n")
+            self.assertEqual(service.content_revision, changed)
+
+            service.update_draft(source, "[a]\nx = 2\n")
+            self.assertGreater(service.content_revision, changed)
+
     def test_requires_active_project(self):
         with tempfile.TemporaryDirectory() as d:
             service = ProjectService(Path(d) / "projects")
@@ -678,6 +698,15 @@ class ProjectServiceTest(unittest.TestCase):
             # знать черновик исходного файла.
             self.assertEqual(preview.items[0].kind, "root")
             self.assertIn(source, preview.items[0].rollback_paths)
+            self.assertEqual(
+                preview.revision_token,
+                project.preview_revision_token(forest.cache_id),
+            )
+            project.update_draft(source, "[w]\ncost = 200\n")
+            self.assertNotEqual(
+                preview.revision_token,
+                project.preview_revision_token(forest.cache_id),
+            )
 
     def test_mod_file_edit_is_written_as_full_replacement(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1080,6 +1109,145 @@ class ProjectServiceTest(unittest.TestCase):
                 cost_sources,
             )
             self.assertEqual(existing_patch.read_bytes(), old_patch_before)
+
+    def test_resolved_inherited_edit_inserts_into_winner_copy(self):
+        from core.patching.ltx.document import parse_ltx_document
+
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / "gamedata" / "configs"
+            cfg.mkdir(parents=True)
+            root = cfg / "system.ltx"
+            addons = cfg / "weapon_addons.ltx"
+            root.write_text(
+                '#include "weapon_addons.ltx"\n',
+                encoding="cp1251",
+            )
+            addons.write_text(
+                "[addon]:booster\n"
+                "remove_after_use = false\n"
+                "cost = 0\n"
+                "\n"
+                "[0kp2]:addon\n"
+                "inv_name = st_ace_nnnn_2_name\n"
+                "\n"
+                "[deltapoint]:addon\n"
+                "inv_name = st_deltapoint\n",
+                encoding="cp1251",
+            )
+
+            cache = FileCacheSystem()
+            forest = TreeBuilder(cache).build(
+                cfg,
+                root,
+                use_cache=False,
+            )
+            resolver = ResolverService(cache, ResolvedCache())
+            resolver.ensure_adapter(forest, cfg)
+
+            services = CoreComposition(
+                tree_builder=TreeBuilder(cache),
+                tree_query=TreeQueryService(),
+                graph_builder=ReferenceGraphBuilder(DisabledCache()),
+                resolver_service=resolver,
+                assembly_service=AssemblyService(
+                    resolver,
+                    Path(d) / "generated",
+                ),
+                generated_dir=Path(d) / "generated",
+                xml_resolve_service=XmlResolveService(),
+            )
+
+            baseline, sources = services.resolve.assemble_resolved(
+                root,
+                forest,
+                cfg,
+            )
+            edited = baseline.replace(
+                "remove_after_use = false",
+                "remove_after_use = true",
+                1,
+            )
+            addons_before = addons.read_bytes()
+
+            project = ProjectService(Path(d) / "projects")
+            project.create("Inherited", save_mode="override")
+            project.update_resolved_draft(
+                "resolved:system",
+                root,
+                "RESOLVED: system.ltx",
+                baseline,
+                edited,
+                line_sources=sources,
+            )
+
+            preview = project.build_preview(services.patch, forest)
+            item = preview.items[0]
+
+            self.assertTrue(item.ok, item.error)
+            self.assertEqual(item.plan.format, "ltx_override")
+            self.assertEqual(len(item.generated.files), 1)
+            patch_file = item.generated.files[0]
+            self.assertEqual(
+                patch_file.relative_path,
+                Path("gamedata") / "configs" / "weapon_addons.ltx",
+            )
+            patch_document = parse_ltx_document(patch_file.text)
+            self.assertEqual(
+                patch_document.values("0kp2").get(
+                    "remove_after_use"
+                ),
+                "true",
+            )
+            self.assertEqual(
+                patch_document.values("addon").get(
+                    "remove_after_use"
+                ),
+                "false",
+            )
+            self.assertIsNone(
+                patch_document.values("deltapoint").get(
+                    "remove_after_use"
+                )
+            )
+            self.assertTrue(
+                any(
+                    issue.code == "ltx_override_inherited_insert"
+                    for issue in item.plan.warnings
+                )
+            )
+
+            # До записи файл-победитель не изменяется.
+            self.assertEqual(addons.read_bytes(), addons_before)
+
+            # Полный круг: применить копию и заново собрать resolved.
+            patch_path = cfg / patch_file.relative_path.relative_to(
+                Path("gamedata") / "configs"
+            )
+            patch_path.write_text(
+                patch_file.text,
+                encoding=patch_file.encoding,
+            )
+            services.cache_control.invalidate_cache()
+            resolved, _sources = services.resolve.assemble_resolved(
+                root,
+                forest,
+                cfg,
+            )
+            document = parse_ltx_document(resolved)
+            self.assertEqual(
+                document.values("0kp2").get("remove_after_use"),
+                "true",
+            )
+            self.assertEqual(
+                document.values("addon").get("remove_after_use"),
+                "false",
+            )
+            self.assertEqual(
+                document.values("deltapoint").get(
+                    "remove_after_use"
+                ),
+                "false",
+            )
 
     def test_build_preview_for_resolved_draft(self):
         with tempfile.TemporaryDirectory() as d:

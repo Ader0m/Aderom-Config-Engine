@@ -345,7 +345,7 @@ def _measure_ui(scan):
     from core.resolver.service import ResolverService
     from core.tools.cache import FileCacheSystem, ResolvedCache
     from core.tree.builder import TreeBuilder
-    from ui.tasks import TaskService
+    from ui.platform.tasks import TaskService
 
     app = QApplication.instance() or QApplication([])
     result = {}

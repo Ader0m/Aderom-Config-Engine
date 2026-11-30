@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 
+from PyQt5 import sip
 from PyQt5.QtCore import QAbstractListModel, QRect, QSize, Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QFontMetrics, QPixmap
 from PyQt5.QtWidgets import (
@@ -311,6 +312,8 @@ class HintPopup(QFrame):
         )
 
     def set_items(self, items, total=0):
+        if sip.isdeleted(self) or sip.isdeleted(self.model):
+            return
         items = list(items)
         total = int(total or len(items))
 
@@ -321,6 +324,12 @@ class HintPopup(QFrame):
             == self._items_signature(items)
         )
         if not same_items or self.model.total != total:
+            # Обновление модели у видимого QListView может совпасть с
+            # обработкой paint/selection и уронить C++ при последующем
+            # setCurrentIndex. Скрываем popup на время reset; контроллер
+            # покажет его снова после выбора строки.
+            if self.isVisible():
+                self.hide_popup()
             self.model.set_items(items, total)
             # Текущую строку выставляет контроллер после обновления:
             # setCurrentIndex здесь вызывался дважды за один refresh и
@@ -368,10 +377,14 @@ class HintPopup(QFrame):
         return self.model.item_at(index.row())
 
     def select_first(self):
+        if sip.isdeleted(self) or sip.isdeleted(self.view):
+            return
         if self.model.rowCount():
             self.view.setCurrentIndex(self.model.index(0, 0))
 
     def select_insert(self, insert_text):
+        if sip.isdeleted(self) or sip.isdeleted(self.view):
+            return False
         wanted = str(insert_text or "")
         for row, item in enumerate(self.model.items):
             if str(item.insert_text) == wanted:
@@ -404,8 +417,10 @@ class HintPopup(QFrame):
 
     def show_for(self, anchor):
         """Показать рядом с прямоугольником в координатах окна."""
+        if sip.isdeleted(self):
+            return
         parent = self.parentWidget()
-        if parent is None:
+        if parent is None or sip.isdeleted(parent):
             self.show()
             return
         bounds = parent.rect()
@@ -423,4 +438,6 @@ class HintPopup(QFrame):
         self.view.setFocusPolicy(Qt.NoFocus)
 
     def hide_popup(self):
+        if sip.isdeleted(self):
+            return
         self.hide()

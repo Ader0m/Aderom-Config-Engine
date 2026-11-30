@@ -31,6 +31,7 @@ from .file_open_router import TextEditorHandler
 from .file_tree import FileTreeWidget
 from .operation_center import OperationCenter
 from .platform.feature_flags import PATCH_WRITE_EXPERIMENTAL
+from .platform.ui_watchdog import UiStallWatchdog
 from .search_bar import SearchBar
 from .platform.theme import theme_service
 
@@ -63,6 +64,13 @@ class MainWindow(QMainWindow):
             )
         self._theme_listener = self._on_theme_changed
         theme_service().subscribe(self._theme_listener)
+
+        # Диагностика блокировок UI: watchdog пишет в системный logger,
+        # а не в человеческий журнал диагностики.
+        self._ui_watchdog = UiStallWatchdog(parent=self)
+        # Старт после первичной раскладки: разовый показ окна и первая
+        # загрузка дерева — не те фризы, которые нужно ловить.
+        QTimer.singleShot(2000, self._ui_watchdog.start)
 
     def _on_theme_changed(self, _palette):
         editor = getattr(self, "editor", None)
@@ -314,7 +322,9 @@ class MainWindow(QMainWindow):
         self.statusBar().addPermanentWidget(self.patch_write_label)
 
         self._prebuild_timer = QTimer(self)
-        self._prebuild_timer.setInterval(250)
+        # Статус операций обновляется только при изменении снимка;
+        # 500 мс достаточно для прогресса и вдвое меньше будит UI.
+        self._prebuild_timer.setInterval(500)
         self._prebuild_timer.timeout.connect(self._update_operations)
         self._prebuild_timer.start()
 
@@ -338,7 +348,11 @@ class MainWindow(QMainWindow):
         self.project_settings_action.setVisible(active)
         self.project_settings_action.setEnabled(active)
         self.project_patch_action.setEnabled(
-            active and self.api.project_has_changes()
+            active
+            and self.api.project_has_changes()
+            and not self.api.project_has_dirty()
+            and not self.api.project_is_saving()
+            and not self.api.project_has_pending_edits()
         )
 
     # Публичное имя для PlatformApi: окно не обязано вызывать private.
@@ -444,6 +458,10 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
 
+        watchdog = getattr(self, "_ui_watchdog", None)
+        if watchdog is not None:
+            watchdog.stop()
+
         # Сначала сохраняем раскладку, пока доки ещё существуют в окне:
         # saveState() должен увидеть их area/visible.
         window_service = getattr(self.api, "window_service", None)
@@ -456,17 +474,6 @@ class MainWindow(QMainWindow):
         if callable(close_windows):
             try:
                 close_windows()
-            except Exception:
-                pass
-
-        close_preview = getattr(
-            self.api,
-            "close_patch_preview_dialog",
-            None,
-        )
-        if callable(close_preview):
-            try:
-                close_preview()
             except Exception:
                 pass
 

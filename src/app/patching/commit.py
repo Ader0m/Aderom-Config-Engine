@@ -15,7 +15,7 @@ from typing import Tuple
 
 from core.api.patches import PatchCommitResult
 
-from app.patching.models import ProjectPatchPreview
+from app.patching.models import PreviewStaleError, ProjectPatchPreview
 from app.projects.models import ProjectError
 
 
@@ -105,6 +105,47 @@ def write_preview(
                 "Снимок VFS изменился: патч не записан."
             )
 
+    expected_token = str(getattr(preview, "revision_token", "") or "")
+    if not expected_token:
+        raise PreviewStaleError(
+            "Предпросмотр устарел: нет токена состояния проекта. "
+            "Сформируйте патч заново."
+        )
+    current_token = str(
+        project_service.preview_revision_token(
+            snapshot_id=current_snapshot_id,
+        )
+        or ""
+    )
+    if current_token != expected_token:
+        raise PreviewStaleError(
+            "Проект изменился после предпросмотра: патч не записан. "
+            "Сформируйте предпросмотр заново."
+        )
+
+    # Ревизия содержимого входит в revision_token. Проверять её перед
+    # каждым элементом дешевле, чем повторно хешировать большие тексты;
+    # полный токен уже сверен выше и остаётся верхним рубежом.
+    expected_content_revision = int(
+        getattr(preview, "content_revision", 0) or 0
+    )
+
+    def content_changed():
+        return bool(
+            expected_content_revision
+            and int(project_service.content_revision)
+            != expected_content_revision
+        )
+
+    def ensure_content_current():
+        if content_changed():
+            raise PreviewStaleError(
+                "Содержимое проекта изменилось во время записи: "
+                "патч не записан. Сформируйте предпросмотр заново."
+            )
+
+    ensure_content_current()
+
     def remove_paths(paths):
         for path in reversed(tuple(paths)):
             try:
@@ -141,6 +182,7 @@ def write_preview(
                     % (index, len(pending), item.title)
                 )
 
+            ensure_content_current()
             plan = item.generated.plan
             current = current_snapshot()
             if current != current_snapshot_id or str(
@@ -158,6 +200,7 @@ def write_preview(
                 )
                 if cancelled():
                     raise ProjectError("Запись патч-мода отменена.")
+                ensure_content_current()
                 current = current_snapshot()
                 if current != current_snapshot_id or str(
                     plan.snapshot_id or ""
@@ -190,6 +233,17 @@ def write_preview(
                 )
                 remove_paths(result.paths)
                 raise ProjectError("Запись патч-мода отменена.")
+            if content_changed():
+                patch.patch_commit.audit_outcome(
+                    result,
+                    "rolled_back",
+                    "содержимое проекта изменилось",
+                )
+                remove_paths(result.paths)
+                raise PreviewStaleError(
+                    "Содержимое проекта изменилось во время записи: "
+                    "патч не записан. Сформируйте предпросмотр заново."
+                )
             if after != current or str(plan.snapshot_id or "") != after:
                 patch.patch_commit.audit_outcome(
                     result,

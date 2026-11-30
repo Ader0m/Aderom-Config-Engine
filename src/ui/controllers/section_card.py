@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Платформенный сценарий read-only карточки секции."""
+"""UI-сценарий read-only карточки секции."""
 
 from __future__ import annotations
 

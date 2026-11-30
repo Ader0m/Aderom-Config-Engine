@@ -1,5 +1,8 @@
 # -*- coding: utf-8 -*-
-"""Живые resolved-документы и их вкладки. Часть PlatformApi."""
+"""UI-контроллер живых resolved-документов и их вкладок.
+
+Часть PlatformApi: связывает app-сессии документов с вкладками редактора.
+"""
 
 from __future__ import annotations
 
@@ -44,6 +47,7 @@ class ResolvedDocumentMixin:
         self._resolved_owner_map().clear()
         self._clear_pending_file_actions()
         self._patch_preview_ready = False
+        self._patch_preview_after_save = False
         apply_label = getattr(self, "_apply_patch_action_label", None)
         if callable(apply_label):
             apply_label()
@@ -62,6 +66,9 @@ class ResolvedDocumentMixin:
                         pass
 
     # -------------------------------------------------- владение
+    # Владение ограничивает жизненный цикл (ensure/retain/release) и
+    # полную замену текста, но не точечные intent-правки: один
+    # resolved-документ одновременно показывают base и item_browser.
     def _resolved_owner_map(self):
         owners = self.__dict__.get("_resolved_tab_owners")
         if owners is None:
@@ -110,6 +117,32 @@ class ResolvedDocumentMixin:
         except Exception:
             pass
         return False
+
+    def _check_resolved_open(self, tab_id, owner):
+        """Разрешить показать resolved-документ, не меняя владельца.
+
+        Владение ограничивает правку документа, а не его просмотр:
+        например, ``item_browser`` переходит к объявлению в
+        ``system.ltx``, который собрал ``base``. Открытие чужой вкладки
+        не делает документ своим; владелец закрепляется только за
+        первой вкладкой/документом.
+        """
+        tab_id = str(tab_id or "")
+        if not owner:
+            return True
+        if not self._resolved_owner(tab_id):
+            self._remember_resolved_owner(tab_id, owner)
+        return True
+
+    def _editor_tab_owner(self, tab_id, owner):
+        """Владелец для EditorTabs: существующую вкладку не переприсваиваем."""
+        if self.window is None:
+            return owner
+        editor = getattr(self.window, "editor", None)
+        if editor is None:
+            return owner
+        stored = str(editor.owner_of(tab_id) or "")
+        return stored or owner
 
     def _on_tab_closed(self, tab_id):
         self.close_section_cards(tab_id)
@@ -262,8 +295,9 @@ class ResolvedDocumentMixin:
             work,
             on_done=done,
             on_log=self.log,
-            operation_key="documents.reload:%s" % tab_id,
+            operation_key="platform.documents.reload:%s" % tab_id,
             title="Обновление документа: %s" % title,
+            owner=PLATFORM_OWNER,
         )
         return True
 
@@ -452,6 +486,7 @@ class ResolvedDocumentMixin:
 
         # Кеш резолва не сбрасываем: правка ещё не сохранена, а ключ
         # учитывает overlay. Инвалидация выполняется при сохранении.
+        self._mark_patch_preview_stale()
         try:
             self._update_project_status()
         except Exception as exc:
@@ -469,13 +504,18 @@ class ResolvedDocumentMixin:
             self.project.save_resolved_draft(
                 document.tab_id,
                 document.current_text,
+                defer_change_map=True,
             )
         except ProjectError as exc:
             self.show_error(str(exc))
             return False
+        self._schedule_resolved_change_map(document.tab_id)
 
         try:
-            self._invalidate_paths([document.root_path])
+            self._invalidate_paths(
+                [document.root_path],
+                mark_preview_stale=False,
+            )
         except Exception as exc:
             self.log("Проект: не удалось сбросить кэш резолва: %s" % exc)
 
@@ -587,9 +627,12 @@ class ResolvedDocumentMixin:
         text="",
         owner=None,
     ):
-        """Единственная точка правки resolved-документа из модуля."""
-        if not self._check_resolved_owner(tab_id, owner):
-            return False
+        """Единственная точка правки resolved-документа из модуля.
+
+        Точечная правка доступна любому модулю: документ общий для
+        представлений (например, base и item_browser), а очередь и
+        ревизии сериализуют изменения.
+        """
         self._flush_resolved_view(tab_id)
         document = self._get_or_restore_document(tab_id)
         if document is None:
@@ -605,8 +648,6 @@ class ResolvedDocumentMixin:
         return ok
 
     def apply_resolved_field_edit(self, tab_id, section, key, value, owner=None):
-        if not self._check_resolved_owner(tab_id, owner):
-            return False
         self._flush_resolved_view(tab_id)
         document = self._get_or_restore_document(tab_id)
         if document is None:
@@ -630,8 +671,6 @@ class ResolvedDocumentMixin:
         value,
         owner=None,
     ):
-        if not self._check_resolved_owner(tab_id, owner):
-            return False
         self._flush_resolved_view(tab_id)
         document = self._get_or_restore_document(tab_id)
         if document is None:
@@ -667,8 +706,6 @@ class ResolvedDocumentMixin:
         рабочем потоке; в UI-потоке остаётся только короткая фиксация
         результата в документе и представлении.
         """
-        if not self._check_resolved_owner(tab_id, owner):
-            return False
         return self._enqueue_resolved_edit(
             tab_id,
             {
@@ -691,8 +728,6 @@ class ResolvedDocumentMixin:
         on_done=None,
         owner=None,
     ):
-        if not self._check_resolved_owner(tab_id, owner):
-            return False
         return self._enqueue_resolved_edit(
             tab_id,
             {
@@ -709,8 +744,6 @@ class ResolvedDocumentMixin:
     def _enqueue_resolved_edit(self, tab_id, job, on_done=None, owner=None):
         tab_id = str(tab_id or "")
         if not tab_id:
-            return False
-        if not self._check_resolved_owner(tab_id, owner):
             return False
         job = dict(job)
         job["attempts"] = 0
@@ -732,14 +765,6 @@ class ResolvedDocumentMixin:
         self._start_resolved_edit_job(tab_id, queue.pop(0))
 
     def _start_resolved_edit_job(self, tab_id, job):
-        if not self._resolved_owner_allows(tab_id, job.get("owner")):
-            self._finish_resolved_edit(
-                tab_id,
-                job,
-                False,
-                "Resolved-документ принадлежит другому владельцу",
-            )
-            return
         self._flush_resolved_view(tab_id)
         document = self._get_or_restore_document(tab_id)
         if document is None:
@@ -802,11 +827,12 @@ class ResolvedDocumentMixin:
             run(
                 work,
                 on_done=done,
-                operation_key="documents.edit:%s:%s" % (
+                operation_key="platform.documents.edit:%s:%s" % (
                     tab_id,
                     section.lower(),
                 ),
                 title="Правка документа: %s" % (document.title or tab_id),
+                owner=PLATFORM_OWNER,
             )
         except Exception as exc:
             self._finish_resolved_edit(tab_id, job, False, str(exc))
@@ -906,18 +932,17 @@ class ResolvedDocumentMixin:
             0,
             lambda: self._pump_resolved_edit_queue(tab_id),
         )
+        # «Сформировать патч» мог ждать, пока правка документа доедет
+        # до проектного черновика.
+        self._resume_patch_preview_after_save(self.project.active, None)
 
     def undo_resolved_document(self, tab_id, owner=None):
-        if not self._check_resolved_owner(tab_id, owner):
-            return False
         document = self._get_or_restore_document(tab_id)
         return bool(
             document is not None and document.apply(UndoIntent())
         )
 
     def redo_resolved_document(self, tab_id, owner=None):
-        if not self._check_resolved_owner(tab_id, owner):
-            return False
         document = self._get_or_restore_document(tab_id)
         return bool(
             document is not None and document.apply(RedoIntent())
@@ -1135,7 +1160,7 @@ class ResolvedDocumentMixin:
             claim=True,
         )
         tab_id = str(tab_id or "")
-        if not self._check_resolved_owner(tab_id, owner):
+        if not self._check_resolved_open(tab_id, owner):
             return False
         existing_widget = self.window.editor.get_tab(tab_id)
         from ..editor import ResolvedView
@@ -1187,7 +1212,7 @@ class ResolvedDocumentMixin:
                 existing_widget,
                 source_path=str(root_path),
                 request_id=request_id,
-                owner=owner,
+                owner=self._editor_tab_owner(tab_id, owner),
             )
             if line_number is not None:
                 existing_widget.goto_line(int(line_number))
@@ -1256,7 +1281,7 @@ class ResolvedDocumentMixin:
             view,
             source_path=root_path,
             request_id=request_id,
-            owner=owner,
+            owner=self._editor_tab_owner(tab_id, owner),
         )
         tab_elapsed = time.perf_counter() - started
         self._log_slow_view("resolved", title, content_elapsed, tab_elapsed)
@@ -1291,7 +1316,7 @@ class ResolvedDocumentMixin:
     def open_resolved_document(self, tab_id, line_number=None, owner=None):
         """Открыть или сфокусировать resolved-документ по id вкладки."""
         tab_id = str(tab_id or "")
-        if not self._check_resolved_owner(tab_id, owner):
+        if not self._check_resolved_open(tab_id, owner):
             return False
         document = self._resolved_documents.get(tab_id)
         if document is None:
@@ -1329,7 +1354,7 @@ class ResolvedDocumentMixin:
         """Открыть XML-резолв в отдельной вкладке с панелью источников."""
         if self.window is None:
             return
-        if not self._check_resolved_owner(tab_id, owner):
+        if not self._check_resolved_open(tab_id, owner):
             return False
         from ..editor import ResolvedView
 
@@ -1402,7 +1427,7 @@ class ResolvedDocumentMixin:
                 existing_widget,
                 source_path=str(root_path),
                 request_id=request_id,
-                owner=owner,
+                owner=self._editor_tab_owner(tab_id, owner),
             )
             if line_number is not None:
                 existing_widget.goto_line(int(line_number))
@@ -1447,7 +1472,7 @@ class ResolvedDocumentMixin:
             view,
             source_path=str(root_path),
             request_id=request_id,
-            owner=owner,
+            owner=self._editor_tab_owner(tab_id, owner),
         )
         tab_elapsed = time.perf_counter() - started
         self._log_slow_view("xml-resolved", title, content_elapsed, tab_elapsed)

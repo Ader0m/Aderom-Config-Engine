@@ -17,6 +17,8 @@ from .models import (
     ItemField,
     ItemIcon,
     ItemSection,
+    ItemTextEditPlan,
+    ItemTextFieldEdit,
     LocalizationString,
     TextureRegion,
 )
@@ -35,6 +37,8 @@ __all__ = [
     "ItemField",
     "ItemIcon",
     "ItemSection",
+    "ItemTextEditPlan",
+    "ItemTextFieldEdit",
     "LocalizationString",
     "TextureRegion",
 ]

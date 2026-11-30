@@ -7,6 +7,7 @@ from pathlib import Path
 from tests.support import SRC  # noqa: F401
 
 from core.models import LineSource
+from core.patching.ltx.document import parse_ltx_document
 from core.patching.ltx.override import LtxOverrideError, LtxOverrideService
 from core.patching.models import PatchOptions
 from core.patching.planner import PatchPlanner
@@ -172,7 +173,7 @@ class LtxOverrideTest(unittest.TestCase):
         )
         self.assertIn("x = new", result.generated.files[0].text)
 
-    def test_resolved_inherited_tabbed_line_uses_winner_file(self):
+    def test_resolved_inherited_line_is_inserted_into_winner_section(self):
         winner = self.config / "creatures" / "m_bibliotekar.ltx"
         winner.parent.mkdir()
         winner.write_bytes(
@@ -212,15 +213,199 @@ class LtxOverrideTest(unittest.TestCase):
         )
 
         self.assertTrue(result.generated.verification.ok)
+        self.assertEqual(len(result.generated.files), 1)
+        patch_file = result.generated.files[0]
         self.assertEqual(
-            result.generated.files[0].relative_path,
+            patch_file.relative_path,
             Path("gamedata") / "configs" / "creatures"
             / "m_bibliotekar.ltx",
         )
+        document = parse_ltx_document(patch_file.text)
+        self.assertEqual(
+            document.values("bibliotekar_normal").get(
+                "Morale_Despondent_Threashold"
+            ),
+            "0.7",
+        )
+        self.assertEqual(
+            document.values("m_bibliotekar_e").get(
+                "Morale_Despondent_Threashold"
+            ),
+            "0.5",
+        )
+        self.assertTrue(
+            any(
+                issue.code == "ltx_override_inherited_insert"
+                for issue in result.plan.warnings
+            )
+        )
+        self.assertFalse(
+            any(
+                issue.code == "ltx_override_dltx_fallback"
+                for issue in result.plan.warnings
+            )
+        )
+
+    def test_resolved_inherited_line_without_winner_section_uses_dltx(self):
+        winner = self.config / "creatures" / "parent.ltx"
+        winner.parent.mkdir()
+        winner.write_bytes(
+            b"[addon]:booster\n"
+            b"remove_after_use = false\n"
+        )
+        forest = Forest(self.config, [self.source, winner])
+        baseline = "[0kp2]\nremove_after_use = false\n"
+        edited = "[0kp2]\nremove_after_use = true\n"
+
+        result = self.service.plan(
+            self.source,
+            baseline,
+            edited,
+            line_sources=(
+                None,
+                LineSource(
+                    kind="file",
+                    display="GAME\\creatures\\parent.ltx",
+                    path=winner,
+                    line=0,
+                ),
+                None,
+            ),
+            forest=forest,
+            options=PatchOptions(),
+            resolved=True,
+        )
+
+        self.assertTrue(result.generated.verification.ok)
+        self.assertEqual(len(result.generated.files), 1)
+        self.assertEqual(
+            result.generated.files[0].relative_path,
+            Path("gamedata") / "configs" / "items"
+            / "mod_items_~ace.ltx",
+        )
+        self.assertIn("![0kp2]", result.generated.files[0].text)
         self.assertIn(
-            "Morale_Despondent_Threashold = 0.7",
+            "remove_after_use = true",
             result.generated.files[0].text,
         )
+        self.assertNotIn(
+            "[addon]",
+            result.generated.files[0].text,
+        )
+        self.assertTrue(
+            any(
+                issue.code == "ltx_override_dltx_fallback"
+                for issue in result.plan.warnings
+            )
+        )
+
+    def test_resolved_mixed_edit_uses_two_copies(self):
+        winner = self.config / "creatures" / "m_bibliotekar.ltx"
+        winner.parent.mkdir()
+        winner.write_bytes(
+            b"[m_bibliotekar_e]\n"
+            b"Morale_Despondent_Threashold\t= 0.5\n"
+            b"\n"
+            b"[bibliotekar_normal]:m_bibliotekar_e\n"
+        )
+        forest = Forest(self.config, [self.source, winner])
+        baseline = (
+            "[item]\n"
+            "x = old\n"
+            "\n"
+            "[bibliotekar_normal]\n"
+            "Morale_Despondent_Threashold = 0.5\n"
+        )
+        edited = (
+            baseline.replace("x = old", "x = new")
+            .replace("= 0.5", "= 0.7")
+        )
+
+        result = self.service.plan(
+            self.source,
+            baseline,
+            edited,
+            line_sources=(
+                LineSource(kind="original", path=self.source, line=1),
+                LineSource(kind="original", path=self.source, line=2),
+                None,
+                LineSource(kind="file", path=winner, line=4),
+                LineSource(kind="file", path=winner, line=0),
+            ),
+            forest=forest,
+            options=PatchOptions(),
+            resolved=True,
+        )
+
+        self.assertTrue(result.generated.verification.ok)
+        self.assertEqual(len(result.generated.files), 2)
+        paths = [
+            file.relative_path for file in result.generated.files
+        ]
+        self.assertIn(
+            Path("gamedata") / "configs" / "items" / "items.ltx",
+            paths,
+        )
+        self.assertIn(
+            Path("gamedata") / "configs" / "creatures"
+            / "m_bibliotekar.ltx",
+            paths,
+        )
+        copy_text = next(
+            file.text
+            for file in result.generated.files
+            if file.relative_path.name == "items.ltx"
+        )
+        winner_text = next(
+            file.text
+            for file in result.generated.files
+            if file.relative_path.name == "m_bibliotekar.ltx"
+        )
+        self.assertIn("x = new", copy_text)
+        winner_document = parse_ltx_document(winner_text)
+        self.assertEqual(
+            winner_document.values("bibliotekar_normal").get(
+                "Morale_Despondent_Threashold"
+            ),
+            "0.7",
+        )
+        self.assertEqual(
+            winner_document.values("m_bibliotekar_e").get(
+                "Morale_Despondent_Threashold"
+            ),
+            "0.5",
+        )
+
+    def test_resolved_unknown_owner_without_explicit_line_uses_dltx(self):
+        baseline = "[other]\ny = old\n"
+        edited = "[other]\ny = new\n"
+
+        result = self.service.plan(
+            self.source,
+            baseline,
+            edited,
+            line_sources=(None, None, None),
+            forest=self.forest,
+            options=PatchOptions(),
+            resolved=True,
+        )
+
+        self.assertTrue(result.generated.verification.ok)
+        self.assertEqual(len(result.generated.files), 1)
+        self.assertEqual(
+            result.generated.files[0].relative_path,
+            Path("gamedata") / "configs" / "items"
+            / "mod_items_~ace.ltx",
+        )
+        self.assertIn("![other]", result.generated.files[0].text)
+        self.assertIn("y = new", result.generated.files[0].text)
+        self.assertTrue(
+            any(
+                issue.code == "ltx_override_dltx_fallback"
+                for issue in result.plan.warnings
+            )
+        )
+
 
     def test_resolved_line_without_spaces_around_equals(self):
         winner = self.config / "items" / "child.ltx"

@@ -1,0 +1,62 @@
+{
+  "version": 1,
+  "description": "Реестр окон ACE. WIN-001: каждый класс QMainWindow/QDialog обязан быть здесь с owner и kind. Новое окно без записи не проходит guard.",
+  "windows": [
+    {
+      "module": "src/ui/main_window.py",
+      "class": "MainWindow",
+      "owner": "app",
+      "kind": "main",
+      "spec_key": null,
+      "state_key": null
+    },
+    {
+      "module": "src/ui/operation_center.py",
+      "class": "OperationCenterDialog",
+      "owner": "platform",
+      "kind": "floating",
+      "spec_key": "platform.operation_center",
+      "state_key": "platform.operation_center"
+    },
+    {
+      "module": "src/ui/patch_preview.py",
+      "class": "ProjectPreviewDialog",
+      "owner": "platform",
+      "kind": "floating",
+      "spec_key": "platform.patch_preview",
+      "state_key": "platform.patch_preview"
+    },
+    {
+      "module": "src/ui/project_dialogs.py",
+      "class": "ProjectSettingsDialog",
+      "owner": "project",
+      "kind": "dialog",
+      "spec_key": null,
+      "state_key": null
+    },
+    {
+      "module": "src/ui/project_dialogs.py",
+      "class": "ProjectLoadDialog",
+      "owner": "project",
+      "kind": "dialog",
+      "spec_key": null,
+      "state_key": null
+    },
+    {
+      "module": "src/ui/section_card.py",
+      "class": "SectionCardDialog",
+      "owner": "project",
+      "kind": "dialog",
+      "spec_key": null,
+      "state_key": null
+    },
+    {
+      "module": "src/ui/vfs_search.py",
+      "class": "VfsSearchDialog",
+      "owner": "platform",
+      "kind": "floating",
+      "spec_key": "platform.vfs_search.window",
+      "state_key": "platform.vfs_search.window"
+    }
+  ]
+}

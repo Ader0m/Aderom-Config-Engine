@@ -241,10 +241,22 @@ class WritePreviewUseCaseTest(unittest.TestCase):
         self.source.parent.mkdir(parents=True)
         self.source.write_text("[a]\n", encoding="cp1251")
 
-    def _preview(self, *items, project=None):
+    def _preview(
+        self,
+        *items,
+        project=None,
+        snapshot_id="SNAP-1",
+        token=None,
+    ):
+        if token is None:
+            token = self.service.preview_revision_token(
+                snapshot_id=snapshot_id,
+            )
         return ProjectPatchPreview(
             project=self.project if project is None else project,
             items=tuple(items),
+            revision_token=token,
+            content_revision=self.service.content_revision,
         )
 
     def test_requires_allow_write(self):
@@ -330,6 +342,80 @@ class WritePreviewUseCaseTest(unittest.TestCase):
 
         self.assertIn("Снимок", str(ctx.exception))
         self.assertEqual(services.patch_commit.commits, [])
+
+    def test_stale_project_revision_is_rejected_before_write(self):
+        services = _Services()
+        preview = self._preview(_preview_item(self.source))
+        self.service.update_draft(self.source, "[a]\nx = 2\n")
+
+        with self.assertRaises(ProjectError) as ctx:
+            write_preview(
+                self.service,
+                services,
+                preview,
+                self.root,
+                forest=_Forest(),
+                allow_write=True,
+            )
+
+        self.assertIn("изменился", str(ctx.exception))
+        self.assertEqual(services.patch_commit.commits, [])
+
+    def test_project_change_during_authorize_is_rejected(self):
+        services = _Services()
+        preview = self._preview(_preview_item(self.source))
+        services.on_authorize = lambda: self.service.update_draft(
+            self.source,
+            "[a]\nx = 2\n",
+        )
+
+        with self.assertRaises(ProjectError) as ctx:
+            write_preview(
+                self.service,
+                services,
+                preview,
+                self.root,
+                forest=_Forest(),
+                allow_write=True,
+            )
+
+        self.assertIn("изменилось", str(ctx.exception))
+        self.assertEqual(services.patch_commit.commits, [])
+
+    def test_project_change_between_items_rolls_back_first(self):
+        services = _Services()
+        second_source = self.root / "configs" / "b.ltx"
+        preview = self._preview(
+            _preview_item(self.source),
+            _preview_item(
+                second_source,
+                relative_path=Path("b.ltx"),
+            ),
+        )
+
+        def change_project():
+            self.service.update_draft(second_source, "[b]\nx = 1\n")
+
+        services.on_commit = change_project
+
+        with self.assertRaises(ProjectError) as ctx:
+            write_preview(
+                self.service,
+                services,
+                preview,
+                self.root,
+                forest=_Forest(),
+                allow_write=True,
+            )
+
+        self.assertIn("изменилось", str(ctx.exception))
+        mod_dir = self.root / "ACE Patch - Proj"
+        self.assertFalse((mod_dir / "a.ltx").exists())
+        self.assertTrue(services.patch_commit.audit_outcomes)
+        self.assertEqual(
+            services.patch_commit.audit_outcomes[-1][1],
+            "rolled_back",
+        )
 
     def test_snapshot_provider_checked_after_authorize(self):
         services = _Services()

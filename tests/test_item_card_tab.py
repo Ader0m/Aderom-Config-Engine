@@ -164,6 +164,10 @@ class ItemCardTabTest(unittest.TestCase):
         )), "[item]item")
         self.assertIsInstance(self.tabs.get_tab(card_tab), ItemCardView)
         self.assertEqual(self.document.client_count, 1)
+        self.assertEqual(
+            self.tabs.get_tab(card_tab).source_label.text(),
+            "Документ: system.ltx",
+        )
 
     def test_card_refreshes_after_document_change(self):
         self.feature.open_card(self.document.tab_id, "item")

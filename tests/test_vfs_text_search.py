@@ -13,8 +13,8 @@ from core.tools.text_search import (
     search_text_files,
 )
 from tests.qt_support import qapp
-from ui.operations import OperationRegistry
-from ui.platform.vfs_search_actions import VfsSearchAction
+from ui.controllers.vfs_search_actions import VfsSearchAction
+from ui.platform.operations import OperationRegistry
 from ui.vfs_search import VfsSearchDialog
 
 _app = qapp()
@@ -55,6 +55,30 @@ class TextSearchFilesTest(unittest.TestCase):
         self.assertEqual(by_path[xml].first_line, 1)
         self.assertEqual(by_path[script].matches, 1)
         self.assertEqual(by_path[lua].matches, 1)
+
+    def test_result_carries_snapshot_and_overlay_tokens(self):
+        self._write("a.ltx", "needle\n")
+
+        result = search_text_files(
+            self.root,
+            "needle",
+            snapshot_id="snapshot-1",
+            overlay_revision="overlay-1",
+        )
+
+        self.assertEqual(result.snapshot_id, "snapshot-1")
+        self.assertEqual(result.overlay_revision, "overlay-1")
+
+    def test_result_limit_keeps_total_counts(self):
+        for index in range(5):
+            self._write("f%d.ltx" % index, "needle\n")
+
+        result = search_text_files(self.root, "needle", max_files=2)
+
+        self.assertEqual(len(result.matches), 2)
+        self.assertEqual(result.files_matched, 5)
+        self.assertEqual(result.total_matches, 5)
+        self.assertTrue(result.truncated)
 
     def test_case_sensitive_option(self):
         self._write("a.ltx", "needle\nNeedle\n")
@@ -153,6 +177,30 @@ class VfsSearchDialogTest(unittest.TestCase):
         self.assertFalse(dialog.open_button.isEnabled())
         self.assertIn("Поиск: needle", dialog.info_label.text())
 
+    def test_truncated_result_reports_shown_and_total(self):
+        dialog = self._dialog([], [])
+        match = SimpleNamespace(
+            path=Path("configs/a.ltx"),
+            relative_path="a.ltx",
+            matches=1,
+            first_line=1,
+            snippet="needle",
+        )
+        result = SimpleNamespace(
+            query="needle",
+            matches=(match,),
+            files_scanned=10,
+            files_matched=5,
+            total_matches=7,
+            truncated=True,
+        )
+
+        dialog.show_results(result)
+
+        text = dialog.info_label.text()
+        self.assertIn("Показано файлов: 1 из 5", text)
+        self.assertEqual(dialog.tree.topLevelItemCount(), 1)
+
     def test_results_are_shown_and_opened_with_result_query(self):
         opened = []
         dialog = self._dialog([], opened)
@@ -186,10 +234,19 @@ class VfsSearchDialogTest(unittest.TestCase):
 
 
 class VfsSearchActionTest(unittest.TestCase):
+    class _Events:
+        def __init__(self):
+            self.subscriptions = []
+
+        def subscribe(self, name, callback, **_kwargs):
+            self.subscriptions.append((name, callback))
+            return SimpleNamespace(unsubscribe=lambda: None)
+
     class _Api:
         def __init__(self, forest):
             self.workspace = SimpleNamespace(forest=forest)
             self.operations = OperationRegistry()
+            self.events = VfsSearchActionTest._Events()
             self.window = None
             self.logs = []
             self.statuses = []
@@ -264,6 +321,10 @@ class VfsSearchActionTest(unittest.TestCase):
             {Path("configs/a.ltx"): "draft"},
         )
         self.assertFalse(call_kwargs["case_sensitive"])
+        self.assertEqual(call_kwargs["snapshot_id"], "forest-1")
+        self.assertEqual(call_kwargs["overlay_revision"], "overlay-1")
+        self.assertEqual(kwargs["owner"], "<platform>")
+        self.assertTrue(callable(kwargs["depends_on"]))
         self.assertIn("Поиск по VFS: Needle…", api.statuses)
 
     def test_open_match_uses_search_navigation(self):
@@ -318,6 +379,89 @@ class VfsSearchActionTest(unittest.TestCase):
         self.assertEqual(spec.key, action.WINDOW_KEY)
         self.assertEqual(spec.title, "Поиск по VFS")
         self.assertIs(widget, action._dialog)
+
+    def test_task_depends_on_vfs_rebuild(self):
+        forest = SimpleNamespace(cache_id="forest-1", scan_dir=Path("configs"))
+        api = self._Api(forest)
+        api.operations.upsert_external(
+            "vfs.rebuild",
+            owner="<platform>",
+            title="VFS",
+            state="running",
+        )
+        tasks = self._Tasks(api.operations)
+        action = VfsSearchAction(api, self._Services(), tasks)
+
+        action._search("needle", False)
+
+        _fn, kwargs = tasks.runs[0]
+        self.assertEqual(kwargs["owner"], "<platform>")
+        self.assertEqual(kwargs["depends_on"](), ("vfs.rebuild",))
+
+    def test_old_snapshot_result_is_discarded(self):
+        forest = SimpleNamespace(cache_id="forest-1", scan_dir=Path("configs"))
+        api = self._Api(forest)
+        tasks = self._Tasks(api.operations)
+        action = VfsSearchAction(api, self._Services(), tasks)
+
+        action._search("needle", False)
+        _fn, kwargs = tasks.runs[0]
+        api.workspace.forest = SimpleNamespace(
+            cache_id="forest-2",
+            scan_dir=Path("configs"),
+        )
+        result = SimpleNamespace(
+            query="needle",
+            matches=(),
+            files_scanned=1,
+            files_matched=0,
+            total_matches=0,
+            snapshot_id="forest-1",
+            overlay_revision="overlay-1",
+            truncated=False,
+        )
+
+        kwargs["on_done"](result, None)
+
+        self.assertEqual(action._dialog.tree.topLevelItemCount(), 0)
+        self.assertIn("устарели", action._dialog.info_label.text())
+        self.assertIn("результаты устарели", api.statuses[-1])
+
+    def test_tree_ready_clears_search_results(self):
+        forest = SimpleNamespace(cache_id="forest-1", scan_dir=Path("configs"))
+        api = self._Api(forest)
+        action = VfsSearchAction(
+            api,
+            self._Services(),
+            self._Tasks(api.operations),
+        )
+        action._ensure_dialog()
+        self.addCleanup(action._dialog.close)
+        match = SimpleNamespace(
+            path=Path("configs/a.ltx"),
+            relative_path="a.ltx",
+            matches=1,
+            first_line=1,
+            snippet="needle",
+        )
+        action._dialog.show_results(
+            SimpleNamespace(
+                query="needle",
+                matches=(match,),
+                files_scanned=1,
+                files_matched=1,
+                total_matches=1,
+                truncated=False,
+            )
+        )
+        self.assertEqual(action._dialog.tree.topLevelItemCount(), 1)
+
+        handler = dict(api.events.subscriptions)["ui.tree_ready"]
+        handler(None)
+
+        self.assertEqual(action._dialog.tree.topLevelItemCount(), 0)
+        self.assertFalse(action._dialog.open_button.isEnabled())
+        self.assertIn("сброшены", action._dialog.info_label.text())
 
 
 if __name__ == "__main__":

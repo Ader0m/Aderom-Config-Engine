@@ -144,7 +144,7 @@ def main():
         SHIPPED_MODULE_IDS,
     )
     from ui.platform.workspace_actions import WorkspaceActions
-    from ui.platform.vfs_search_actions import VfsSearchAction
+    from ui.controllers.vfs_search_actions import VfsSearchAction
     from ui.platform.sdk_bridge import build_module_context
     from sdk.contracts.events import Events
     from ui.bus import CommandBus, EventBus
@@ -161,9 +161,9 @@ def main():
         SectionProvider,
     )
     from ui.main_window import MainWindow
-    from ui.operations import OperationRegistry
+    from ui.platform.operations import OperationRegistry
+    from ui.platform.tasks import TaskService
     from ui.platform_api import PlatformApi
-    from ui.tasks import TaskService
     from ui.platform.theme import apply_theme, configure_cache_dir
     from ui.platform.window_service import WindowService
 

@@ -235,11 +235,10 @@ class ResolvedAsyncEditTest(unittest.TestCase):
         )
         return tab_id, self.api.resolved_document(tab_id)
 
-    def test_foreign_owner_cannot_edit_resolved_document(self):
+    def test_foreign_owner_can_edit_targeted_intents(self):
         tab_id, document = self._open_owned_document()
-        before = document.current_text
 
-        self.assertFalse(
+        self.assertTrue(
             self.api.apply_resolved_line_edit(
                 tab_id,
                 "replace",
@@ -248,50 +247,72 @@ class ResolvedAsyncEditTest(unittest.TestCase):
                 owner="mod_b",
             )
         )
-        self.assertFalse(
+        self.assertIn("kind = i_med", document.current_text)
+
+        self.assertTrue(
             self.api.apply_resolved_field_edit(
                 tab_id,
                 "item",
                 "kind",
-                "i_med",
+                "i_heavy",
                 owner="mod_b",
             )
         )
-        self.assertFalse(
+        self.assertIn("kind = i_heavy", document.current_text)
+
+        self.assertTrue(
             self.api.rename_resolved_field(
                 tab_id,
                 "item",
                 "kind",
                 "item_kind",
-                "i_med",
+                "i_heavy",
                 owner="mod_b",
             )
         )
-        self.assertFalse(
+        self.assertIn("item_kind = i_heavy", document.current_text)
+
+        result = []
+        self.assertTrue(
             self.api.apply_resolved_field_edit_async(
                 tab_id,
                 "item",
-                "kind",
-                "i_med",
+                "cost",
+                "20",
+                on_done=lambda ok, error: result.append((ok, error)),
                 owner="mod_b",
             )
         )
-        self.assertFalse(
+        self.assertIn("cost = 20", document.current_text)
+        self.assertEqual(result, [(True, None)])
+
+        self.assertTrue(
             self.api.rename_resolved_field_async(
                 tab_id,
                 "item",
-                "kind",
-                "item_kind",
-                "i_med",
+                "cost",
+                "price",
+                "20",
+                on_done=lambda ok, error: result.append((ok, error)),
                 owner="mod_b",
             )
         )
-        self.assertFalse(
+        self.assertIn("price = 20", document.current_text)
+        self.assertEqual(result[-1], (True, None))
+
+        self.assertTrue(
             self.api.undo_resolved_document(tab_id, owner="mod_b")
         )
-        self.assertFalse(
+        self.assertTrue(
             self.api.redo_resolved_document(tab_id, owner="mod_b")
         )
+        # Точечная правка не переприсваивает документ.
+        self.assertEqual(self.api._resolved_owner(tab_id), "mod_a")
+
+    def test_foreign_owner_cannot_replace_or_manage_resolved_document(self):
+        tab_id, document = self._open_owned_document()
+        before = document.current_text
+
         self.assertFalse(
             self.api.update_resolved_draft(
                 tab_id,
@@ -313,15 +334,6 @@ class ResolvedAsyncEditTest(unittest.TestCase):
             )
         )
         self.assertFalse(
-            self.api.apply_resolved_line_edit(
-                tab_id,
-                "replace",
-                2,
-                "kind = i_med",
-                owner="mod_b",
-            )
-        )
-        self.assertFalse(
             self.api.ensure_resolved_document(
                 tab_id,
                 document.root_path,
@@ -329,23 +341,6 @@ class ResolvedAsyncEditTest(unittest.TestCase):
             )
         )
         self.assertEqual(document.current_text, before)
-
-        self.assertTrue(
-            self.api.apply_resolved_field_edit(
-                tab_id,
-                "item",
-                "kind",
-                "i_med",
-                owner="mod_a",
-            )
-        )
-        self.assertIn("kind = i_med", document.current_text)
-        self.assertTrue(
-            self.api.undo_resolved_document(tab_id, owner="mod_a")
-        )
-        self.assertTrue(
-            self.api.redo_resolved_document(tab_id, owner="mod_a")
-        )
 
     def test_foreign_owner_cannot_retain_or_release_resolved_document(self):
         tab_id, _document = self._open_owned_document()
@@ -362,6 +357,60 @@ class ResolvedAsyncEditTest(unittest.TestCase):
         self.assertTrue(
             self.api.release_resolved_document(tab_id, owner="mod_a")
         )
+
+    def test_foreign_owner_can_open_document_without_stealing_it(self):
+        tab_id = "base.resolved:shared.ltx"
+        root = Path(self._tmp.name) / "shared.ltx"
+        self.assertIsNotNone(
+            self.api.ensure_resolved_document(
+                tab_id,
+                root,
+                "[Res]shared.ltx",
+                "[item]\nkind = i_food\ncost = 10\n",
+                (None, None, None),
+                owner="item_browser",
+            )
+        )
+        self.assertFalse(self.window.editor.has_tab(tab_id))
+
+        self.assertTrue(
+            self.api.open_resolved_document(tab_id, owner="base")
+        )
+
+        self.assertTrue(self.window.editor.has_tab(tab_id))
+        self.assertEqual(self.window.editor.owner_of(tab_id), "base")
+        # Открытие показывает документ, но не делает его своим.
+        self.assertEqual(self.api._resolved_owner(tab_id), "item_browser")
+        self.assertTrue(
+            self.api.apply_resolved_field_edit(
+                tab_id,
+                "item",
+                "kind",
+                "i_med",
+                owner="item_browser",
+            )
+        )
+
+    def test_foreign_owner_can_focus_owned_tab(self):
+        tab_id, _document = self._open_owned_document()
+
+        self.assertTrue(
+            self.api.open_resolved_document(tab_id, owner="mod_b")
+        )
+
+        self.assertEqual(self.window.editor.current_tab_id, tab_id)
+        self.assertEqual(self.api._resolved_owner(tab_id), "mod_a")
+        # Точечная правка чужого документа разрешена и не меняет владельца.
+        self.assertTrue(
+            self.api.apply_resolved_field_edit(
+                tab_id,
+                "item",
+                "kind",
+                "i_med",
+                owner="mod_b",
+            )
+        )
+        self.assertEqual(self.api._resolved_owner(tab_id), "mod_a")
 
     def test_closed_tab_without_document_clears_owner(self):
         tab_id, document = self._open_owned_document()

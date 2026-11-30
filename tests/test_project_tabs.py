@@ -20,7 +20,7 @@ from ui.bus import EventBus
 from ui.editor_tabs import EditorTabs, MissingOwnerTab
 from ui.platform.window_service import WindowService
 from ui.platform_api import PlatformApi
-from ui.tasks import TaskService
+from ui.platform.tasks import TaskService
 
 
 class _Services:
@@ -315,7 +315,7 @@ class RestoreProjectTabsTest(unittest.TestCase):
                     return first_id
 
             with patch(
-                "ui.platform.project_controller.ProjectLoadDialog",
+                "ui.controllers.project_controller.ProjectLoadDialog",
                 _Dialog,
             ):
                 api.load_project()

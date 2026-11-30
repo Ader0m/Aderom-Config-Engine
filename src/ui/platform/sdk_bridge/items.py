@@ -195,5 +195,37 @@ class ItemCatalogApiAdapter:
     def creation_paths(self, scan_dir, project_name):
         return self._provider.creation_paths(scan_dir, project_name)
 
+    def item_text_edit_path(
+        self,
+        entry,
+        field,
+        project_name,
+        scan_dir,
+    ):
+        return self._provider.item_text_edit_path(
+            entry,
+            field,
+            project_name,
+            scan_dir,
+        )
+
+    def plan_item_text_edit(
+        self,
+        entry,
+        field,
+        value,
+        project_name,
+        xml_path,
+        xml_text,
+    ):
+        return self._provider.plan_item_text_edit(
+            entry,
+            field,
+            value,
+            project_name,
+            xml_path,
+            xml_text,
+        )
+
     def parent_fields(self, catalog, parent):
         return self._provider.parent_fields(catalog, parent)

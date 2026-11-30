@@ -115,6 +115,38 @@ class _ItemCatalogProvider:
     def creation_paths(self, scan_dir, project_name):
         return self._api.creation_paths(scan_dir, project_name)
 
+    def item_text_edit_path(
+        self,
+        entry,
+        field,
+        project_name,
+        scan_dir,
+    ):
+        return self._api.item_text_edit_path(
+            entry,
+            field,
+            project_name,
+            scan_dir,
+        )
+
+    def plan_item_text_edit(
+        self,
+        entry,
+        field,
+        value,
+        project_name,
+        xml_path,
+        xml_text,
+    ):
+        return self._api.plan_item_text_edit(
+            entry,
+            field,
+            value,
+            project_name,
+            xml_path,
+            xml_text,
+        )
+
     def parent_fields(self, catalog, parent):
         return self._api.parent_fields(catalog, parent)
 
@@ -132,6 +164,8 @@ class _ItemSectionDropProvider:
 class ItemBrowserModule(ModuleBase):
     ITEM_VIEWER_COMMAND = "item_browser.item_viewer"
     OPEN_ITEM_CARD_COMMAND = "item_browser.open_item_card"
+    ITEMS_CATALOG_VERSION = "1.1.0"
+    ITEM_SECTION_DRAGDROP_VERSION = "1.0.0"
 
     def init(self, ctx):
         super().init(ctx)
@@ -165,12 +199,12 @@ class ItemBrowserModule(ModuleBase):
     def register(self, ctx):
         ctx.capabilities.provide(
             "items.catalog",
-            "1.0.0",
+            self.ITEMS_CATALOG_VERSION,
             _ItemCatalogProvider(ctx.items),
         )
         ctx.capabilities.provide(
             "item.section.dragdrop",
-            "1.0.0",
+            self.ITEM_SECTION_DRAGDROP_VERSION,
             _ItemSectionDropProvider(self._item_viewer),
         )
         ctx.ui.register_menu(

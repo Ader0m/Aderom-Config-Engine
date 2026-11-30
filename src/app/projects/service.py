@@ -35,11 +35,12 @@ from app.documents import collapse_duplicated_text
 from .assets import ProjectAssetRegistry
 from .readers import ProjectFileReaderRegistry
 from .drafts import DraftStore
-from .line_changes import changed_line_ranges, serialize_change_map
+from .line_changes import changed_line_ranges
 from .overlay import OverlayBuilder
 from .session import ProjectSession
 from .repository import (
     ASSETS_DIR as PROJECT_ASSETS_DIR,
+    CHANGE_MAP_MARKER,
     DRAFTS_DIR as PROJECT_DRAFTS_DIR,
     META_NAME as PROJECT_META_NAME,
     RESOLVED_DIR as PROJECT_RESOLVED_DIR,
@@ -122,6 +123,12 @@ class ProjectService:
         # Защищает словари проекта и кэш overlay от чтения во время
         # фонового предпросмотра/автосохранения.
         self._state_lock = threading.RLock()
+        # Монотонная ревизия содержимого проекта. Растёт только при
+        # реальном изменении черновиков, режимов или настроек; запись
+        # того же содержимого её не меняет. Нужна для дешёвой проверки
+        # актуальности предпросмотра без пересчёта хешей в UI.
+        self._content_revision = 0
+        self._content_revision_lock = threading.Lock()
         # Эпоха автосохранения: close/flush/смена проекта запрещают
         # старым фоновым проходам писать после этой точки.
         self._autosave_epoch = 0
@@ -144,6 +151,16 @@ class ProjectService:
     @property
     def is_active(self) -> bool:
         return self.session.is_active
+
+    @property
+    def content_revision(self) -> int:
+        """Монотонная ревизия содержимого активного проекта."""
+        with self._content_revision_lock:
+            return self._content_revision
+
+    def _bump_content_revision(self):
+        with self._content_revision_lock:
+            self._content_revision += 1
 
     def _clear_overlay_cache(self):
         self.overlay_builder.clear()
@@ -372,6 +389,7 @@ class ProjectService:
             self._clear_overlay_cache()
             try:
                 self.session.activate(project)
+                self._bump_content_revision()
             except Exception:
                 if previous is not None:
                     try:
@@ -462,8 +480,9 @@ class ProjectService:
             project.assets[self.path_key(draft.path)] = draft
 
         # Карты изменений — производные данные. Старые проекты могли их
-        # не хранить: считаем один раз при загрузке, уже вне UI-потока,
-        # и сразу фиксируем в файлах черновиков (one-time upgrade).
+        # не хранить: считаем в памяти и при первом обнаружении выполняем
+        # явную one-time миграцию с backup и маркером. Без маркера файлы
+        # черновиков при загрузке не перезаписываются.
         text_maps = []
         resolved_maps = []
         for draft in project.drafts.values():
@@ -475,32 +494,24 @@ class ProjectService:
                 draft.change_ranges = self._draft_change_ranges(draft)
                 resolved_maps.append(draft)
 
-        for draft in text_maps:
-            try:
-                self._write_draft(project, draft)
-            except Exception as exc:
-                log.warning(
-                    "Проект: не удалось сохранить карту изменений %s: %s",
-                    draft.path,
-                    exc,
+        if text_maps or resolved_maps:
+            marker = project.root_dir / CHANGE_MAP_MARKER
+            if marker.is_file():
+                log.debug(
+                    "Проект %s: карты строк уже мигрированы, "
+                    "файлы черновиков не перезаписываются",
+                    project.id,
                 )
-        for draft in resolved_maps:
-            try:
-                self._write_resolved_draft(
+            else:
+                self._migrate_change_maps(
                     project,
-                    draft,
-                    saved_text=draft.saved_text,
-                    saved_at=draft.saved_at,
-                    change_ranges=draft.change_ranges,
-                )
-            except Exception as exc:
-                log.warning(
-                    "Проект: не удалось сохранить карту изменений %s: %s",
-                    draft.tab_id or draft.root_path,
-                    exc,
+                    text_maps,
+                    resolved_maps,
+                    marker,
                 )
 
         self.session.activate(project)
+        self._bump_content_revision()
         return project
 
     @_serialized_lifecycle
@@ -605,12 +616,15 @@ class ProjectService:
             ) from exc
         self.invalidate_preview_cache()
         self.session.deactivate()
+        self._bump_content_revision()
         self._resolved_draft_files.clear()
         self._clear_overlay_cache()
 
     def set_patch_mode(self, mode: str) -> Project:
         """Переключить режим формирования патча у активного проекта."""
         mode = normalize_save_mode(mode)
+        state = self.session.state()
+        previous_mode = state.save_mode if state is not None else None
 
         def command(project):
             previous = project.save_mode
@@ -623,6 +637,8 @@ class ProjectService:
             return project
 
         project = self.session.write(command)
+        if previous_mode != mode:
+            self._bump_content_revision()
         self.invalidate_preview_cache()
         return project
 
@@ -631,6 +647,10 @@ class ProjectService:
         mode = str(mode or "xml").lower()
         if mode not in ("dxml_lua", "xml", "xml_override"):
             raise ProjectError("Неизвестный режим XML-патча: %s" % mode)
+        state = self.session.state()
+        previous_mode = (
+            state.xml_patch_mode if state is not None else None
+        )
 
         def command(project):
             previous = project.xml_patch_mode
@@ -643,6 +663,8 @@ class ProjectService:
             return project
 
         project = self.session.write(command)
+        if previous_mode != mode:
+            self._bump_content_revision()
         self.invalidate_preview_cache()
         return project
 
@@ -665,6 +687,12 @@ class ProjectService:
         key = str(key or "").strip()
         if not key:
             raise ProjectError("Ключ настройки проекта не может быть пустым")
+        state = self.session.state()
+        previous_value = (
+            state.module_settings.get(key, _MISSING_SETTING)
+            if state is not None
+            else _MISSING_SETTING
+        )
 
         def command(project):
             previous = project.module_settings.get(key, _MISSING_SETTING)
@@ -680,6 +708,8 @@ class ProjectService:
             return value
 
         result = self.session.write(command)
+        if previous_value is _MISSING_SETTING or previous_value != value:
+            self._bump_content_revision()
         self.invalidate_preview_cache()
         return result
 
@@ -855,15 +885,85 @@ class ProjectService:
             draft.current_text,
         ) or ()
 
-    @staticmethod
-    def _payload_with_change_map(payload, draft, revision, ranges=None):
-        if ranges is None:
-            ranges = ProjectService._draft_change_ranges(draft)
-        result = dict(payload)
-        change_map = serialize_change_map(ranges, revision)
-        if change_map is not None:
-            result["change_map"] = change_map
-        return result
+    def _migrate_change_maps(
+        self,
+        project,
+        text_maps,
+        resolved_maps,
+        marker,
+    ) -> bool:
+        """One-time backfill карт строк с backup и маркером."""
+        try:
+            backup_dir = self.repository.create_backup(project.root_dir)
+        except ProjectError as exc:
+            log.warning(
+                "Проект %s: backup перед миграцией карт не создан; "
+                "файлы черновиков не изменены: %s",
+                project.id,
+                exc,
+            )
+            return False
+
+        complete = True
+        for draft in text_maps:
+            try:
+                self._write_draft(project, draft)
+            except Exception as exc:
+                complete = False
+                log.warning(
+                    "Проект: не удалось сохранить карту изменений %s: %s",
+                    draft.path,
+                    exc,
+                )
+        for draft in resolved_maps:
+            try:
+                self._write_resolved_draft(
+                    project,
+                    draft,
+                    saved_text=draft.saved_text,
+                    saved_at=draft.saved_at,
+                    change_ranges=draft.change_ranges,
+                )
+            except Exception as exc:
+                complete = False
+                log.warning(
+                    "Проект: не удалось сохранить карту изменений %s: %s",
+                    draft.tab_id or draft.root_path,
+                    exc,
+                )
+
+        if not complete:
+            log.warning(
+                "Проект %s: миграция карт строк неполная, маркер не записан; "
+                "backup %s",
+                project.id,
+                backup_dir.name,
+            )
+            return False
+
+        try:
+            write_json_atomic(
+                marker,
+                {
+                    "version": 1,
+                    "created_at": time.time(),
+                    "backup": backup_dir.name,
+                },
+            )
+        except Exception as exc:
+            log.warning(
+                "Проект %s: не удалось записать маркер миграции карт: %s",
+                project.id,
+                exc,
+            )
+            return False
+
+        log.info(
+            "Проект %s: one-time миграция карт строк, backup %s",
+            project.id,
+            backup_dir.name,
+        )
+        return True
 
     # -------------------------------------------------- черновики
     def update_draft(
@@ -920,16 +1020,30 @@ class ProjectService:
                 saved_at=0.0,
             )
             project.drafts[key] = draft
+            self._bump_content_revision()
         elif draft.current_text != new_text:
             draft.current_text = new_text
             draft.revision += 1
             draft.updated_at = time.time()
             draft.change_ranges = None
+            self._bump_content_revision()
             self._invalidate_preview_cache(path)
 
         return draft
 
-    def save_draft(self, path, text: Optional[str] = None) -> ProjectDraft:
+    def save_draft(
+        self,
+        path,
+        text: Optional[str] = None,
+        *,
+        defer_change_map: bool = False,
+    ) -> ProjectDraft:
+        """Записать текстовый черновик.
+
+        По умолчанию карта строк считается сразу (для app-вызовов и
+        тестов). UI Ctrl+S передаёт ``defer_change_map=True`` и считает
+        diff в :meth:`refresh_change_map` в фоне.
+        """
         project = self._require_active()
         draft = self.update_draft(
             path,
@@ -937,17 +1051,16 @@ class ProjectService:
         )
         saved_at = time.time()
         revision = int(draft.revision)
-        change_ranges = self._draft_change_ranges(draft)
+        change_ranges = draft.change_ranges
+        if change_ranges is None and not defer_change_map:
+            change_ranges = self._draft_change_ranges(draft)
         target = self.draft_store.text_target(project.root_dir, draft.path)
-        payload = self._payload_with_change_map(
-            self.draft_store.build_text_payload(
-                draft,
-                saved_text=draft.current_text,
-                saved_at=saved_at,
-            ),
+        payload = self.draft_store.build_text_payload(
             draft,
-            revision,
-            change_ranges,
+            saved_text=draft.current_text,
+            saved_at=saved_at,
+            change_ranges=change_ranges,
+            revision=revision,
         )
         self.draft_store.write_payload(target, payload)
         with self._state_lock:
@@ -1021,15 +1134,97 @@ class ProjectService:
                 draft = self.get_draft(path)
                 if draft is None or int(draft.revision) != int(revision):
                     return False
-                payload = self._payload_with_change_map(
+                payload = self.draft_store.apply_change_map(
                     payload,
-                    draft,
-                    revision,
                     change_ranges,
+                    revision,
                 )
                 draft.change_ranges = change_ranges
                 self.draft_store.write_payload(target, payload)
                 return True
+
+    def refresh_change_map(self, path, revision) -> bool:
+        """Пересчитать карту строк текстового черновика в фоне.
+
+        ``revision`` фиксирует сохранённую версию: если пользователь
+        успел изменить файл, карта для старой версии не пишется.
+        """
+        with self._state_lock:
+            project = self._require_active()
+            draft = self.get_draft(path)
+            if (
+                draft is None
+                or int(draft.revision) != int(revision)
+                or draft.change_ranges is not None
+            ):
+                return False
+            original = str(draft.original_text or "")
+            current = str(draft.current_text or "")
+
+        change_ranges = changed_line_ranges(original, current) or ()
+
+        with self._write_lock:
+            with self._state_lock:
+                if self.active is not project:
+                    return False
+                draft = self.get_draft(path)
+                if draft is None or int(draft.revision) != int(revision):
+                    return False
+                target = self.draft_store.text_target(
+                    project.root_dir,
+                    draft.path,
+                )
+                payload = self.draft_store.build_text_payload(
+                    draft,
+                    saved_text=draft.saved_text,
+                    saved_at=draft.saved_at,
+                    change_ranges=change_ranges,
+                    revision=revision,
+                )
+                draft.change_ranges = change_ranges
+            self.draft_store.write_payload(target, payload)
+        return True
+
+    def refresh_resolved_change_map(self, tab_id, revision) -> bool:
+        """Пересчитать карту строк resolved-черновика в фоне."""
+        with self._state_lock:
+            project = self._require_active()
+            draft = self.get_resolved_draft(tab_id)
+            if (
+                draft is None
+                or int(draft.revision) != int(revision)
+                or draft.change_ranges is not None
+            ):
+                return False
+            original = str(draft.original_text or "")
+            current = str(draft.current_text or "")
+
+        change_ranges = changed_line_ranges(original, current) or ()
+
+        with self._write_lock:
+            with self._state_lock:
+                if self.active is not project:
+                    return False
+                draft = self.get_resolved_draft(tab_id)
+                if draft is None or int(draft.revision) != int(revision):
+                    return False
+                key = self.resolved_key(draft.tab_id, draft.root_path)
+                target = self.draft_store.resolved_target(
+                    project.root_dir,
+                    draft,
+                    existing=self._resolved_draft_files.get(key),
+                )
+                payload = self.draft_store.build_resolved_payload(
+                    draft,
+                    saved_text=draft.saved_text,
+                    saved_at=draft.saved_at,
+                    change_ranges=change_ranges,
+                    revision=revision,
+                )
+                draft.change_ranges = change_ranges
+                self._resolved_draft_files[key] = target
+            self.draft_store.write_payload(target, payload)
+        return True
 
     def mark_draft_saved(self, path, revision, saved_at=None) -> bool:
         """Зафиксировать успешную фоновую запись в памяти проекта."""
@@ -1051,6 +1246,7 @@ class ProjectService:
                 self.draft_store.text_target(project.root_dir, draft.path)
             )
             project.drafts[self.path_key(draft.path)] = draft
+            self._bump_content_revision()
             self._clear_overlay_cache()
         self._invalidate_preview_cache(draft.path)
         self._write_draft(project, draft)
@@ -1137,15 +1333,12 @@ class ProjectService:
                     draft.original_text,
                     text,
                 ) or ()
-            payload = self._payload_with_change_map(
-                self.draft_store.build_text_payload(
-                    draft,
-                    saved_text=text,
-                    saved_at=saved_at,
-                ),
+            payload = self.draft_store.build_text_payload(
                 draft,
-                revision,
-                change_ranges,
+                saved_text=text,
+                saved_at=saved_at,
+                change_ranges=change_ranges,
+                revision=revision,
             )
             with self._write_lock:
                 with self._state_lock:
@@ -1356,6 +1549,7 @@ class ProjectService:
             draft = project.drafts.pop(key, None)
             if draft is None:
                 return None
+            self._bump_content_revision()
             self.invalidate_autosave()
             self._clear_overlay_cache()
             return self.draft_store.text_target(project.root_dir, path)
@@ -1443,12 +1637,14 @@ class ProjectService:
                 saved_at=0.0,
             )
             project.assets[key] = draft
+            self._bump_content_revision()
         elif draft.current_bytes != payload:
             draft.current_bytes = payload
             draft.revision += 1
             draft.updated_at = time.time()
             if is_new is not None:
                 draft.is_new = bool(is_new)
+            self._bump_content_revision()
             self._invalidate_preview_cache(path)
 
         return draft
@@ -1502,6 +1698,7 @@ class ProjectService:
             draft = project.assets.pop(key, None)
             if draft is None:
                 return None
+            self._bump_content_revision()
             self.invalidate_autosave()
             return self.draft_store.asset_target(project.root_dir, path)
 
@@ -1582,15 +1779,21 @@ class ProjectService:
                     )
                 )
                 project.resolved_drafts[key] = draft
+                self._bump_content_revision()
             else:
-                if draft.current_text != current_text:
+                content_changed = draft.current_text != current_text
+                if line_sources is not None:
+                    normalized_sources = tuple(line_sources)
+                    if normalized_sources != tuple(draft.line_sources or ()):
+                        content_changed = True
+                    draft.line_sources = normalized_sources
+                if content_changed:
                     draft.change_ranges = None
+                    self._bump_content_revision()
                 draft.current_text = current_text
                 draft.title = str(title or draft.title)
                 draft.revision += 1
                 draft.updated_at = time.time()
-                if line_sources is not None:
-                    draft.line_sources = tuple(line_sources)
 
         self._invalidate_preview_cache(Path(root_path))
         return draft
@@ -1599,7 +1802,14 @@ class ProjectService:
         self,
         tab_id,
         text: Optional[str] = None,
+        *,
+        defer_change_map: bool = False,
     ) -> ProjectResolvedDraft:
+        """Записать resolved-черновик.
+
+        По умолчанию карта строк считается сразу. UI Ctrl+S передаёт
+        ``defer_change_map=True`` и считает diff в фоне.
+        """
         project = self._require_active()
         key = self.resolved_key(tab_id, "")
         with self._state_lock:
@@ -1613,8 +1823,10 @@ class ProjectService:
                     str(text),
                     draft.original_text,
                 )
-                if next_text != draft.current_text:
+                content_changed = next_text != draft.current_text
+                if content_changed:
                     draft.change_ranges = None
+                    self._bump_content_revision()
                 draft.current_text = next_text
                 draft.revision += 1
             saved_text = draft.current_text
@@ -1624,6 +1836,7 @@ class ProjectService:
             draft,
             saved_text=saved_text,
             saved_at=saved_at,
+            defer_change_map=defer_change_map,
         )
         with self._state_lock:
             if draft.current_text == saved_text:
@@ -1657,6 +1870,7 @@ class ProjectService:
             draft = project.resolved_drafts.pop(key, None)
             if draft is None:
                 return None
+            self._bump_content_revision()
             self.invalidate_autosave()
             self._clear_overlay_cache()
             target = self._resolved_draft_files.pop(key, None)
@@ -1778,6 +1992,7 @@ class ProjectService:
                 save_mode=state.save_mode,
                 xml_patch_mode=state.xml_patch_mode,
                 module_settings=state.module_settings,
+                content_revision=self.content_revision,
             )
         # Предпросмотр собирается в фоновой задаче: здесь можно
         # досчитать карты для ещё не сохранённых правок, не блокируя UI.
@@ -1794,6 +2009,28 @@ class ProjectService:
             log=log,
         )
 
+    def preview_revision_token(self, snapshot_id="") -> str:
+        """Токен текущего состояния проекта для проверки предпросмотра.
+
+        Использует тот же снимок и алгоритм, что и сборка предпросмотра,
+        поэтому совпадает с ``ProjectPatchPreview.revision_token``, пока
+        проект и снимок VFS не изменились.
+        """
+        from app.patching.preview import PreviewSnapshot
+
+        project, state = self.session.snapshot()
+        if project is None or state is None:
+            return ""
+        with self._state_lock:
+            snapshot = PreviewSnapshot.capture(
+                project,
+                save_mode=state.save_mode,
+                xml_patch_mode=state.xml_patch_mode,
+                module_settings=state.module_settings,
+                content_revision=self.content_revision,
+            )
+        return snapshot.revision_token(snapshot_id)
+
     def _require_active(self) -> Project:
         return self.session.require_active()
 
@@ -1801,15 +2038,12 @@ class ProjectService:
         revision = int(draft.revision)
         change_ranges = self._draft_change_ranges(draft)
         target = self.draft_store.text_target(project.root_dir, draft.path)
-        payload = self._payload_with_change_map(
-            self.draft_store.build_text_payload(
-                draft,
-                saved_text=draft.saved_text,
-                saved_at=draft.saved_at,
-            ),
+        payload = self.draft_store.build_text_payload(
             draft,
-            revision,
-            change_ranges,
+            saved_text=draft.saved_text,
+            saved_at=draft.saved_at,
+            change_ranges=change_ranges,
+            revision=revision,
         )
         self.draft_store.write_payload(target, payload)
         with self._state_lock:
@@ -1841,6 +2075,7 @@ class ProjectService:
         saved_text=None,
         saved_at=None,
         change_ranges=None,
+        defer_change_map=False,
     ) -> None:
         with self._state_lock:
             # Не даём записать уже испорченный «двойной» текст.
@@ -1854,10 +2089,11 @@ class ProjectService:
                 change_ranges = None
                 # Текст изменился без роста ревизии: кэш overlay
                 # больше не соответствует состоянию.
+                self._bump_content_revision()
                 self._clear_overlay_cache()
             saved = compact if saved_text is None else str(saved_text)
             revision = int(draft.revision)
-            if change_ranges is None:
+            if change_ranges is None and not defer_change_map:
                 change_ranges = self._draft_change_ranges(draft)
 
             key = self.resolved_key(draft.tab_id, draft.root_path)
@@ -1866,15 +2102,12 @@ class ProjectService:
                 draft,
                 existing=self._resolved_draft_files.get(key),
             )
-            payload = self._payload_with_change_map(
-                self.draft_store.build_resolved_payload(
-                    draft,
-                    saved_text=saved,
-                    saved_at=saved_at,
-                ),
+            payload = self.draft_store.build_resolved_payload(
                 draft,
-                revision,
-                change_ranges,
+                saved_text=saved,
+                saved_at=saved_at,
+                change_ranges=change_ranges,
+                revision=revision,
             )
 
         self.draft_store.write_payload(target, payload)

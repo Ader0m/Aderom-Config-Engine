@@ -12,7 +12,7 @@ from tests.qt_support import qapp
 from PyQt5.QtCore import QEventLoop, QTimer
 
 from ui.platform_api import PlatformApi
-from ui.tasks import TaskService
+from ui.platform.tasks import TaskService
 from tests.test_platform_api import (
     FakeCommands,
     FakeEvents,

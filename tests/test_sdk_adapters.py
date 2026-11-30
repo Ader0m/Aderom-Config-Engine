@@ -286,6 +286,25 @@ class SdkAdapterTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             commands.execute("test.fail", 1)
 
+    def test_core_adapter_forest_paths_are_path_objects(self):
+        adapter = CoreApiAdapter(object())
+        forest = SimpleNamespace(
+            scan_dir=Path("gamedata") / "configs",
+            system_root=Path("gamedata") / "configs" / "system.ltx",
+        )
+
+        self.assertEqual(
+            adapter.forest_scan_dir(forest),
+            Path("gamedata") / "configs",
+        )
+        self.assertEqual(
+            adapter.forest_system_root(forest),
+            Path("gamedata") / "configs" / "system.ltx",
+        )
+        self.assertIsNone(
+            adapter.forest_scan_dir(SimpleNamespace(scan_dir=None))
+        )
+
     def test_module_context_uses_adapters(self):
         ctx = ModuleContext(
             "0.1.0",

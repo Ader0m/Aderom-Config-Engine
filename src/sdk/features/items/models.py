@@ -143,3 +143,25 @@ class ItemCreationPlan:
     xml_text: str
     name_key: str = ""
     description_key: str = ""
+
+
+@dataclass(frozen=True)
+class ItemTextFieldEdit:
+    """Правка поля LTX, переводящая предмет на проектный ключ."""
+
+    key: str
+    value: str
+
+
+@dataclass(frozen=True)
+class ItemTextEditPlan:
+    """Готовая правка текста существующего предмета.
+
+    ``xml_path``/``xml_text`` — проектный XML строковой таблицы,
+    ``field_edits`` — поля resolved-документа, которые нужно перевести
+    на новые ключи.
+    """
+
+    xml_path: Path
+    xml_text: str
+    field_edits: tuple[ItemTextFieldEdit, ...] = field(default_factory=tuple)

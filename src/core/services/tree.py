@@ -15,7 +15,10 @@ from core.tools.fs import (
     game_root_from_scan_dir,
     read_text_safe,
 )
-from core.tools.text_search import search_text_files
+from core.tools.text_search import (
+    DEFAULT_MAX_RESULT_FILES,
+    search_text_files,
+)
 from core.tree.builder import add_virtual_file, remove_virtual_file
 from core.tree.query import search_nodes, sort_nodes
 
@@ -133,8 +136,15 @@ class TreeServices:
         log=None,
         cancel_check=None,
         progress=None,
+        snapshot_id=None,
+        overlay_revision=None,
+        max_files=DEFAULT_MAX_RESULT_FILES,
     ):
         """Полнотекстовый поиск по собранному VFS с учётом overlay."""
+        if snapshot_id is None:
+            snapshot_id = getattr(forest, "cache_id", "") or ""
+        if overlay_revision is None:
+            overlay_revision = getattr(forest, "overlay_revision", "") or ""
         return search_text_files(
             forest.scan_dir,
             query,
@@ -143,6 +153,9 @@ class TreeServices:
             log=log,
             cancel_check=cancel_check,
             progress=progress,
+            snapshot_id=snapshot_id,
+            overlay_revision=overlay_revision,
+            max_files=max_files,
         )
 
     def rel_path(self, forest, path):

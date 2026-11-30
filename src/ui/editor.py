@@ -19,6 +19,7 @@ from PyQt5.QtCore import (
     QObject,
     QPoint,
     QEvent,
+    QRect,
     QTimer,
 )
 from PyQt5.QtGui import QColor, QFont, QKeySequence, QPainter
@@ -42,10 +43,7 @@ from PyQt5.QtWidgets import (
 )
 
 from app.documents import ReplaceTextIntent
-from app.projects.line_changes import (
-    changed_line_numbers,
-    expand_change_ranges,
-)
+from app.projects.change_ranges import expand_change_ranges
 
 from PyQt5.Qsci import QsciScintilla
 
@@ -73,8 +71,6 @@ _CHANGE_MARGIN = 1
 _CHANGE_MARKER = 8
 _CHANGE_MARKER_MASK = 1 << _CHANGE_MARKER
 _CHANGE_MARGIN_WIDTH = 5
-_MAX_EXACT_DIFF_LINES = 50000
-_MAX_DIFF_MIDDLE_LINES = 5000
 
 _SC_MOD_INSERTTEXT = 0x01
 _SC_MOD_DELETETEXT = 0x02
@@ -166,14 +162,58 @@ class _ScrollChangePainter(QObject):
         )
         return groove if groove.isValid() else bar.rect()
 
+    def _mark_rects(self):
+        """Прямоугольники насечек для текущей геометрии скроллбара.
+
+        Позиции считаются от актуального жёлоба, поэтому после
+        вертикального изменения окна их нужно просто пересчитать.
+        """
+        if not self._lines:
+            return ()
+        groove = self._groove_rect()
+        if groove.height() <= 0 or groove.width() <= 0:
+            return ()
+        denominator = max(1, self._total - 1)
+        thickness = self.MIN_THICKNESS
+        rects = []
+        for line in sorted(self._lines):
+            ratio = min(1.0, max(0.0, float(line) / denominator))
+            center = groove.top() + int(
+                round(ratio * max(0, groove.height() - 1))
+            )
+            top = max(groove.top(), center - thickness // 2)
+            bottom = top + thickness - 1
+            if bottom > groove.bottom():
+                bottom = groove.bottom()
+                top = max(groove.top(), bottom - thickness + 1)
+            rects.append(
+                QRect(
+                    groove.left(),
+                    top,
+                    groove.width(),
+                    bottom - top + 1,
+                )
+            )
+        return tuple(rects)
+
     def eventFilter(self, obj, event):
-        if obj is not self._scrollbar or event.type() != QEvent.Paint:
+        if obj is not self._scrollbar:
+            return False
+        event_type = event.type()
+        if event_type in (
+            QEvent.Resize,
+            QEvent.Show,
+            QEvent.StyleChange,
+        ):
+            # Высота жёлоба изменилась — прогоняем покраску заново,
+            # иначе насечки останутся в координатах старой геометрии.
+            self._scrollbar.update()
+            return False
+        if event_type != QEvent.Paint:
             return False
         QScrollBar.paintEvent(self._scrollbar, event)
-        if not self._lines:
-            return True
-        groove = self._groove_rect()
-        if groove.height() <= 0:
+        rects = self._mark_rects()
+        if not rects:
             return True
         painter = QPainter(self._scrollbar)
         if not painter.isActive():
@@ -181,22 +221,8 @@ class _ScrollChangePainter(QObject):
         painter.setRenderHint(QPainter.Antialiasing, False)
         painter.setPen(Qt.NoPen)
         painter.setBrush(self._color)
-        denominator = max(1, self._total - 1)
-        thickness = self.MIN_THICKNESS
-        for line in self._lines:
-            ratio = min(1.0, max(0.0, float(line) / denominator))
-            center = groove.top() + int(
-                round(ratio * max(0, groove.height() - 1))
-            )
-            top = max(groove.top(), center - thickness // 2)
-            if top + thickness > groove.bottom() + 1:
-                top = max(groove.top(), groove.bottom() + 1 - thickness)
-            painter.drawRect(
-                groove.left(),
-                top,
-                groove.width(),
-                thickness,
-            )
+        for rect in rects:
+            painter.drawRect(rect)
         painter.end()
         return True
 
@@ -550,6 +576,9 @@ class CodeEditor(QWidget):
         # system.ltx это десятки мегабайт. Копим изменения и отдаём
         # прикладному слою после паузы.
         self._pending_content = None
+        # Поколение правок: позволяет снять dirty после сохранения без
+        # копирования всего текста. Любое изменение увеличивает счётчик.
+        self._edit_generation = 0
         self._content_timer = QTimer(self)
         self._content_timer.setSingleShot(True)
         self._content_timer.setInterval(250)
@@ -781,18 +810,26 @@ class CodeEditor(QWidget):
         self._set_dirty(False)
 
         self.current_file = str(source_path) if source_path is not None else None
+        # Показ нового содержимого — тоже смена версии вкладки.
+        self._edit_generation += 1
         self.file_label.setText(str(label))
         notice_text = str(notice or "").strip()
         self.notice_label.setText(notice_text)
         self.notice_label.setVisible(bool(notice_text))
         self._loading = False
         tracker = getattr(self, "_change_margin", None)
-        if change_ranges is not None and tracker is not None:
-            tracker.set_lines(
-                expand_change_ranges(change_ranges, self.editor.lines())
-            )
-        else:
-            self._refresh_change_markers(text, allow_large=True)
+        if tracker is not None:
+            if change_ranges is not None:
+                tracker.set_lines(
+                    expand_change_ranges(
+                        change_ranges,
+                        self.editor.lines(),
+                    )
+                )
+            else:
+                # Diff считает app/фон; без готовых диапазонов маркеры
+                # не угадываются в UI-потоке.
+                tracker.clear()
 
         # Покраска — отдельная отложенная задача. Файл уже доступен
         # для просмотра, прокрутки и редактирования.
@@ -858,15 +895,44 @@ class CodeEditor(QWidget):
     def is_dirty(self):
         return self._dirty
 
+    @property
+    def has_pending(self):
+        """Есть ли ещё не отданный прикладному слою текст."""
+        return self._pending_content is not None
+
+    @property
+    def edit_generation(self):
+        """Монотонное поколение правок для дешёвой проверки dirty."""
+        return self._edit_generation
+
     def text(self) -> str:
         return self.editor.text()
 
-    def mark_clean(self, text=None):
-        """Зафиксировать текущий текст как сохранённый в проекте."""
+    def mark_clean(self, text=None, expected_generation=None):
+        """Зафиксировать текст как сохранённый.
+
+        ``expected_generation`` — поколение на момент запуска сохранения.
+        Если пользователь успел что-то изменить, вкладка остаётся dirty.
+        В этом режиме полный текст не копируется и не сравнивается.
+        """
+        if expected_generation is not None:
+            if int(expected_generation) != self._edit_generation:
+                return False
+            saved = self.text() if text is None else str(text)
+            self._baseline_text = saved
+            self._set_dirty(False)
+            self._refresh_change_markers(saved)
+            return True
+
         self.flush_pending()
-        self._baseline_text = self.text() if text is None else str(text)
-        self._set_dirty(self.text() != self._baseline_text)
-        self._refresh_change_markers()
+        current = self.text()
+        saved = current if text is None else str(text)
+        if current != saved:
+            return False
+        self._baseline_text = saved
+        self._set_dirty(False)
+        self._refresh_change_markers(current)
+        return True
 
     def flush_pending(self):
         """Немедленно отдать накопленный текст прикладному слою."""
@@ -920,15 +986,25 @@ class CodeEditor(QWidget):
 
     def set_change_baseline(self, text):
         self._change_baseline_text = str(text or "")
-        self._refresh_change_markers(allow_large=True)
+        self._refresh_change_markers()
 
-    def _refresh_change_markers(self, text=None, allow_large=False):
+    def set_change_ranges(self, ranges):
+        """Применить готовые диапазоны изменённых строк из app."""
+        self._change_ranges_hint = ranges
+        self._refresh_change_markers()
+
+    def _refresh_change_markers(self, text=None):
+        """Перекрасить маркеры по готовым диапазонам из app.
+
+        Diff в UI-потоке не считается: при отсутствии готовой карты
+        остаются инкрементальные отметки правок, а полная карта приходит
+        из app после сохранения/загрузки.
+        """
         tracker = getattr(self, "_change_margin", None)
         if tracker is None:
             return
         text = self.text() if text is None else str(text)
-        baseline = self._change_baseline_text
-        if text == baseline:
+        if text == self._change_baseline_text:
             tracker.clear()
             return
         if self._change_ranges_hint is not None:
@@ -938,19 +1014,11 @@ class CodeEditor(QWidget):
                     self.editor.lines(),
                 )
             )
-            return
-        changed = changed_line_numbers(
-            baseline,
-            text,
-            max_lines=None if allow_large else _MAX_EXACT_DIFF_LINES,
-            max_middle=None if allow_large else _MAX_DIFF_MIDDLE_LINES,
-        )
-        if changed is not None:
-            tracker.set_lines(changed)
 
     def _on_text_changed(self):
         if self._loading:
             return
+        self._edit_generation += 1
         self._change_ranges_hint = None
         self._pending_content = True
         self._content_timer.start()
@@ -962,7 +1030,8 @@ class CodeEditor(QWidget):
 
     def _request_save(self):
         if self.is_editable:
-            self.flush_pending()
+            if self._pending_content is not None:
+                self.flush_pending()
             self.save_requested.emit()
 
     def goto_line(self, line_number):
@@ -1531,7 +1600,7 @@ class ResolvedView(QWidget):
             self._line_sources = list(document.line_sources)
             self.source_list.set_sources(self._line_sources)
             self.set_dirty_state(document.is_dirty)
-            self._refresh_change_markers(allow_large=True)
+            self._refresh_change_markers()
 
     def unbind_document(self, document=None):
         if document is None or self._document is document:
@@ -1914,13 +1983,18 @@ class ResolvedView(QWidget):
             return self._document.original_text
         return self._change_baseline_text
 
-    def _refresh_change_markers(self, text=None, allow_large=False):
+    def _refresh_change_markers(self, text=None):
+        """Перекрасить маркеры по готовым диапазонам из app.
+
+        Diff в UI-потоке не считается: при отсутствии готовой карты
+        остаются инкрементальные отметки правок, а полная карта приходит
+        из app после сохранения/загрузки.
+        """
         tracker = getattr(self, "_change_margin", None)
         if tracker is None:
             return
         text = self.text() if text is None else str(text)
-        baseline = self.change_baseline_text
-        if text == baseline:
+        if text == self.change_baseline_text:
             tracker.clear()
             return
         if self._change_ranges_hint is not None:
@@ -1930,15 +2004,6 @@ class ResolvedView(QWidget):
                     self.editor.lines(),
                 )
             )
-            return
-        changed = changed_line_numbers(
-            baseline,
-            text,
-            max_lines=None if allow_large else _MAX_EXACT_DIFF_LINES,
-            max_middle=None if allow_large else _MAX_DIFF_MIDDLE_LINES,
-        )
-        if changed is not None:
-            tracker.set_lines(changed)
 
     def _on_text_changed(self):
         if self._loading:
@@ -1994,7 +2059,8 @@ class ResolvedView(QWidget):
                 expand_change_ranges(change_ranges, self.editor.lines())
             )
         else:
-            self._refresh_change_markers(text, allow_large=True)
+            # Diff считает app/фон; без готовых диапазонов не угадываем.
+            self._change_margin.clear()
 
         # beginResetModel/endResetModel внутри set_sources полностью
         # заменяют данные панели; clear() не нужен (и у QListView его нет).

@@ -29,24 +29,15 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from app.patching.models import PreviewItem, ProjectPatchPreview
-from app.projects.line_changes import (
-    expand_change_ranges,
-    line_numbers_to_ranges,
+from app.patching.models import (
+    ProjectPatchPreview,
+    ProjectPatchPreviewView,
+    patch_display_path,
 )
-
 from .diagnostics import DiagnosticsLog
 from .editor import CodeEditor
 from .file_tree import FileTreeWidget
 from .platform.theme import theme_service
-
-
-def _display_patch_path(path):
-    """Путь внутри патч-мода без служебного корня ``gamedata``."""
-    parts = Path(path).parts
-    if parts and parts[0].lower() == "gamedata":
-        parts = parts[1:]
-    return Path(*parts) if parts else Path(path)
 
 
 def _actual_patch_path(path):
@@ -62,41 +53,6 @@ class _PatchFileEntry:
     files: list = field(default_factory=list)
 
 
-class _PatchPreviewForest:
-    """Минимальная VFS-проекция для :class:`FileTreeWidget`.
-
-    Содержит только итоговые файлы патча. Формат повторяет поля LtxForest,
-    которые нужны виджету дерева, поэтому внешний вид и навигация остаются
-    такими же, как у основного VFS-дерева.
-    """
-
-    def __init__(self, paths):
-        self.scan_dir = Path("Патч-мод")
-        self.system_root = None
-        self.total_files = 0
-        self.total_xml_files = 0
-        self.rel_paths = {}
-        self.display_children = {}
-        self.subtree_counts = {}
-        self.node_parent = {}
-        files = set()
-
-        for raw_path in paths:
-            path = Path(raw_path)
-            parts = path.parts
-            if not parts:
-                continue
-            files.add(path)
-            self.rel_paths[path] = "/".join(parts)
-            self.subtree_counts[path] = 1
-            # Виртуальные папки FileTreeWidget строит сам по сегментам
-            # относительного пути. Реальные узлы здесь — только файлы.
-            self.node_parent[path] = None
-
-        self.roots = sorted(files, key=lambda item: str(item).lower())
-        self.total_files = len(files)
-
-
 class ProjectPreviewDialog(QMainWindow):
     """Предпросмотр всех патчей проекта."""
 
@@ -110,10 +66,12 @@ class ProjectPreviewDialog(QMainWindow):
         # Fail-safe: запись разрешается только явным write_enabled=True.
         write_enabled: bool = False,
         log_lines=None,
+        view=None,
     ):
         super().__init__(parent)
         self.setAttribute(Qt.WA_StyledBackground, True)
         self.preview = preview
+        self._view = view if view is not None else preview.view
         self._on_write = on_write
         self._on_rollback = on_rollback
         self._on_cancel = on_cancel
@@ -121,6 +79,8 @@ class ProjectPreviewDialog(QMainWindow):
         self._writing = False
         self._cancel_requested = False
         self._allow_close = False
+        self._stale = False
+        self._stale_reason = ""
 
         self._items = list(preview.items)
         self._path_entries = {}
@@ -129,7 +89,7 @@ class ProjectPreviewDialog(QMainWindow):
         self._file_log_lines = []
 
         self.setWindowTitle(
-            "Предпросмотр патча — %s" % preview.project.name
+            "Предпросмотр патча — %s" % self._view.project_name
         )
         self.resize(1400, 900)
 
@@ -145,6 +105,13 @@ class ProjectPreviewDialog(QMainWindow):
 
         self._header = QLabel()
         layout.addWidget(self._header)
+
+        self.stale_label = QLabel()
+        self.stale_label.setWordWrap(True)
+        self.stale_label.setProperty("role", "accent")
+        self.stale_label.setVisible(False)
+        layout.addWidget(self.stale_label)
+
         if not self._write_enabled:
             status = QLabel(
                 "Запись патчей отключена: доступен только предпросмотр."
@@ -220,17 +187,24 @@ class ProjectPreviewDialog(QMainWindow):
             activated=self.reject,
         )
 
-        self.set_preview(preview, log_lines=log_lines)
+        self.set_preview(preview, log_lines=log_lines, view=self._view)
 
     # -------------------------------------------------- данные
-    def set_preview(self, preview, log_lines=None):
+    def set_preview(self, preview, log_lines=None, view=None):
         """Заменить содержимое окна, сохранив сам экземпляр окна."""
         self.preview = preview
+        self._view = view if view is not None else preview.view
         self._items = list(preview.items)
+        self._stale = False
+        self._stale_reason = ""
+        self.stale_label.clear()
+        self.stale_label.setVisible(False)
         self.setWindowTitle(
-            "Предпросмотр патча — %s" % preview.project.name
+            "Предпросмотр патча — %s" % self._view.project_name
         )
-        self._mode_text, self._xml_mode_text = self._mode_labels(preview)
+        self._mode_text, self._xml_mode_text = self._mode_labels(
+            self._view
+        )
         if log_lines is not None:
             self._planner_log_lines = [str(line) for line in log_lines]
         self._append_item_errors()
@@ -238,34 +212,46 @@ class ProjectPreviewDialog(QMainWindow):
         self._render_log()
         self._refresh_write_button()
 
+    def set_stale(self, stale=True, reason=""):
+        """Пометить предпросмотр устаревшим и запретить запись."""
+        self._stale = bool(stale)
+        self._stale_reason = str(reason or "") if self._stale else ""
+        self.stale_label.setText(self._stale_reason)
+        self.stale_label.setVisible(
+            self._stale and bool(self._stale_reason)
+        )
+        if self._stale:
+            self.statusBar().showMessage(
+                self._stale_reason or "Предпросмотр устарел"
+            )
+        self._refresh_write_button()
+
     def _append_item_errors(self):
-        for item in self._items:
+        for item in self._view.items:
             if item.error:
                 self._planner_log_lines.append(
                     "Патч: %s — %s" % (item.title, item.error)
                 )
                 continue
-            generated = getattr(item, "generated", None)
-            verification = getattr(generated, "verification", None)
-            if verification is not None and not verification.ok:
+            if item.verification_ok is False:
                 self._planner_log_lines.append(
                     "Патч: %s — проверка не пройдена" % item.title
                 )
 
     @staticmethod
-    def _mode_labels(preview):
+    def _mode_labels(view: ProjectPatchPreviewView):
         mode = {
             "root": "Root",
             "on_file": "On-file",
             "override": "Override",
-        }.get(preview.project.save_mode, preview.project.save_mode)
+        }.get(view.save_mode, view.save_mode)
         xml_mode = {
             "dxml_lua": "DXML-Lua",
             "xml": "XML",
             "xml_override": "Override",
         }.get(
-            preview.project.xml_patch_mode,
-            preview.project.xml_patch_mode,
+            view.xml_patch_mode,
+            view.xml_patch_mode,
         )
         return mode, xml_mode
 
@@ -273,7 +259,7 @@ class ProjectPreviewDialog(QMainWindow):
         entries = {}
 
         def add(path, item_index, patch_file=None):
-            display = _display_patch_path(path)
+            display = patch_display_path(path)
             key = str(display)
             entry = entries.get(key)
             if entry is None:
@@ -284,35 +270,20 @@ class ProjectPreviewDialog(QMainWindow):
             if patch_file is not None and patch_file not in entry.files:
                 entry.files.append(patch_file)
 
-        for index, item in enumerate(self._items):
-            files = tuple(
-                getattr(getattr(item, "generated", None), "files", ()) or ()
-            )
-            if files:
-                for patch_file in files:
+        for index, item in enumerate(self._view.items):
+            if item.patch_files:
+                for patch_file in item.patch_files:
                     add(
-                        getattr(patch_file, "relative_path", ""),
+                        patch_file.relative_path,
                         index,
                         patch_file,
                     )
                 continue
 
-            planned = self._planned_patch_path(item)
-            if planned is not None:
-                add(planned, index)
+            for path in item.patch_paths:
+                add(path, index)
 
         return entries
-
-    @staticmethod
-    def _planned_patch_path(item):
-        plan = getattr(item, "plan", None)
-        if plan is None:
-            return None
-        rel = getattr(plan, "patch_file_rel", None)
-        if rel is None:
-            return None
-        target_dir = getattr(plan, "patch_target_dir", "") or "configs"
-        return Path("gamedata") / target_dir / rel
 
     def _rebuild_view(self, keep_path=None):
         if keep_path is None:
@@ -322,10 +293,7 @@ class ProjectPreviewDialog(QMainWindow):
                 keep_path = current
 
         self._path_entries = self._collect_file_entries()
-        paths = tuple(
-            entry.path for entry in self._path_entries.values()
-        )
-        self.tree.load_forest(_PatchPreviewForest(paths))
+        self.tree.load_projection(self._view.tree_projection)
 
         self._update_header()
 
@@ -400,9 +368,9 @@ class ProjectPreviewDialog(QMainWindow):
 
     def _entries_for_item(self, entry):
         return [
-            self._items[index]
+            self._view.items[index]
             for index in entry.item_indices
-            if 0 <= index < len(self._items)
+            if 0 <= index < len(self._view.items)
         ]
 
     # -------------------------------------------------- отображение
@@ -450,71 +418,17 @@ class ProjectPreviewDialog(QMainWindow):
             label,
             readonly=True,
             source_path=entry.path,
-            change_ranges=self._entry_change_ranges(entry, text),
+            change_ranges=self._entry_change_ranges(entry, primary),
         )
         self.code.setToolTip(tooltip)
 
     @staticmethod
-    def _same_text(left, right):
-        left = str(left or "").replace("\r\n", "\n").replace("\r", "\n")
-        right = str(right or "").replace("\r\n", "\n").replace("\r", "\n")
-        return left == right or left.rstrip("\n") == right.rstrip("\n")
-
-    @staticmethod
-    def _source_matches(source_path, output_path):
-        source = str(Path(source_path)).replace("\\", "/").lower()
-        output = str(Path("gamedata") / Path(output_path)).replace(
-            "\\",
-            "/",
-        ).lower()
-        return (
-            source == output
-            or source.endswith("/" + output)
-            or output.endswith("/" + source)
-        )
-
-    @staticmethod
-    def _mapped_source_ranges(entry, items):
-        """Строки файла-победителя, затронутые правками resolved-текста."""
-        mapped = set()
-        for item in items:
-            resolved = item.resolved
-            if resolved is None or resolved.change_ranges is None:
-                continue
-            sources = tuple(resolved.line_sources or ())
-            changed = expand_change_ranges(
-                resolved.change_ranges,
-                len(sources),
-            )
-            for index in changed:
-                if index < 0 or index >= len(sources):
-                    continue
-                source = sources[index]
-                if source is None:
-                    continue
-                path = getattr(source, "path", None)
-                line = int(getattr(source, "line", 0) or 0)
-                if path is None or line <= 0:
-                    continue
-                if not ProjectPreviewDialog._source_matches(
-                    path,
-                    entry.path,
-                ):
-                    continue
-                mapped.add(line - 1)
-        return line_numbers_to_ranges(mapped) if mapped else None
-
-    def _entry_change_ranges(self, entry, text):
-        """Диапазоны изменений, если показан полный текст черновика."""
-        items = self._entries_for_item(entry)
-        for item in items:
-            for source in (item.resolved, item.draft):
-                if source is None:
-                    continue
-                if not self._same_text(source.current_text, text):
-                    continue
-                return source.change_ranges
-        return self._mapped_source_ranges(entry, items)
+    def _entry_change_ranges(entry, primary):
+        """Готовые диапазоны изменений из app для показанного файла."""
+        for patch_file in entry.files:
+            if patch_file.text:
+                return patch_file.change_ranges
+        return primary.fallback_change_ranges
 
     def _entry_status(self, items):
         if all(item.excluded for item in items):
@@ -527,24 +441,15 @@ class ProjectPreviewDialog(QMainWindow):
     def _entry_text(entry, primary):
         label = "Патч: %s" % _actual_patch_path(entry.path)
         for patch_file in entry.files:
-            text = str(getattr(patch_file, "text", "") or "")
-            if text:
-                return text, label
-            data = getattr(patch_file, "data", None)
-            if data is not None:
+            if patch_file.text:
+                return str(patch_file.text), label
+            if patch_file.data is not None:
                 return (
-                    "Двоичный файл: %d байт" % len(data),
+                    "Двоичный файл: %d байт" % len(patch_file.data),
                     label,
                 )
 
-        generated = getattr(primary, "generated", None)
-        if generated is not None and generated.text:
-            return str(generated.text), label
-        if primary.text:
-            return str(primary.text), label
-        if primary.plan is not None and primary.plan.preview:
-            return str(primary.plan.preview), label
-        return str(primary.error or "Нет данных для отображения"), label
+        return str(primary.fallback_text), label
 
     def _item_detail_lines(self, item):
         lines = [
@@ -558,10 +463,7 @@ class ProjectPreviewDialog(QMainWindow):
                 "new_file": "новый файл",
                 "asset": "двоичный ресурс",
             }.get(item.kind, "исходный файл"),
-            "Изменений: %d"
-            % (
-                len(item.plan.changes) if item.plan is not None else 0
-            ),
+            "Изменений: %d" % item.changes_count,
         ]
         if item.excluded:
             lines.append(
@@ -571,30 +473,28 @@ class ProjectPreviewDialog(QMainWindow):
         if item.notes:
             lines.append("Изменённые строки и победители:")
             lines.extend("  " + note for note in item.notes)
-        if item.plan is not None:
-            target = item.plan.target.root_path
+        if item.has_plan:
+            target = item.target_root
             lines.append("Корень: %s" % (target or "не определён"))
-            patch_rel = item.plan.patch_file_rel
+            patch_rel = item.patch_file_rel
             lines.append(
                 "Патч-файл: %s"
                 % (
                     Path("gamedata")
-                    / (item.plan.patch_target_dir or "configs")
+                    / item.patch_target_dir
                     / (patch_rel or "не определён")
                     if patch_rel is not None
                     else "не определён"
                 )
             )
-            for issue in item.plan.errors():
-                lines.append("Ошибка: %s" % issue.message)
-            for issue in item.plan.warnings:
-                lines.append("Предупреждение: %s" % issue.message)
-        generated = getattr(item, "generated", None)
-        verification = getattr(generated, "verification", None)
-        if verification is not None:
+            for issue in item.plan_errors:
+                lines.append("Ошибка: %s" % issue)
+            for issue in item.plan_warnings:
+                lines.append("Предупреждение: %s" % issue)
+        if item.verification_ok is not None:
             lines.append(
                 "Проверка: %s"
-                % ("успешно" if verification.ok else "ошибка")
+                % ("успешно" if item.verification_ok else "ошибка")
             )
             important = {
                 "full_diff",
@@ -603,7 +503,7 @@ class ProjectPreviewDialog(QMainWindow):
                 "parents",
                 "roundtrip",
             }
-            for check in verification.checks:
+            for check in item.verification_checks:
                 if check.ok and check.name not in important:
                     continue
                 lines.append(
@@ -612,16 +512,14 @@ class ProjectPreviewDialog(QMainWindow):
                 )
                 if check.detail:
                     lines.append("    " + str(check.detail))
-            for issue in verification.issues:
-                if issue.severity == "error":
-                    lines.append("  %s" % issue.message)
-        if item.roundtrip is not None:
-            report = item.roundtrip
+            for issue in item.verification_errors:
+                lines.append("  %s" % issue)
+        if item.roundtrip_ok is not None:
             lines.append(
                 "Полная проверка root: %s"
-                % ("успешно" if report.ok else "ошибка")
+                % ("успешно" if item.roundtrip_ok else "ошибка")
             )
-            for check in report.checks:
+            for check in item.roundtrip_checks:
                 if check.ok and check.name not in {
                     "full_diff",
                     "source",
@@ -636,9 +534,8 @@ class ProjectPreviewDialog(QMainWindow):
                 )
                 if check.detail:
                     lines.append("    " + str(check.detail))
-            for issue in report.issues:
-                if issue.severity == "error":
-                    lines.append("  %s" % issue.message)
+            for issue in item.roundtrip_errors:
+                lines.append("  %s" % issue)
         if item.error:
             lines.append("Ошибка подготовки: %s" % item.error)
         return lines
@@ -665,7 +562,7 @@ class ProjectPreviewDialog(QMainWindow):
         return tuple(self._items)
 
     def _update_header(self):
-        items = self._selector_items()
+        items = self._view.items
         included = [item for item in items if not item.excluded]
         ok_included = [
             item for item in included if item.is_patch and item.ok
@@ -675,7 +572,7 @@ class ProjectPreviewDialog(QMainWindow):
             "Проект: %s. DLTX: %s. DXML: %s. Файлов к патчу: %d. "
             "Успешно: %d."
             % (
-                self.preview.project.name,
+                self._view.project_name,
                 self._mode_text,
                 self._xml_mode_text,
                 len(included),
@@ -689,7 +586,7 @@ class ProjectPreviewDialog(QMainWindow):
     def _has_verified_items(self):
         return any(
             item.is_patch and item.ok and not item.excluded
-            for item in self._selector_items()
+            for item in self._view.items
         )
 
     def _refresh_write_button(self):
@@ -699,11 +596,22 @@ class ProjectPreviewDialog(QMainWindow):
             and has_ok
             and self._on_write is not None
             and not self._writing
+            and not self._stale
         )
-        if self._write_enabled and not has_ok:
+        if not self._write_enabled:
+            self.write_button.setToolTip(
+                "Запись патчей отключена: доступен только предпросмотр."
+            )
+        elif self._stale:
+            self.write_button.setToolTip(
+                self._stale_reason or "Предпросмотр устарел."
+            )
+        elif not has_ok:
             self.write_button.setToolTip(
                 "Нет проверенных файлов для записи."
             )
+        else:
+            self.write_button.setToolTip("")
 
     # -------------------------------------------------- контекст файла
     def _tree_context_menu(self, pos):
@@ -771,7 +679,19 @@ class ProjectPreviewDialog(QMainWindow):
                         item,
                         excluded=excluded,
                     )
-        self.preview = replace(self.preview, items=tuple(self._items))
+        view_items = list(self._view.items)
+        for index in entry.item_indices:
+            if 0 <= index < len(view_items) and view_items[index].is_patch:
+                view_items[index] = replace(
+                    view_items[index],
+                    excluded=excluded,
+                )
+        self.preview = replace(
+            self.preview,
+            items=tuple(self._items),
+            view_cache=None,
+        )
+        self._view = replace(self._view, items=tuple(view_items))
         self._rebuild_view(keep_path=entry.path)
         self._refresh_write_button()
 
@@ -798,16 +718,21 @@ class ProjectPreviewDialog(QMainWindow):
         if entry is None:
             return
         items = self._entries_for_item(entry)
-        item = next(
+        position = next(
             (
-                candidate
-                for candidate in items
+                index
+                for index, candidate in enumerate(items)
                 if candidate.can_rollback
             ),
             None,
         )
-        if item is None or self._on_rollback is None:
+        if position is None or self._on_rollback is None:
             return
+        item = items[position]
+        raw_index = entry.item_indices[position]
+        if not (0 <= raw_index < len(self._items)):
+            return
+        raw_item = self._items[raw_index]
 
         answer = QMessageBox.question(
             self,
@@ -821,7 +746,7 @@ class ProjectPreviewDialog(QMainWindow):
             return
 
         try:
-            ok = bool(self._on_rollback(item))
+            ok = bool(self._on_rollback(raw_item))
         except Exception:
             ok = False
         if not ok:
@@ -834,9 +759,23 @@ class ProjectPreviewDialog(QMainWindow):
             if paths & removed_paths or resolved & removed_resolved:
                 continue
             remaining.append(candidate)
+        view_remaining = []
+        for candidate in self._view.items:
+            paths, resolved = self._rollback_targets(candidate)
+            if paths & removed_paths or resolved & removed_resolved:
+                continue
+            view_remaining.append(candidate)
 
         self._items = remaining
-        self.preview = replace(self.preview, items=tuple(remaining))
+        self.preview = replace(
+            self.preview,
+            items=tuple(remaining),
+            view_cache=None,
+        )
+        self._view = replace(
+            self._view,
+            items=tuple(view_remaining),
+        )
         self._rebuild_view()
         self._refresh_write_button()
 
@@ -846,6 +785,7 @@ class ProjectPreviewDialog(QMainWindow):
             not self._write_enabled
             or self._on_write is None
             or self._writing
+            or self._stale
         ):
             return
         if not self._has_verified_items():
@@ -862,7 +802,7 @@ class ProjectPreviewDialog(QMainWindow):
             self.cancel_button.setVisible(True)
             self.cancel_button.setEnabled(True)
             self.setWindowTitle(
-                "Запись патча — %s" % self.preview.project.name
+                "Запись патча — %s" % self._view.project_name
             )
 
     def _cancel_write(self):
@@ -913,6 +853,12 @@ class ProjectPreviewDialog(QMainWindow):
         self.hide()
 
     def refresh_theme(self):
+        central = self.centralWidget()
+        if central is not None:
+            central.setStyleSheet(
+                "#patchPreviewCentral { background-color: %s; }"
+                % theme_service().palette.bg_main
+            )
         self.code.refresh_theme()
         self.log_view.refresh_theme()
         self.tree.refresh_theme()

@@ -3,8 +3,8 @@
 
 from __future__ import annotations
 
-from ui.operations import normalize_operation_key
-from ui.tasks import current_task
+from ..operations import normalize_operation_key
+from ..tasks import current_task
 
 from .common import _SDK_API_MARKER
 

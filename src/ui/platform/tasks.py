@@ -37,6 +37,7 @@ from .operations import (
 log = logging.getLogger(__name__)
 
 _CURRENT_TASK = threading.local()
+_STOP = object()
 
 
 def current_task():
@@ -420,11 +421,11 @@ class TaskService:
 
     def _worker_loop(self):
         while not self._stop_workers.is_set():
+            # Без timeout: в простое worker не просыпается и не тратит CPU.
+            _priority, _seq, handle = self._queue.get()
             try:
-                _priority, _seq, handle = self._queue.get(timeout=0.1)
-            except queue.Empty:
-                continue
-            try:
+                if handle is _STOP:
+                    break
                 if self._stop_workers.is_set():
                     break
                 self._execute(handle)
@@ -720,6 +721,10 @@ class TaskService:
             self._stop_workers.set()
             pool = tuple(self._pool)
             self._pool = []
+        # Разбудить worker'ов, заблокированных на queue.get(), и дать им
+        # выйти без периодического polling.
+        for _thread in pool:
+            self._queue.put((0, 0, _STOP))
         self.cancel_all()
         finished = self._wait_all_work(_remaining_ms(deadline))
         self._finalize_worker_done()

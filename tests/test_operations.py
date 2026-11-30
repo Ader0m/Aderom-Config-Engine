@@ -5,7 +5,7 @@ import unittest
 
 from tests.support import SRC  # noqa: F401
 
-from ui.operations import (
+from ui.platform.operations import (
     CANCELLED,
     DONE,
     FAILED,

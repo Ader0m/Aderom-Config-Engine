@@ -1,10 +1,17 @@
 # -*- coding: utf-8 -*-
 """DLTX Override: полная копия LTX-файла-победителя строки.
 
-Режим не формирует DLTX-дельту. Он берёт физический LTX-файл, в котором
-находится изменённая строка (победитель), и записывает его полную копию с
-заменённой строкой. Победителем может быть корневой файл, include-файл или
-чужой DLTX-патч: в опасном режиме Override его файл тоже перезаписывается.
+В общем случае режим не формирует DLTX-дельту. Он берёт физический
+LTX-файл, в котором находится изменённая строка (победитель), и записывает
+его полную копию с заменённой строкой. Победителем может быть корневой
+файл, include-файл или чужой DLTX-патч: в опасном режиме Override его файл
+тоже перезаписывается.
+
+Если изменённое значение наследуется из другой секции и явной строки в
+редактируемой секции нет, полная копия файла не может выразить такую
+правку простой заменой строки. Если целевая секция есть в файле-победителе,
+в её копию добавляется локальное переопределение; если секции нет, для
+этого изменения формируется DLTX-дельта, а файл-победитель не копируется.
 """
 
 from __future__ import annotations
@@ -19,12 +26,18 @@ from core.patching.ltx.changes import (
     line_context,
 )
 from core.patching.ltx.diff import DocumentChange
+from core.patching.ltx.document import (
+    parse_key_line,
+    parse_ltx_document,
+    parse_value,
+)
+from core.patching.ltx.generator import DltxGenerator, PatchGenerationError
 from core.patching.ltx.source import (
     apply_replacements,
-    find_section_key_line,
-    find_winner_line,
+    insert_section_lines,
     read_ltx,
     resolve_source_path,
+    value_from_new_line,
     winner_relative_path,
 )
 from core.patching.models import (
@@ -37,7 +50,14 @@ from core.patching.models import (
     VerificationCheck,
     VerificationResult,
 )
-
+from core.patching.targets import (
+    choose_load_last_suffix,
+    existing_patch_names,
+    patch_file_rel,
+    preferred_suffix,
+    resolve_patch_target,
+)
+from core.tools.fs import strip_comments
 
 
 class LtxOverrideError(Exception):
@@ -50,8 +70,31 @@ class LtxOverrideResult:
     generated: GeneratedPatch
 
 
+def _line_value(line: str) -> Optional[str]:
+    """Значение ключа из физической LTX-строки или ``None``."""
+    clean = strip_comments(str(line or "")).strip()
+    parsed = parse_key_line(clean)
+    if parsed is None:
+        return None
+
+    operation, _key, raw_value, has_value = parsed
+    if operation != "set" or not has_value:
+        return None
+
+    value, _inside = parse_value(raw_value)
+    return value
+
+
+def _fallback_reason(source, winner: Optional[Path], section: str) -> str:
+    if source is None:
+        return "владелец строки неизвестен"
+    if winner is None:
+        return "файл-победитель не найден"
+    return "в файле-победителе нет блока [%s]" % section
+
+
 class LtxOverrideService:
-    """Планирование полной копии LTX-победителя."""
+    """Планирование полной копии и DLTX-фолбэка."""
 
     def plan(
         self,
@@ -79,8 +122,19 @@ class LtxOverrideService:
         warnings: List[PatchIssue] = []
         changes: List[DocumentChange] = []
         replacements: Dict[Path, Dict[int, str]] = {}
-        used_lines: Dict[Path, set] = {}
+        section_inserts: Dict[Path, Dict[str, List[str]]] = {}
         source_by_winner: Dict[Path, object] = {}
+        documents = {}
+        semantic_changes: Dict[Tuple[str, str], DocumentChange] = {}
+        delta_changes: Dict[Tuple[str, str], DocumentChange] = {}
+
+        def document_for(path: Path):
+            document = documents.get(path)
+            if document is None and path.is_file():
+                text, _encoding = read_ltx(path)
+                document = parse_ltx_document(text, source_path=path)
+                documents[path] = document
+            return document
 
         if not resolved:
             # Сырой файл: все строки — оригинальные, копируем файл целиком.
@@ -159,187 +213,280 @@ class LtxOverrideService:
                     )
                     continue
 
+                if not change.section or not change.key:
+                    warnings.append(
+                        PatchIssue(
+                            code="ltx_override_no_context",
+                            message=(
+                                "Строка %d: не удалось определить секцию "
+                                "или ключ" % change.line_number
+                            ),
+                            severity="warning",
+                        )
+                    )
+                    continue
+
+                key, value = value_from_new_line(change)
+                if key is None:
+                    warnings.append(
+                        PatchIssue(
+                            code="ltx_override_not_value",
+                            message=(
+                                "Строка %d: новая строка не является "
+                                "заменой значения ключа"
+                                % change.line_number
+                            ),
+                            severity="warning",
+                            section=change.section,
+                            key=change.key,
+                        )
+                    )
+                    continue
+
+                section = str(change.section)
                 source = change.source
+                source_kind = getattr(source, "kind", None)
+
                 if source is None:
                     warnings.append(
                         PatchIssue(
                             code="ltx_override_no_source",
                             message=(
                                 "Строка %d: неизвестен файл-победитель; "
-                                "используется открытый файл"
+                                "используется открытый файл или "
+                                "DLTX-фолбэк"
                                 % change.line_number
                             ),
                             severity="warning",
                         )
                     )
 
-                source_kind = getattr(source, "kind", None)
-                if source_kind == "patch":
-                    warnings.append(
-                        PatchIssue(
-                            code="ltx_override_dltx_patch_winner",
-                            message=(
-                                "Строка %d: победитель — DLTX-патч '%s'. "
-                                "Опасный режим Override перезапишет этот "
-                                "патч своим файлом."
-                                % (
-                                    change.line_number,
-                                    getattr(source, "display", "")
-                                    or getattr(source, "path", "?"),
-                                )
-                            ),
-                            severity="warning",
+                winner = None
+                if source is not None:
+                    if source_kind == "original":
+                        winner = source_path
+                    else:
+                        winner = resolve_source_path(
+                            source,
+                            source_path,
+                            forest=forest,
+                            config_dir=config_dir,
                         )
-                    )
-
-                if source is None or source_kind == "original":
-                    # Строка помечена как «оригинал» или владелец
-                    # неизвестен: меняется сам открытый файл.
-                    winner = source_path
-                else:
-                    winner = resolve_source_path(
-                        source,
-                        source_path,
-                        forest=forest,
-                        config_dir=config_dir,
-                    )
-                if winner is None:
-                    fallback = getattr(source, "path", None)
-                    if fallback is not None and Path(fallback).is_file():
-                        winner = Path(fallback)
-                if winner is None and Path(source_path).is_file():
-                    winner = source_path
-                    warnings.append(
-                        PatchIssue(
-                            code="ltx_override_opened_fallback",
-                            message=(
-                                "Строка %d: владелец недоступен; "
-                                "используется открытый файл %s"
-                                % (
-                                    change.line_number,
-                                    Path(source_path).name,
+                        if winner is None:
+                            fallback = getattr(source, "path", None)
+                            if (
+                                fallback is not None
+                                and Path(fallback).is_file()
+                            ):
+                                winner = Path(fallback)
+                        if winner is None:
+                            warnings.append(
+                                PatchIssue(
+                                    code="ltx_override_winner_missing",
+                                    message=(
+                                        "Строка %d: не удалось определить "
+                                        "файл победителя '%s'"
+                                        % (
+                                            change.line_number,
+                                            getattr(
+                                                source,
+                                                "display",
+                                                "",
+                                            )
+                                            or getattr(
+                                                source,
+                                                "path",
+                                                "?",
+                                            ),
+                                        )
+                                    ),
+                                    severity="warning",
                                 )
-                            ),
-                            severity="warning",
-                        )
-                    )
-                if winner is None:
-                    warnings.append(
-                        PatchIssue(
-                            code="ltx_override_winner_missing",
-                            message=(
-                                "Строка %d: не удалось определить файл "
-                                "победителя '%s'"
-                                % (
-                                    change.line_number,
-                                    getattr(source, "display", "")
-                                    or getattr(source, "path", "?"),
-                                )
-                            ),
-                            severity="warning",
-                        )
-                    )
-                    continue
-                winner = Path(winner)
-                line_number = int(getattr(source, "line", 0) or 0)
-                if line_number <= 0:
-                    line_number = find_winner_line(
-                        winner,
-                        change.old_line,
-                        used=used_lines.get(winner),
-                    )
-                if line_number <= 0:
-                    # Resolved-строка могла быть изменена DLTX-патчем,
-                    # поэтому ищем ключ по секции, а не по тексту строки.
-                    line_number = find_section_key_line(
-                        winner,
-                        change.section,
-                        change.key,
-                        used=used_lines.get(winner),
-                    )
-                if line_number > 0:
-                    used_lines.setdefault(winner, set()).add(line_number)
-                if line_number <= 0:
-                    # Победитель не содержит эту строку: используем
-                    # фактический файл, если он отличается от корня.
-                    fallback = getattr(source, "path", None)
-                    if fallback is not None:
-                        fallback = Path(fallback)
-                        if fallback != winner and fallback.is_file():
-                            alt_line = find_winner_line(
-                                fallback,
-                                change.old_line,
-                                used=used_lines.get(fallback),
                             )
-                            if alt_line <= 0:
-                                alt_line = find_section_key_line(
-                                    fallback,
-                                    change.section,
-                                    change.key,
-                                    used=used_lines.get(fallback),
-                                )
-                            if alt_line > 0:
+                elif source_path.is_file():
+                    # Владелец неизвестен: пробуем открытый файл, но
+                    # только как файл с явной строкой целевой секции.
+                    winner = source_path
+
+                if winner is None and source_path.is_file():
+                    # Владелец не найден: текущий файл — последний шанс
+                    # записать изменение в существующую секцию.
+                    winner = source_path
+
+                target_file: Optional[Path] = None
+                target_line = 0
+
+                if winner is not None:
+                    winner = Path(winner)
+                    document = document_for(winner)
+                    if document is not None:
+                        target_line = document.field_line(
+                            section,
+                            change.key,
+                        )
+                        if target_line > 0:
+                            target_file = winner
+                        elif document.section(section) is not None:
+                            # Секция в файле есть, но ключ наследуется.
+                            # Добавляем локальное переопределение в неё,
+                            # не трогая секцию-предка.
+                            target_file = winner
+                            view = document.section_view(section)
+                            if change.key.lower() in view.list_ops:
                                 warnings.append(
                                     PatchIssue(
-                                        code="ltx_override_root_fallback",
+                                        code="ltx_override_list_operation",
                                         message=(
-                                            "Строка %d: корень %s не содержит "
-                                            "строку; используется фактический "
-                                            "файл %s"
+                                            "Строка %d: [%s] %s уже "
+                                            "участвует в операции >/<; "
+                                            "добавление значения может "
+                                            "изменить семантику списка"
                                             % (
                                                 change.line_number,
-                                                winner.name,
-                                                fallback.name,
+                                                section,
+                                                change.key,
                                             )
                                         ),
                                         severity="warning",
+                                        section=section,
+                                        key=change.key,
                                     )
                                 )
-                                winner = fallback
-                                line_number = alt_line
-                                used_lines.setdefault(
-                                    winner, set()
-                                ).add(line_number)
-                if line_number <= 0:
-                    warnings.append(
-                        PatchIssue(
-                            code="ltx_override_no_line",
-                            message=(
-                                "Строка %d: не удалось найти её в файле-"
-                                "победителе %s"
-                                % (change.line_number, winner.name)
-                            ),
-                            severity="warning",
+
+                if target_file is not None:
+                    replacements.setdefault(target_file, {})
+                    source_by_winner[target_file] = source
+
+                    if source_kind == "patch":
+                        warnings.append(
+                            PatchIssue(
+                                code="ltx_override_dltx_patch_winner",
+                                message=(
+                                    "Строка %d: победитель — DLTX-патч "
+                                    "'%s'. Опасный режим Override "
+                                    "перезапишет этот патч своим файлом."
+                                    % (
+                                        change.line_number,
+                                        getattr(source, "display", "")
+                                        or getattr(
+                                            source,
+                                            "path",
+                                            "?",
+                                        ),
+                                    )
+                                ),
+                                severity="warning",
+                            )
                         )
+
+                    if target_line > 0:
+                        replacements[target_file][
+                            target_line
+                        ] = change.new_line
+                        note = "Строка %d из %s" % (
+                            target_line,
+                            target_file.name,
+                        )
+                        line_after = target_line
+                    else:
+                        section_inserts.setdefault(
+                            target_file,
+                            {},
+                        ).setdefault(section, []).append(
+                            change.new_line
+                        )
+                        note = "Добавлено в [%s] файла %s" % (
+                            section,
+                            target_file.name,
+                        )
+                        line_after = 0
+                        warnings.append(
+                            PatchIssue(
+                                code="ltx_override_inherited_insert",
+                                message=(
+                                    "Строка %d: [%s] %s — значение "
+                                    "унаследовано; добавлено локальное "
+                                    "переопределение в [%s] файла %s"
+                                    % (
+                                        change.line_number,
+                                        section,
+                                        change.key,
+                                        section,
+                                        target_file.name,
+                                    )
+                                ),
+                                severity="warning",
+                                section=section,
+                                key=change.key,
+                            )
+                        )
+
+                    semantic_changes[
+                        (section.lower(), change.key.lower())
+                    ] = DocumentChange(
+                        kind="set_key",
+                        section=section,
+                        key=change.key,
+                        old_value=_line_value(change.old_line),
+                        new_value=value,
+                        risk="confirm",
+                        line_after=line_after,
+                        note=note,
                     )
                     continue
 
-                replacements.setdefault(winner, {})[line_number] = change.new_line
-                source_by_winner[winner] = source
-                changes.append(
-                    DocumentChange(
-                        kind="override_line",
-                        section=change.section or "",
-                        key=change.key,
-                        new_value=change.new_line,
-                        risk="confirm",
-                        line_after=line_number,
-                        note="Строка %d из %s" % (
-                            line_number,
-                            winner.name,
+                # В файле-победителе нет целевой секции: полная копия
+                # изменила бы секцию-предка. Выражаем изменение DLTX-дельтой.
+                fallback_change = DocumentChange(
+                    kind="set_key",
+                    section=section,
+                    key=change.key,
+                    old_value=_line_value(change.old_line),
+                    new_value=value,
+                    risk="confirm",
+                    note="DLTX-фолбэк: явной строки в целевой секции нет",
+                )
+                delta_changes[
+                    (section.lower(), change.key.lower())
+                ] = fallback_change
+                semantic_changes[
+                    (section.lower(), change.key.lower())
+                ] = fallback_change
+                warnings.append(
+                    PatchIssue(
+                        code="ltx_override_dltx_fallback",
+                        message=(
+                            "Строка %d: [%s] %s — %s; изменение "
+                            "выражено DLTX-патчем, файл-победитель "
+                            "не изменяется"
+                            % (
+                                change.line_number,
+                                section,
+                                change.key,
+                                _fallback_reason(
+                                    source,
+                                    winner,
+                                    section,
+                                ),
+                            )
                         ),
+                        severity="warning",
+                        section=section,
+                        key=change.key,
                     )
                 )
 
-        if not replacements:
+        if not replacements and not delta_changes:
             raise LtxOverrideError(
-                "Нет изменений строк, у которых победитель — LTX-файл "
-                "или DLTX-патч"
+                "Нет изменений строк, которые можно выразить "
+                "LTX-файлом или DLTX-патчем"
             )
 
         files: List[PatchFile] = []
         checks: List[VerificationCheck] = []
         issues: List[PatchIssue] = list(warnings)
+        delta_file: Optional[PatchFile] = None
+        delta_target: Optional[PatchTarget] = None
 
         for winner, line_map in replacements.items():
             if not winner.is_file():
@@ -352,8 +499,33 @@ class LtxOverrideService:
                 )
                 continue
 
-            if line_map:
+            inserts = section_inserts.get(winner, {})
+
+            if line_map or inserts:
                 text, encoding = apply_replacements(winner, line_map)
+                insert_failed = False
+                for section, lines in inserts.items():
+                    updated, _numbers = insert_section_lines(
+                        text,
+                        section,
+                        lines,
+                    )
+                    if updated is None:
+                        insert_failed = True
+                        break
+                    text = updated
+                if insert_failed:
+                    issues.append(
+                        PatchIssue(
+                            code="ltx_override_insert_failed",
+                            message=(
+                                "Не удалось вставить строку в секцию "
+                                "файла %s" % winner
+                            ),
+                            severity="error",
+                        )
+                    )
+                    continue
             else:
                 _original, encoding = read_ltx(winner)
                 text = edited_text
@@ -382,10 +554,24 @@ class LtxOverrideService:
                 )
             )
 
-            # Проверка: повторяем замену из оригинала и сравниваем.
-            if line_map:
-                expected, _encoding = apply_replacements(winner, line_map)
-                ok = expected == text
+            # Проверка: повторяем замену и вставку из оригинала.
+            if line_map or inserts:
+                expected, _encoding = apply_replacements(
+                    winner,
+                    line_map,
+                )
+                ok = True
+                for section, lines in inserts.items():
+                    expected, _numbers = insert_section_lines(
+                        expected,
+                        section,
+                        lines,
+                    )
+                    if expected is None:
+                        ok = False
+                        break
+                if ok:
+                    ok = expected == text
             else:
                 ok = True
             checks.append(
@@ -408,6 +594,85 @@ class LtxOverrideService:
                     )
                 )
 
+        if delta_changes:
+            delta_target = resolve_patch_target(
+                forest,
+                source_path,
+                options.target_root,
+            )
+            if not delta_target.resolved:
+                issues.append(
+                    PatchIssue(
+                        code="ltx_override_dltx_target",
+                        message=(
+                            "Не удалось определить корень загрузки для "
+                            "DLTX-фолбэка: %s. Выберите корень проекта "
+                            "или откройте resolved-вид от корневого файла."
+                            % (delta_target.reason or "корень не найден")
+                        ),
+                        severity="error",
+                    )
+                )
+            else:
+                suffix = choose_load_last_suffix(
+                    delta_target.root_path,
+                    existing_patch_names(delta_target.root_path),
+                    preferred_suffix(options),
+                )
+                delta_plan = PatchPlan(
+                    source_path=source_path,
+                    target=delta_target,
+                    patch_mod=options.patch_mod or "ACE Patch",
+                    patch_file_rel=patch_file_rel(
+                        forest,
+                        delta_target.root_path,
+                        suffix,
+                    ),
+                    changes=tuple(delta_changes.values()),
+                    issues=(),
+                    warnings=(),
+                    preview="",
+                    diff=None,
+                    snapshot_id=options.snapshot_id,
+                    encoding=options.encoding,
+                    format="ltx",
+                )
+                try:
+                    delta_generated = DltxGenerator().generate(delta_plan)
+                except PatchGenerationError as exc:
+                    issues.append(
+                        PatchIssue(
+                            code="ltx_override_dltx_generate",
+                            message=(
+                                "DLTX-фолбэк не сгенерирован: %s" % exc
+                            ),
+                            severity="error",
+                        )
+                    )
+                else:
+                    if not delta_generated.files:
+                        issues.append(
+                            PatchIssue(
+                                code="ltx_override_dltx_empty",
+                                message="DLTX-фолбэк не создал файл",
+                                severity="error",
+                            )
+                        )
+                    else:
+                        delta_file = delta_generated.files[0]
+                        files.extend(delta_generated.files)
+                        checks.append(
+                            VerificationCheck(
+                                name="dltx_fallback",
+                                ok=True,
+                                detail=(
+                                    "Изменения без явной строки "
+                                    "выражены DLTX-патчем: %s"
+                                    % delta_file.relative_path
+                                ),
+                            )
+                        )
+
         if not files:
             issues.append(
                 PatchIssue(
@@ -417,28 +682,50 @@ class LtxOverrideService:
                 )
             )
 
-        target = PatchTarget(
-            source_path=source_path,
-            root_path=source_path,
-            candidates=(source_path,),
-            reason="DLTX Override: копия файла-победителя",
-            ambiguous=False,
-        )
+        if delta_target is not None and delta_target.resolved:
+            target = delta_target
+        else:
+            target = PatchTarget(
+                source_path=source_path,
+                root_path=source_path,
+                candidates=(source_path,),
+                reason="DLTX Override: копия файла-победителя",
+                ambiguous=False,
+            )
+
+        if delta_file is not None:
+            relative = Path(delta_file.relative_path)
+            patch_file = (
+                Path(*relative.parts[2:])
+                if len(relative.parts) >= 3
+                else relative
+            )
+        elif files:
+            relative = Path(files[0].relative_path)
+            patch_file = (
+                Path(*relative.parts[2:])
+                if len(relative.parts) >= 3
+                else relative
+            )
+        else:
+            patch_file = None
+
         plan = PatchPlan(
             source_path=source_path,
             target=target,
             patch_mod=options.patch_mod or "ACE Patch",
-            patch_file_rel=(
-                Path(*files[0].relative_path.parts[2:])
-                if files else None
+            patch_file_rel=patch_file,
+            changes=(
+                tuple(semantic_changes.values())
+                if resolved
+                else tuple(changes)
             ),
-            changes=tuple(changes),
             issues=tuple(issues),
             warnings=tuple(warnings),
             preview="",
             diff=None,
             snapshot_id=options.snapshot_id,
-            encoding=files[0].encoding if files else "windows-1251",
+            encoding=files[0].encoding if files else options.encoding,
             format="ltx_override",
             patch_target_dir="configs",
         )
@@ -452,8 +739,8 @@ class LtxOverrideService:
                     name="resolver",
                     ok=True,
                     detail=(
-                        "DLTX Override: полная копия файла не требует "
-                        "виртуального DLTX-патча"
+                        "DLTX Override: файлы патча сформированы; "
+                        "полный round-trip выполняет проект"
                     ),
                 ),
             ),
@@ -461,7 +748,12 @@ class LtxOverrideService:
         )
         preview_parts = []
         for file in files:
-            preview_parts.append("; === %s ===" % file.relative_path)
+            if file is delta_file:
+                preview_parts.append(
+                    "; === DLTX fallback: %s ===" % file.relative_path
+                )
+            else:
+                preview_parts.append("; === %s ===" % file.relative_path)
             preview_parts.append(file.text.rstrip())
             preview_parts.append("")
         preview = "\n".join(preview_parts)

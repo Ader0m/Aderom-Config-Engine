@@ -19,31 +19,38 @@ class DiagnosticsTest(unittest.TestCase):
         cursor.movePosition(QTextCursor.EndOfBlock, QTextCursor.KeepAnchor)
         return cursor.charFormat().foreground().color().name()
 
-    def test_new_line_is_amber(self):
+    def _highlight_color(self, log, block_number=0):
+        for selection in log.extraSelections():
+            if selection.cursor.blockNumber() == block_number:
+                return selection.format.foreground().color().name()
+        return None
+
+    def test_new_line_is_highlighted_without_changing_document_format(self):
         log = DiagnosticsLog()
         log.append_message("hello")
-
-        self.assertEqual(
-            self._block_color(log),
-            DEFAULT_PALETTE.accent_amber.lower(),
-        )
-
-    def test_line_fades_to_base(self):
-        log = DiagnosticsLog()
-        log.FADE_SECONDS = 0.05
-        log.append_message("hello")
-        # Не спим: сдвигаем сохранённую метку старта, чтобы тест не
-        # зависел от загруженности машины.
-        log._fades[0]["start"] -= 1.0
-        log._on_tick()
 
         self.assertEqual(
             self._block_color(log),
             DEFAULT_PALETTE.text.lower(),
         )
-        self.assertEqual(log._fades, [])
+        self.assertEqual(
+            self._highlight_color(log),
+            DEFAULT_PALETTE.accent_amber.lower(),
+        )
+        self.assertTrue(log._timer.isActive())
 
-    def test_set_lines_replaces_without_fade(self):
+    def test_line_fades_to_base(self):
+        log = DiagnosticsLog()
+        log.FADE_SECONDS = 0.05
+        log.append_message("hello")
+        # Не спим: сдвигаем сохранённую метку старта.
+        log._highlights[0]["start"] -= 1.0
+        log._on_tick()
+
+        self.assertEqual(log._highlights, [])
+        self.assertEqual(log.extraSelections(), [])
+
+    def test_set_lines_replaces_without_highlight(self):
         log = DiagnosticsLog()
         log.append_message("old")
 
@@ -57,7 +64,17 @@ class DiagnosticsTest(unittest.TestCase):
             self._block_color(log, 0),
             DEFAULT_PALETTE.text.lower(),
         )
-        self.assertEqual(log._fades, [])
+        self.assertEqual(log._highlights, [])
+        self.assertEqual(log.extraSelections(), [])
+
+    def test_highlight_animation_is_bounded(self):
+        log = DiagnosticsLog()
+        log.MAX_HIGHLIGHTS = 3
+        for index in range(10):
+            log.append_message("line %d" % index)
+
+        self.assertLessEqual(len(log._highlights), 3)
+        self.assertEqual(log.document().blockCount(), 10)
 
     def test_status_updates_same_block(self):
         log = DiagnosticsLog()
@@ -68,6 +85,7 @@ class DiagnosticsTest(unittest.TestCase):
         self.assertEqual(log.document().blockCount(), 2)
         block = log.document().findBlockByNumber(1)
         self.assertEqual(block.text(), "10/10")
+        self.assertIsNotNone(self._highlight_color(log, 1))
 
 
 if __name__ == "__main__":

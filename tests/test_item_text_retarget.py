@@ -13,6 +13,10 @@ from sdk.contracts import ProjectOverlay
 from sdk.features.items import ItemEntry, ItemField, LocalizationString
 from app.features.items.catalog import ItemCatalogService
 from app.features.items.creation import creation_paths, plan_item_creation
+from app.features.items.text_edit import (
+    item_text_edit_path,
+    plan_item_text_edit,
+)
 from core.cache.service import CacheService
 from core.localization import LocalizationService, edit_localization_text
 from ui.platform.sdk_bridge import ItemCatalogApiAdapter
@@ -137,6 +141,38 @@ class _ItemsProvider:
 
     def creation_paths(self, scan_dir, project_name):
         return creation_paths(scan_dir, project_name)
+
+    def item_text_edit_path(
+        self,
+        entry,
+        field,
+        project_name,
+        scan_dir,
+    ):
+        return item_text_edit_path(
+            entry,
+            field,
+            project_name,
+            scan_dir,
+        )
+
+    def plan_item_text_edit(
+        self,
+        entry,
+        field,
+        value,
+        project_name,
+        xml_path,
+        xml_text,
+    ):
+        return plan_item_text_edit(
+            entry,
+            field,
+            value,
+            project_name,
+            xml_path,
+            xml_text,
+        )
 
     def edit_localization_text(self, text, key, value):
         return edit_localization_text(text, key, value)

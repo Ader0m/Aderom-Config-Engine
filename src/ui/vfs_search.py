@@ -26,10 +26,11 @@ from PyQt5.QtWidgets import (
 class VfsSearchDialog(QDialog):
     """Немодальное окно результатов полнотекстового поиска по VFS."""
 
-    def __init__(self, on_search, on_open, parent=None):
+    def __init__(self, on_search, on_open, parent=None, on_close=None):
         super().__init__(parent)
         self._on_search = on_search
         self._on_open = on_open
+        self._on_close = on_close
         self._results_query = ""
 
         self.setWindowTitle("Поиск по VFS")
@@ -70,7 +71,7 @@ class VfsSearchDialog(QDialog):
         button_row.addWidget(self.open_button)
 
         close_button = QPushButton("Закрыть")
-        close_button.clicked.connect(self.hide)
+        close_button.clicked.connect(self.close)
         button_row.addWidget(close_button)
         layout.addLayout(button_row)
 
@@ -146,7 +147,7 @@ class VfsSearchDialog(QDialog):
             self.tree.addTopLevelItem(item)
 
         if result.matches:
-            self.info_label.setText(
+            text = (
                 "Файлов проверено: %d; с совпадениями: %d; "
                 "совпадений: %d; %.2f с."
                 % (
@@ -156,6 +157,12 @@ class VfsSearchDialog(QDialog):
                     float(elapsed or 0.0),
                 )
             )
+            if getattr(result, "truncated", False):
+                text += " Показано файлов: %d из %d." % (
+                    len(result.matches),
+                    result.files_matched,
+                )
+            self.info_label.setText(text)
             self.tree.setCurrentItem(self.tree.topLevelItem(0))
         else:
             self.info_label.setText(
@@ -172,6 +179,13 @@ class VfsSearchDialog(QDialog):
         self.search_button.setEnabled(True)
         self.open_button.setEnabled(True)
         self.info_label.setText("Поиск отменён.")
+
+    def show_stale(self, message):
+        self.tree.clear()
+        self._results_query = ""
+        self.search_button.setEnabled(True)
+        self.open_button.setEnabled(False)
+        self.info_label.setText(str(message))
 
     def clear_results(self):
         self.tree.clear()
@@ -190,6 +204,11 @@ class VfsSearchDialog(QDialog):
     def _on_item_double_clicked(self, item):
         self.tree.setCurrentItem(item)
         self._open_current()
+
+    def closeEvent(self, event):
+        if self._on_close is not None:
+            self._on_close()
+        super().closeEvent(event)
 
 
 __all__ = ["VfsSearchDialog"]

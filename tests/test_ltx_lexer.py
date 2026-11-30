@@ -20,6 +20,22 @@ class LtxLexerRestyleTest(unittest.TestCase):
     def setUpClass(cls):
         cls.app = qapp()
 
+    def test_last_byte_does_not_restart_lexer_forever(self):
+        editor = QsciScintilla()
+        self.addCleanup(editor.deleteLater)
+        lexer = lexers.LtxLexer(editor)
+        editor.setLexer(lexer)
+        editor.setText("key = value\n")
+        lexer.stop()
+
+        total = int(editor.SendScintilla(QsciScintilla.SCI_GETLENGTH))
+        lexer._total = total
+        lexer._next = (total - 1, total)
+        lexer._continue_styling()
+
+        self.assertIsNone(lexer._next)
+        self.assertFalse(lexer._timer.isActive())
+
     def test_incremental_recolor_starts_at_line_boundary(self):
         editor = QsciScintilla()
         self.addCleanup(editor.deleteLater)

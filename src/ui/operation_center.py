@@ -23,7 +23,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from .operations import RUNNING
+from .platform.operations import RUNNING
 from .platform.theme import theme_service
 
 

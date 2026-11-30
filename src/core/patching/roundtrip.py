@@ -324,6 +324,24 @@ class PatchRoundTripVerifier:
         checks: List[VerificationCheck] = []
         issues: List[PatchIssue] = []
 
+        # Override/полная копия не должна менять ничего вне плана.
+        # Для сырого Override в changes лежит override_file, поэтому
+        # строгая проверка включается только для семантических правок.
+        strict_override = (
+            plan.format == "ltx_override"
+            and bool(plan.changes)
+            and all(
+                change.kind in (
+                    "set_key",
+                    "add_key",
+                    "delete_key",
+                    "list_append",
+                    "list_remove",
+                )
+                for change in plan.changes
+            )
+        )
+
         base = _sections(baseline)
         after = _sections(patched)
         parents = {
@@ -512,12 +530,18 @@ class PatchRoundTripVerifier:
                     continue
                 issues.append(
                     PatchIssue(
-                        code="roundtrip_key_added",
+                        code=(
+                            "roundtrip_override_key_added"
+                            if strict_override
+                            else "roundtrip_key_added"
+                        ),
                         message=(
                             "Появился незапланированный ключ [%s] %s"
                             % (name, key)
                         ),
-                        severity="warning",
+                        severity=(
+                            "error" if strict_override else "warning"
+                        ),
                         section=name,
                         key=key,
                     )
@@ -529,12 +553,18 @@ class PatchRoundTripVerifier:
                 if (name, key) not in expected_changed_keys:
                     issues.append(
                         PatchIssue(
-                            code="roundtrip_value_changed",
+                            code=(
+                                "roundtrip_override_value_changed"
+                                if strict_override
+                                else "roundtrip_value_changed"
+                            ),
                             message=(
                                 "Значение [%s] %s изменилось вне плана"
                                 % (name, key)
                             ),
-                            severity="warning",
+                            severity=(
+                                "error" if strict_override else "warning"
+                            ),
                             section=name,
                             key=key,
                         )
