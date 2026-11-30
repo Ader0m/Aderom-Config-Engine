@@ -717,8 +717,17 @@ class OggEditorModule(ModuleBase):
             count=len(entries),
             initial=common_values(params_list),
             theme_color=self.ctx.ui.theme_color,
+            open_window=self.ctx.ui.open_window,
         )
-        if not dialog.exec_():
+        if not self.ctx.ui.open_window(
+            WindowSpec(
+                key="ogg_editor.multi_edit",
+                title="Массовое редактирование .ogg",
+                kind="dialog",
+                state_key="ogg_editor.multi_edit",
+            ),
+            dialog,
+        ):
             return
 
         patch = dialog.values()

@@ -201,7 +201,10 @@ class OggEditorTab(QWidget):
         type_row = QHBoxLayout()
         type_row.setSpacing(6)
         type_row.addWidget(QLabel("Тип звука:"))
-        self.sound_type_combo = SoundTypeField(allow_none=True)
+        self.sound_type_combo = SoundTypeField(
+            allow_none=True,
+            open_window=self.ctx.ui.open_window,
+        )
         self.sound_type_combo.setMinimumWidth(360)
         self.sound_type_combo.valueChanged.connect(
             self._on_sound_type_changed

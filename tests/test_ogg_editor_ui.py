@@ -88,6 +88,12 @@ class _Ui:
     def theme_color(self, name, fallback=None):
         return theme_service().token(name, fallback)
 
+    def open_window(self, spec, window):
+        if getattr(spec, "kind", "") == "dialog" and hasattr(window, "exec_"):
+            return bool(window.exec_())
+        self.window = window
+        return True
+
     def read_project_asset(self, path):
         return None
 

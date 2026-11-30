@@ -146,12 +146,17 @@ class PatchFile:
 
     Для текстовых форматов используется ``text``; для двоичных ресурсов
     (например, ``.ogg``) — ``data``. ``data`` имеет приоритет.
+
+    ``change_lines`` — 0-based номера строк в ``text``, которые движок
+    уже отметил как изменённые. Пустой кортеж означает «движок не
+    передал карту»; UI тогда использует прежний fallback app-слоя.
     """
 
     relative_path: Path
     text: str = ""
     encoding: str = "windows-1251"
     data: Optional[bytes] = None
+    change_lines: Tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)

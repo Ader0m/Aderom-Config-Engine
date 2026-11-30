@@ -102,7 +102,14 @@ def _normalize_optional(spin):
 class MultiEditDialog(QDialog):
     """Одни значения — для всех выбранных файлов."""
 
-    def __init__(self, parent=None, count=0, initial=None, theme_color=None):
+    def __init__(
+        self,
+        parent=None,
+        count=0,
+        initial=None,
+        theme_color=None,
+        open_window=None,
+    ):
         super().__init__(parent)
         self.setWindowTitle("Мультиредактирование .ogg")
         self.resize(540, 370)
@@ -148,7 +155,11 @@ class MultiEditDialog(QDialog):
         self.max_ai_spin = self._spin(initial.max_ai_dist)
         form.addRow("Max AI distance:", self.max_ai_spin)
 
-        self.type_combo = SoundTypeField(allow_none=True, none_text="-")
+        self.type_combo = SoundTypeField(
+            allow_none=True,
+            none_text="-",
+            open_window=open_window,
+        )
         self.type_combo.set_value(initial.game_type)
         form.addRow("Тип звука:", self.type_combo)
 

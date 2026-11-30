@@ -109,6 +109,9 @@ class _Ui:
 
     def open_window(self, spec, window):
         self.window = window
+        if getattr(spec, "kind", "") == "dialog" and hasattr(window, "exec_"):
+            return bool(window.exec_())
+        return True
 
     def close_module_window(self, key):
         pass

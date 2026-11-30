@@ -342,9 +342,12 @@ def _patch_file_views(
     for patch_file in (generated.files or ()):
         text = str(patch_file.text or "")
         display = patch_display_path(patch_file.relative_path)
-        ranges = _text_change_ranges(item, text)
-        if ranges is None:
-            ranges = _mapped_change_ranges(item, display)
+        if patch_file.change_lines:
+            ranges = line_numbers_to_ranges(patch_file.change_lines)
+        else:
+            ranges = _text_change_ranges(item, text)
+            if ranges is None:
+                ranges = _mapped_change_ranges(item, display)
         if ranges is None and text and _is_new_text_item(item):
             line_count = len(text.splitlines())
             if line_count:

@@ -12,6 +12,7 @@ import threading
 from dataclasses import replace
 from pathlib import Path
 
+from PyQt5.QtCore import QTimer
 from PyQt5.QtWidgets import QFileDialog, QMessageBox
 
 from sdk.contracts.events import Events, PLATFORM_OWNER
@@ -1098,6 +1099,23 @@ class ProjectControllerMixin:
             return None
         return getattr(self.window, "editor", None)
 
+    def _capture_open_tabs(self):
+        """Снять снимок открытых вкладок без записи в проект.
+
+        Нужен при создании проекта: даже если активного проекта ещё нет,
+        пользовательские вкладки нельзя терять. Снимок используется для
+        инвалидации и последующего переназначения, а не как источник истины.
+        """
+        editor = self._editor_widget()
+        collector = getattr(editor, "session_tabs", None)
+        if not callable(collector):
+            return []
+        try:
+            return list(collector() or ())
+        except Exception:
+            logger.exception("Не удалось снять снимок открытых вкладок")
+            return []
+
     def _save_open_tabs(self):
         """Сохранить открытые вкладки в каталог активного проекта."""
         if not self.project.is_active:
@@ -1129,6 +1147,100 @@ class ProjectControllerMixin:
             logger.exception("Не удалось закрыть вкладки прошлого проекта")
             return False
         return True
+
+    def _reassign_open_tabs(self, records):
+        """Инвалидировать открытые вкладки и запланировать их переоткрытие.
+
+        Вкладки не закрываются: на них ставятся «часики», а файловые
+        вкладки отправляются в обычный маршрут открытия. Для LTX/XML это
+        создаёт задачу резолва и переназначает вкладку на новый проект.
+        """
+        editor = self._editor_widget()
+        if editor is None:
+            return
+        pending = getattr(self, "_reassigned_tabs", None)
+        if pending is None:
+            pending = {}
+            self._reassigned_tabs = pending
+        for record in records or ():
+            if not isinstance(record, dict):
+                continue
+            tab_id = str(record.get("tab_id") or "")
+            if not tab_id or not editor.has_tab(tab_id):
+                continue
+            kind = str(record.get("kind") or "").lower()
+            source_path = record.get("source_path")
+            if kind != "editor" or not source_path:
+                continue
+
+            marker = getattr(editor, "set_tab_invalidated", None)
+            if callable(marker):
+                marker(
+                    tab_id,
+                    True,
+                    "Инвалидирована: ожидает переназначения на проект",
+                )
+
+            key = self.paths.key(source_path)
+            pending.setdefault(key, []).append(tab_id)
+            try:
+                opened = bool(self.request_open_file(source_path))
+            except Exception:
+                logger.exception(
+                    "Не удалось переназначить вкладку %s на проект",
+                    tab_id,
+                )
+                opened = False
+            if not opened:
+                if callable(marker):
+                    marker(tab_id, False)
+                tab_ids = pending.get(key, [])
+                if tab_id in tab_ids:
+                    tab_ids.remove(tab_id)
+                if not tab_ids:
+                    pending.pop(key, None)
+            else:
+                QTimer.singleShot(
+                    15000,
+                    lambda k=key, t=tab_id: self._expire_reassigned_tab(k, t),
+                )
+
+    def _expire_reassigned_tab(self, key, tab_id):
+        """Снять «часики», если открытие так и не подтвердилось событием."""
+        pending = getattr(self, "_reassigned_tabs", None)
+        if not pending:
+            return
+        tab_ids = pending.get(key)
+        if not tab_ids or tab_id not in tab_ids:
+            return
+        tab_ids.remove(tab_id)
+        if not tab_ids:
+            pending.pop(key, None)
+        editor = self._editor_widget()
+        marker = getattr(editor, "set_tab_invalidated", None)
+        if callable(marker):
+            marker(tab_id, False)
+        self.log(
+            "Проект: вкладка %s не подтвердила переназначение; "
+            "инвалидация снята" % tab_id
+        )
+
+    def _complete_reassigned_tabs(self, path, new_tab_id=""):
+        """Снять «часики» с вкладок, для которых открытие уже завершено."""
+        pending = getattr(self, "_reassigned_tabs", None)
+        if not pending:
+            return
+        key = self.paths.key(path)
+        tab_ids = pending.pop(key, ())
+        editor = self._editor_widget()
+        if editor is None:
+            return
+        marker = getattr(editor, "set_tab_invalidated", None)
+        for tab_id in tab_ids:
+            if not callable(marker):
+                continue
+            if tab_id == str(new_tab_id or "") or editor.has_tab(tab_id):
+                marker(tab_id, False)
 
     def _restore_editor_tabs(self):
         """Восстановить вкладки, сохранённые в активном проекте."""
@@ -1285,11 +1397,13 @@ class ProjectControllerMixin:
         if callable(opener):
             opener(tab_id, title, owner=owner)
 
-    def _activate_project_state(self, project, message):
+    def _activate_project_state(self, project, message, preserve_tabs=None):
         """Привести VFS и вкладки к состоянию активированного проекта.
 
         Вызывается между :meth:`_begin_project_activation` и
         :meth:`_end_project_activation`, пока правка ещё заблокирована.
+        ``preserve_tabs`` используется при создании проекта: вкладки не
+        закрываются, а инвалидируются и переназначаются.
         """
         self._restore_project_virtual_files()
         self._invalidate_project_cache()
@@ -1304,9 +1418,10 @@ class ProjectControllerMixin:
                 active=True,
             ),
         )
-        # Вкладки принадлежат конкретному проекту: старые закрываем,
-        # сохранённые в проекте — восстанавливаем ниже.
-        self._reset_editor_tabs()
+        if preserve_tabs is None:
+            # Загрузка проекта: вкладки принадлежат конкретному проекту,
+            # поэтому старые закрываем и восстанавливаем сохранённые.
+            self._reset_editor_tabs()
         try:
             self._reload_open_documents()
         except Exception:
@@ -1316,7 +1431,15 @@ class ProjectControllerMixin:
                 "(crash.log)"
             )
         self._start_project_prebuild()
-        self._restore_editor_tabs()
+        if preserve_tabs is None:
+            self._restore_editor_tabs()
+        elif preserve_tabs:
+            self._reassign_open_tabs(preserve_tabs)
+        else:
+            editor = self._editor_widget()
+            ensure = getattr(editor, "ensure_default_tab", None)
+            if callable(ensure):
+                ensure()
         self.log(message)
         self.set_status(message, 5000)
 
@@ -1427,11 +1550,15 @@ class ProjectControllerMixin:
             self._require_project_tree()
             return
 
+        open_tabs = self._capture_open_tabs()
         self._save_open_tabs()
         activation_started = [False]
+        activation_finished = [False]
         activation_ready = threading.Event()
 
         def on_log(message):
+            if activation_finished[0]:
+                return
             if not activation_started[0]:
                 activation_started[0] = True
                 try:
@@ -1472,8 +1599,10 @@ class ProjectControllerMixin:
                 self._activate_project_state(
                     project,
                     "Проект создан: %s" % project.name,
+                    preserve_tabs=open_tabs,
                 )
             finally:
+                activation_finished[0] = True
                 if activation_started[0]:
                     self._end_project_activation()
                 if getattr(self, "_closing", False):
@@ -1495,6 +1624,7 @@ class ProjectControllerMixin:
                 owner=PLATFORM_OWNER,
             )
         except Exception as exc:
+            activation_finished[0] = True
             if activation_started[0]:
                 self._end_project_activation()
             self.show_error(
@@ -1871,8 +2001,15 @@ class ProjectControllerMixin:
                     "_refresh_orphan_resolved_tab",
                     None,
                 )
+                refreshed = False
                 if callable(refresh):
-                    refresh(tab_id, view)
+                    refreshed = bool(refresh(tab_id, view))
+                if not refreshed and callable(set_tab_busy):
+                    # Пересборка невозможна (корень вне проекта или VFS
+                    # ещё не готов). Не оставляем вкладку с вечными
+                    # «часиками»: она остаётся нередактируемой, но busy
+                    # снимается.
+                    set_tab_busy(tab_id, False)
                 editor.set_tab_dirty(tab_id, False)
                 continue
 

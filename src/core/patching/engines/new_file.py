@@ -84,6 +84,7 @@ class NewFilePatchEngine(PatchEngine):
                         Path("gamedata") / "configs" / relative
                     ),
                     text=text,
+                    change_lines=tuple(range(len(text.splitlines()))),
                 ),
             ),
             text=text,
@@ -115,6 +116,7 @@ class NewFilePatchEngine(PatchEngine):
                         Path("gamedata") / "configs" / relative
                     ),
                     text=text,
+                    change_lines=tuple(range(len(text.splitlines()))),
                 ),
             ),
             text=text,

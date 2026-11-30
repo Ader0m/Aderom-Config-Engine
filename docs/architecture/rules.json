@@ -179,10 +179,10 @@
       "id": "WIN-001",
       "severity": "blocker",
       "statement": "каждое окно зарегистрировано с owner и kind",
-      "layers": ["ui"],
+      "layers": ["ui", "modules"],
       "check": "window_registry",
       "params": {
-        "scope": "src/ui",
+        "scope": "src",
         "registry": "docs/architecture/windows.json"
       },
       "doc": "docs/Целевая архитектура приложения.md"

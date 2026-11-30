@@ -13,7 +13,7 @@
 """
 
 from PyQt5.QtCore import QEvent, QObject
-from PyQt5.QtWidgets import QWidget
+from PyQt5.QtWidgets import QDialog, QWidget
 
 from sdk.contracts.events import PLATFORM_OWNER
 
@@ -107,6 +107,52 @@ class ModuleWindowManager:
         window.raise_()
         window.activateWindow()
         return True
+
+    def exec_dialog(self, key, window, owner=None, state_key=""):
+        """Показать модальный ``QDialog`` с владельцем и вернуть Accepted.
+
+        Модальный диалог — такой же owned-объект платформы, как окно или
+        док: платформа проверяет владельца, сохраняет геометрию и снимает
+        регистрацию после закрытия. Модуль владеет только содержимым.
+        """
+        if not isinstance(window, QDialog):
+            raise TypeError("exec_dialog: ожидался QDialog")
+
+        key = str(key or "")
+        owner_value = str(owner or "")
+        if key:
+            previous = self._windows.get(key)
+            if previous is not None:
+                if previous is window:
+                    return False
+                previous_owner = self._owners.get(key, "")
+                if not _is_platform_owner(owner):
+                    if previous_owner and previous_owner != owner_value:
+                        return False
+                    if not previous_owner and owner_value:
+                        return False
+                if self._layout is not None:
+                    self._layout.save_module_window(
+                        key,
+                        previous_owner,
+                        previous,
+                        state_key=self._state_keys.get(key, ""),
+                    )
+                previous.close()
+            self._windows[key] = window
+            self._owners[key] = owner_value
+            self._state_keys[key] = str(state_key or "")
+            self._install_close_filter(key, window)
+
+        try:
+            result = window.exec_()
+        finally:
+            if key:
+                self._save_window_layout(key, window)
+                self._windows.pop(key, None)
+                self._owners.pop(key, None)
+                self._state_keys.pop(key, None)
+        return bool(result)
 
     def focus(self, key):
         """Поднять уже показанное окно по ключу. ``True`` при успехе."""

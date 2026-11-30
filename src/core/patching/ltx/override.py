@@ -500,12 +500,16 @@ class LtxOverrideService:
                 continue
 
             inserts = section_inserts.get(winner, {})
+            # 1-based номера строк в итоговом тексте. Замены не меняют
+            # количество строк; вставка сдвигает все отмеченные строки
+            # ниже неё, поэтому карту ведём в одной координате.
+            changed_lines = set(line_map)
 
             if line_map or inserts:
                 text, encoding = apply_replacements(winner, line_map)
                 insert_failed = False
                 for section, lines in inserts.items():
-                    updated, _numbers = insert_section_lines(
+                    updated, numbers = insert_section_lines(
                         text,
                         section,
                         lines,
@@ -513,6 +517,16 @@ class LtxOverrideService:
                     if updated is None:
                         insert_failed = True
                         break
+                    if numbers:
+                        first = int(numbers[0])
+                        count = len(numbers)
+                        changed_lines = {
+                            line + count if line >= first else line
+                            for line in changed_lines
+                        }
+                        changed_lines.update(
+                            int(number) for number in numbers
+                        )
                     text = updated
                 if insert_failed:
                     issues.append(
@@ -551,6 +565,9 @@ class LtxOverrideService:
                     relative_path=Path("gamedata") / "configs" / rel,
                     text=text,
                     encoding=encoding,
+                    change_lines=tuple(
+                        line - 1 for line in sorted(changed_lines)
+                    ),
                 )
             )
 

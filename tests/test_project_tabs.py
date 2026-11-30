@@ -11,7 +11,7 @@ from unittest.mock import patch
 from tests.support import SRC  # noqa: F401
 
 from PyQt5.QtCore import QEventLoop, Qt, QTimer
-from PyQt5.QtWidgets import QMainWindow, QWidget
+from PyQt5.QtWidgets import QDialog, QMainWindow, QWidget
 
 from app.projects import ProjectService
 from sdk.ui import DockSpec, TabSpec, WindowSpec
@@ -249,6 +249,44 @@ class RestoreProjectTabsTest(unittest.TestCase):
             self.assertIsNotNone(restored)
             self.assertIn("x = 1", restored.text())
             self.assertEqual(window.editor.current_tab_id, tab_id)
+
+    def test_create_activation_preserves_tabs_and_marks_invalidated(self):
+        with tempfile.TemporaryDirectory() as d:
+            source = Path(d) / "a.ltx"
+            source.write_text("[a]\nx = 1\n", encoding="windows-1251")
+
+            api, window, project = self._api(d)
+            tab_id = "base.raw:a.ltx"
+            window.editor.show_text(
+                "[a]\nx = 1\n",
+                "[Raw]a.ltx",
+                readonly=True,
+                source_path=source,
+                tab_id=tab_id,
+            )
+            records = api._capture_open_tabs()
+            self.assertEqual(len(records), 1)
+
+            api.request_open_file = lambda _path: True
+            api._activate_project_state(
+                project,
+                "Проект создан",
+                preserve_tabs=records,
+            )
+
+            self.assertIsNotNone(window.editor.get_tab(tab_id))
+            self.assertTrue(window.editor.is_tab_invalidated(tab_id))
+            self.assertTrue(window.editor.is_tab_busy(tab_id))
+            widget = window.editor.get_tab(tab_id)
+            self.assertTrue(
+                window.editor.tabText(
+                    window.editor.indexOf(widget)
+                ).startswith("[Raw]")
+            )
+
+            api._complete_reassigned_tabs(source, "base.resolved:a.ltx")
+            self.assertFalse(window.editor.is_tab_invalidated(tab_id))
+            self.assertFalse(window.editor.is_tab_busy(tab_id))
 
     def test_project_activation_replaces_tabs_from_session(self):
         with tempfile.TemporaryDirectory() as d:
@@ -579,6 +617,26 @@ class RestoreProjectTabsTest(unittest.TestCase):
             flags = widget.windowFlags()
             self.assertTrue(flags & Qt.Dialog)
             self.assertFalse(flags & Qt.WindowCloseButtonHint)
+
+    def test_window_spec_dialog_executes_qdialog(self):
+        with tempfile.TemporaryDirectory() as d:
+            api, _window, _project = self._api(d)
+            dialog = QDialog()
+            QTimer.singleShot(0, dialog.accept)
+
+            self.assertTrue(
+                api.open_window(
+                    WindowSpec(
+                        key="demo.dialog",
+                        title="Dialog",
+                        kind="dialog",
+                        owner="demo",
+                    ),
+                    dialog,
+                    owner="demo",
+                )
+            )
+            self.assertFalse(dialog.isVisible())
 
     def test_hidden_dock_stays_hidden(self):
         with tempfile.TemporaryDirectory() as d:

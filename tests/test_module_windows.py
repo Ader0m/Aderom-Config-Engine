@@ -8,7 +8,8 @@ from pathlib import Path
 from tests.support import SRC  # noqa: F401
 from tests.qt_support import qapp
 
-from PyQt5.QtWidgets import QWidget
+from PyQt5.QtCore import QTimer
+from PyQt5.QtWidgets import QDialog, QWidget
 
 from sdk.contracts.events import PLATFORM_OWNER
 from ui.module_windows import ModuleWindowManager
@@ -156,6 +157,34 @@ class ModuleWindowManagerTest(unittest.TestCase):
                     QWidget(),
                 )
             )
+
+    def test_exec_dialog_returns_accepted_and_forgets_registration(self):
+        dialog = QDialog()
+        QTimer.singleShot(0, dialog.accept)
+
+        self.assertTrue(
+            self.manager.exec_dialog(
+                "demo.dialog",
+                dialog,
+                owner="demo",
+                state_key="demo.dialog",
+            )
+        )
+        self.assertEqual(self.manager.owner_of("demo.dialog"), "")
+        self.assertNotIn("demo.dialog", self.manager._windows)
+
+    def test_exec_dialog_hides_rejected_result(self):
+        dialog = QDialog()
+        QTimer.singleShot(0, dialog.reject)
+
+        self.assertFalse(
+            self.manager.exec_dialog(
+                "demo.dialog",
+                dialog,
+                owner="demo",
+            )
+        )
+        self.assertNotIn("demo.dialog", self.manager._windows)
 
 
 if __name__ == "__main__":

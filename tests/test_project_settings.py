@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from PyQt5.QtWidgets import QLabel, QToolButton
+from PyQt5.QtWidgets import QLabel
 
 from tests.qt_support import qapp
 from tests.support import SRC  # noqa: F401
@@ -333,9 +333,14 @@ class UnifiedProjectDialogTest(unittest.TestCase):
                     create.project_directory(),
                 )
 
-                # Описания живут в кнопках «?», а не в нижней подсказке.
-                help_buttons = create.findChildren(QToolButton)
-                help_tips = [button.toolTip() for button in help_buttons]
+                self.assertEqual(create.save_mode(), "override")
+                # Описания живут в hover-метках «?», а не в кнопках.
+                help_labels = [
+                    label
+                    for label in create.findChildren(QLabel)
+                    if label.objectName() == "fieldHelp"
+                ]
+                help_tips = [label.toolTip() for label in help_labels]
                 self.assertTrue(
                     any("DLTX" in tip for tip in help_tips),
                     help_tips,

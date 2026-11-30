@@ -346,7 +346,10 @@ class SoundFieldDelegate(QStyledItemDelegate):
             return editor
 
         if column == FIELD_COLUMNS[4]:
-            editor = SoundTypeField(parent)
+            editor = SoundTypeField(
+                parent,
+                open_window=self.window.ctx.ui.open_window,
+            )
             editor.activated.connect(
                 lambda field=editor: self._commit(field)
             )
@@ -2132,6 +2135,7 @@ class OggExplorerWindow(QWidget):
         picker = SoundTypePicker(
             self,
             current_value=params.game_type,
+            open_window=self.ctx.ui.open_window,
         )
         self._type_picker = picker
 

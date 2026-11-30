@@ -16,6 +16,7 @@ from PyQt5.QtWidgets import (
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
+    QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
@@ -157,10 +158,10 @@ class ProjectSettingsDialog(QDialog):
             "override",
         )
         index = self.save_mode_combo.findData(
-            project.save_mode if project is not None else "root"
+            project.save_mode if project is not None else "override"
         )
         if index < 0:
-            index = self.save_mode_combo.findData("root")
+            index = self.save_mode_combo.findData("override")
         if index >= 0:
             self.save_mode_combo.setCurrentIndex(index)
         form.addRow(
@@ -295,12 +296,16 @@ class ProjectSettingsDialog(QDialog):
         row.setSpacing(4)
         row.addWidget(widget, 1)
 
-        help_button = QToolButton()
-        help_button.setText("?")
-        help_button.setAutoRaise(True)
-        help_button.setCursor(Qt.WhatsThisCursor)
-        help_button.setToolTip(str(description))
-        row.addWidget(help_button, 0)
+        help_label = QLabel("?")
+        help_label.setObjectName("fieldHelp")
+        help_label.setProperty("role", "muted")
+        help_label.setAlignment(Qt.AlignCenter)
+        help_label.setFixedWidth(16)
+        help_label.setCursor(Qt.WhatsThisCursor)
+        help_label.setToolTip(str(description))
+        help_label.setFocusPolicy(Qt.NoFocus)
+        help_label.setTextInteractionFlags(Qt.NoTextInteraction)
+        row.addWidget(help_label, 0)
         return container
 
     def _suggested_directory(self) -> str:
@@ -396,7 +401,7 @@ class ProjectSettingsDialog(QDialog):
         )
 
     def save_mode(self) -> str:
-        return str(self.save_mode_combo.currentData() or "root")
+        return str(self.save_mode_combo.currentData() or "override")
 
     def xml_patch_mode(self) -> str:
         return str(self.xml_mode_combo.currentData() or "xml")

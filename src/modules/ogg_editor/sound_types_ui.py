@@ -21,6 +21,8 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from sdk import WindowSpec
+
 from .sound_types import (
     BASIC_SOUND_TYPES,
     EXTENDED_SOUND_TYPES,
@@ -374,12 +376,12 @@ def _forget_info_dialog(*_args):
     _INFO_DIALOG = None
 
 
-def show_sound_type_info():
+def show_sound_type_info(open_window=None):
     """Показать независимую немодальную справку.
 
-    Окно не привязано к picker/полю: его можно оставить открытым,
-    оно не блокирует приложение и закрывается пользователем или
-    вместе с приложением.
+    В production модуль передаёт ``ctx.ui.open_window``: платформа владеет
+    окном, его владельцем и геометрией. Прямой ``show()`` остаётся только
+    для standalone-тестов, где платформенного контекста нет.
     """
     global _INFO_DIALOG
 
@@ -389,6 +391,18 @@ def show_sound_type_info():
         dialog.finished.connect(_forget_info_dialog)
         dialog.destroyed.connect(_forget_info_dialog)
         _INFO_DIALOG = dialog
+
+    if open_window is not None:
+        open_window(
+            WindowSpec(
+                key="ogg_editor.sound_type_info",
+                title=dialog.windowTitle(),
+                kind="floating",
+                state_key="ogg_editor.sound_type_info",
+            ),
+            dialog,
+        )
+        return
 
     dialog.show()
     dialog.raise_()
@@ -402,13 +416,14 @@ class SoundTypePicker(QFrame):
     # не помещаются в знаковый C++ int и приходили бы отрицательными.
     selected = pyqtSignal(object)
 
-    def __init__(self, parent=None, current_value=None):
+    def __init__(self, parent=None, current_value=None, open_window=None):
         super().__init__(
             parent,
             Qt.Popup | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint,
         )
         self.setStyleSheet(_popup_stylesheet())
         self._current = current_value
+        self._open_window = open_window
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(6, 6, 6, 6)
@@ -480,7 +495,7 @@ class SoundTypePicker(QFrame):
         self.hide()
 
     def _show_info(self):
-        show_sound_type_info()
+        show_sound_type_info(self._open_window)
 
     def show_at(self, point):
         self.adjustSize()
@@ -526,8 +541,10 @@ class SoundTypeField(QWidget):
         parent=None,
         allow_none=False,
         none_text="— не задано —",
+        open_window=None,
     ):
         super().__init__(parent)
+        self._open_window = open_window
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -554,7 +571,7 @@ class SoundTypeField(QWidget):
         )
 
     def _show_info(self):
-        show_sound_type_info()
+        show_sound_type_info(self._open_window)
 
     def set_value(self, value, block=True):
         self.basic.set_value(value, block=block)

@@ -73,6 +73,11 @@ class EditorTabs(QTabWidget):
         # (например, осиротевший resolved-документ). Их «часики» не
         # снимаются общей разблокировкой.
         self._tab_busy = set()
+        # Вкладки, содержимое которых устарело после смены проекта и ждёт
+        # переназначения/резолва. Состояние не является источником истины:
+        # это только UI-признак и повод показать «часики».
+        self._tab_invalidated = set()
+        self._invalidated_tooltips = {}
 
         self.setTabsClosable(True)
         self.tabCloseRequested.connect(self._on_close_requested)
@@ -236,6 +241,44 @@ class EditorTabs(QTabWidget):
 
     def is_tab_busy(self, tab_id):
         return str(tab_id or "") in self._tab_busy
+
+    def set_tab_invalidated(self, tab_id, invalidated=True, reason=""):
+        """Пометить вкладку как устаревшую без закрытия.
+
+        Пока вкладка инвалидирована, её содержимое не считается
+        актуальным для нового проекта: платформа показывает «часики» и
+        ждёт завершения резолва/переназначения. Вкладка не закрывается.
+        """
+        tab_id = str(tab_id or "")
+        if not tab_id:
+            return False
+        widget = self._tab_ids.get(tab_id)
+        if widget is None:
+            return False
+        index = self.indexOf(widget)
+        if index < 0:
+            return False
+
+        if invalidated:
+            if tab_id not in self._tab_invalidated:
+                self._invalidated_tooltips[tab_id] = self.tabToolTip(index)
+                self._tab_invalidated.add(tab_id)
+            self.set_tab_busy(tab_id, True)
+            self.setTabToolTip(
+                index,
+                str(reason or "Ожидает переназначения на проект"),
+            )
+        else:
+            self._tab_invalidated.discard(tab_id)
+            self.set_tab_busy(tab_id, False)
+            self.setTabToolTip(
+                index,
+                self._invalidated_tooltips.pop(tab_id, ""),
+            )
+        return True
+
+    def is_tab_invalidated(self, tab_id):
+        return str(tab_id or "") in self._tab_invalidated
 
     def clear_tab_busy(self):
         """Снять индивидуальные «часики» со всех вкладок."""
@@ -641,6 +684,8 @@ class EditorTabs(QTabWidget):
         self._tab_close_policies.pop(tab_id, None)
         self._tab_dirty.discard(tab_id)
         self._tab_busy.discard(tab_id)
+        self._tab_invalidated.discard(tab_id)
+        self._invalidated_tooltips.pop(tab_id, None)
         self._busy_icons.pop(tab_id, None)
         if widget is None:
             return False

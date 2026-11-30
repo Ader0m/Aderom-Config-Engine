@@ -233,7 +233,7 @@ class ProjectPreviewBuilderTest(unittest.TestCase):
 class PreviewItemPlanRangesTest(unittest.TestCase):
     """Маркеры берут изменения из плана, если change_map пуст."""
 
-    def _item(self, patch_path, patch_text):
+    def _item(self, patch_path, patch_text, change_lines=()):
         source = Path("gamedata/configs/items/items/items_food.ltx")
         root = Path("gamedata/configs/system.ltx")
         resolved = ProjectResolvedDraft(
@@ -271,6 +271,7 @@ class PreviewItemPlanRangesTest(unittest.TestCase):
                 PatchFile(
                     relative_path=Path("gamedata") / patch_path,
                     text=patch_text,
+                    change_lines=change_lines,
                 ),
             ),
             verification=VerificationResult(ok=True),
@@ -292,6 +293,17 @@ class PreviewItemPlanRangesTest(unittest.TestCase):
         self.assertEqual(
             item.view.patch_files[0].change_ranges,
             ((19, 20),),
+        )
+
+    def test_patch_file_change_lines_take_priority(self):
+        item = self._item(
+            Path("configs/items/items/items_food.ltx"),
+            "[item]\nx = 1\n",
+            change_lines=(2,),
+        )
+        self.assertEqual(
+            item.view.patch_files[0].change_ranges,
+            ((2, 3),),
         )
 
     def test_root_patch_file_uses_plan_ranges_when_map_empty(self):

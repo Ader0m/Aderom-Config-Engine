@@ -11,6 +11,7 @@ import traceback
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (
     QApplication,
+    QDialog,
     QDockWidget,
     QFileDialog,
     QMessageBox,
@@ -882,10 +883,13 @@ class PlatformApi(
         if spec.title and hasattr(widget, "setWindowTitle"):
             widget.setWindowTitle(spec.title)
         flags = widget.windowFlags()
+        is_modal_dialog = spec.kind == "dialog" and isinstance(widget, QDialog)
         if spec.kind == "dialog":
             flags |= Qt.Dialog
             try:
-                widget.setWindowModality(Qt.NonModal)
+                widget.setWindowModality(
+                    Qt.ApplicationModal if is_modal_dialog else Qt.NonModal
+                )
             except AttributeError:
                 pass
         if not spec.closable:
@@ -901,12 +905,22 @@ class PlatformApi(
                 widget.setMinimumSize(*spec.min_size)
             except (TypeError, ValueError):
                 pass
-        shown = self._window_manager.show(
-            spec.key,
-            widget,
-            owner=owner_value,
-            state_key=spec.state_key,
-        )
+        if is_modal_dialog:
+            if widget.parent() is None and self.window is not None:
+                widget.setParent(self.window)
+            shown = self._window_manager.exec_dialog(
+                spec.key,
+                widget,
+                owner=owner_value,
+                state_key=spec.state_key,
+            )
+        else:
+            shown = self._window_manager.show(
+                spec.key,
+                widget,
+                owner=owner_value,
+                state_key=spec.state_key,
+            )
         if shown:
             self.events.publish(Events.UI_WINDOW_SHOWN, spec.key)
         return bool(shown)
@@ -1389,6 +1403,7 @@ class PlatformApi(
         if path is None or not tab_id or self.window is None:
             return
 
+        self._complete_reassigned_tabs(path, tab_id)
         key = self._path_key(path)
         request_id = int(opened.request_id or 0)
         pending = None
@@ -1446,6 +1461,7 @@ class PlatformApi(
                 "получено: %r" % type(failed).__name__
             )
             return
+        self._complete_reassigned_tabs(failed.path)
         request_id = int(failed.request_id or 0)
         if request_id:
             record = self._pending_file_actions.get(request_id)

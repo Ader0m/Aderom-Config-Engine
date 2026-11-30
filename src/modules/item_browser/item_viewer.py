@@ -4587,7 +4587,15 @@ class ItemViewerWindow(QDialog):
             self,
             attach_hints=self._attach_hints,
         )
-        if not dialog.exec_():
+        if not self.ctx.ui.open_window(
+            WindowSpec(
+                key="item_browser.create_item",
+                title="Создать предмет",
+                kind="dialog",
+                state_key="item_browser.create_item",
+            ),
+            dialog,
+        ):
             return
 
         section, parent = dialog.values()

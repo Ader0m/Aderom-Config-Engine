@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "description": "Реестр окон ACE. WIN-001: каждый класс QMainWindow/QDialog обязан быть здесь с owner и kind. Новое окно без записи не проходит guard.",
+  "description": "Реестр окон ACE. WIN-001: каждый класс QMainWindow/QDialog в src обязан быть здесь с owner и kind. Новое окно без записи не проходит guard.",
   "windows": [
     {
       "module": "src/ui/main_window.py",
@@ -57,6 +57,46 @@
       "kind": "floating",
       "spec_key": "platform.vfs_search.window",
       "state_key": "platform.vfs_search.window"
+    },
+    {
+      "module": "src/modules/base/section_graph.py",
+      "class": "SectionGraphWindow",
+      "owner": "base",
+      "kind": "floating",
+      "spec_key": "base.section_graph",
+      "state_key": "base.section_graph"
+    },
+    {
+      "module": "src/modules/item_browser/item_viewer.py",
+      "class": "ItemViewerWindow",
+      "owner": "item_browser",
+      "kind": "floating",
+      "spec_key": "item_browser.item_viewer",
+      "state_key": "item_browser.item_viewer"
+    },
+    {
+      "module": "src/modules/item_browser/item_viewer.py",
+      "class": "CreateItemDialog",
+      "owner": "item_browser",
+      "kind": "dialog",
+      "spec_key": "item_browser.create_item",
+      "state_key": "item_browser.create_item"
+    },
+    {
+      "module": "src/modules/ogg_editor/multi_edit.py",
+      "class": "MultiEditDialog",
+      "owner": "ogg_editor",
+      "kind": "dialog",
+      "spec_key": "ogg_editor.multi_edit",
+      "state_key": "ogg_editor.multi_edit"
+    },
+    {
+      "module": "src/modules/ogg_editor/sound_types_ui.py",
+      "class": "SoundTypeInfoDialog",
+      "owner": "ogg_editor",
+      "kind": "floating",
+      "spec_key": "ogg_editor.sound_type_info",
+      "state_key": "ogg_editor.sound_type_info"
     }
   ]
 }

@@ -110,6 +110,49 @@ class LtxOverrideTest(unittest.TestCase):
         self.assertEqual(item.plan.format, "ltx_override")
         self.assertIn("x = new", item.generated.files[0].text)
 
+    def test_inherited_insert_records_changed_line(self):
+        self.source.write_bytes(b"[item]\nbase = 1\n")
+        result = self.service.plan(
+            self.source,
+            "[item]\nbase = 1\nx = 1\n",
+            "[item]\nbase = 1\nx = 2\n",
+            line_sources=(
+                LineSource(kind="file", path=self.source, line=1),
+                LineSource(kind="file", path=self.source, line=2),
+                LineSource(kind="file", path=self.source, line=2),
+            ),
+            forest=self.forest,
+            options=PatchOptions(),
+            resolved=True,
+        )
+
+        patch = result.generated.files[0]
+        self.assertEqual(patch.change_lines, (2,))
+        self.assertIn("x = 2", patch.text)
+
+    def test_insert_above_replacement_shifts_changed_line(self):
+        self.source.write_bytes(
+            b"[first]\nx = 1\n[second]\na = 1\n"
+        )
+        result = self.service.plan(
+            self.source,
+            "[first]\nx = 1\ny = 1\n[second]\na = 1\n",
+            "[first]\nx = 1\ny = 2\n[second]\na = 10\n",
+            line_sources=(
+                LineSource(kind="file", path=self.source, line=1),
+                LineSource(kind="file", path=self.source, line=2),
+                LineSource(kind="file", path=self.source, line=2),
+                LineSource(kind="file", path=self.source, line=3),
+                LineSource(kind="file", path=self.source, line=4),
+            ),
+            forest=self.forest,
+            options=PatchOptions(),
+            resolved=True,
+        )
+
+        patch = result.generated.files[0]
+        self.assertEqual(patch.change_lines, (2, 4))
+
     def test_project_override_resolved_without_sources(self):
         projects = ProjectService(Path(self.temp.name) / "projects")
         projects.create("override", save_mode="override")

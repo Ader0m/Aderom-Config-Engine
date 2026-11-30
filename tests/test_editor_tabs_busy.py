@@ -142,7 +142,7 @@ class OrphanResolvedBusyTest(unittest.TestCase):
         _ALIVE.append((api, window))
         return api, window
 
-    def test_orphan_resolved_tab_keeps_clock_after_reload(self):
+    def test_orphan_resolved_tab_clears_clock_after_failed_reload(self):
         with tempfile.TemporaryDirectory() as d:
             api, window = self._api(d)
             tab_id = "base.resolved:system.ltx"
@@ -152,7 +152,7 @@ class OrphanResolvedBusyTest(unittest.TestCase):
 
             api._reload_open_documents()
 
-            self.assertTrue(window.editor.is_tab_busy(tab_id))
+            self.assertFalse(window.editor.is_tab_busy(tab_id))
             self.assertTrue(view.editor.isReadOnly())
 
     def test_resolved_tab_with_draft_loses_clock(self):
@@ -257,7 +257,7 @@ class OrphanResolvedRefreshTest(unittest.TestCase):
             self.assertFalse(view.editor.isReadOnly())
             self.assertIn("x = 9", view.text())
 
-    def test_tab_outside_project_stays_busy(self):
+    def test_tab_outside_project_clears_clock(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d) / "configs" / "system.ltx"
             other = Path(d) / "configs" / "other.ltx"
@@ -274,7 +274,7 @@ class OrphanResolvedRefreshTest(unittest.TestCase):
 
             api._reload_open_documents()
 
-            self.assertTrue(window.editor.is_tab_busy(tab_id))
+            self.assertFalse(window.editor.is_tab_busy(tab_id))
             self.assertTrue(view.editor.isReadOnly())
 
 
