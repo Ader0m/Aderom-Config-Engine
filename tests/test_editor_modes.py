@@ -137,6 +137,34 @@ class EditorModeTest(unittest.TestCase):
             self.assertLessEqual(rect.bottom(), scrollbar.height() - 1)
         editor.hide()
 
+    def test_scroll_markers_follow_visible_page(self):
+        editor = CodeEditor()
+        self.addCleanup(editor.deleteLater)
+        editor.resize(500, 320)
+        editor.show()
+        editor.show_text(
+            "".join("line %d\n" % i for i in range(1, 101)),
+            "a.ltx",
+            readonly=True,
+        )
+        self.app.processEvents()
+        editor.editor.setFirstVisibleLine(45)
+        self.app.processEvents()
+
+        bar = editor.editor.verticalScrollBar()
+        first = int(bar.value())
+        page = max(1, int(bar.pageStep()))
+        line = min(first + page - 1, editor.editor.lines() - 1)
+        markers = editor._change_margin._scroll_markers
+        editor._change_margin.set_lines({line})
+        rect = markers._mark_rects()[0]
+        slider = markers._slider_rect()
+        self.assertTrue(slider.isValid())
+        center = rect.center().y()
+        self.assertGreater(center, slider.top())
+        self.assertLessEqual(center, slider.bottom())
+        editor.hide()
+
     def test_resolved_view_marks_draft_changes_after_save(self):
         view = ResolvedView()
         self.addCleanup(view.deleteLater)

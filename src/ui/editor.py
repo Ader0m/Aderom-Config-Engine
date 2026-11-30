@@ -143,7 +143,7 @@ class _ScrollChangePainter(QObject):
         self._total = max(1, int(total_lines or 1))
         self._scrollbar.update()
 
-    def _groove_rect(self):
+    def _option(self):
         bar = self._scrollbar
         option = QStyleOptionSlider()
         option.initFrom(bar)
@@ -154,13 +154,65 @@ class _ScrollChangePainter(QObject):
         option.sliderValue = bar.value()
         option.pageStep = bar.pageStep()
         option.subControls = QStyle.SC_All
-        groove = bar.style().subControlRect(
+        return option
+
+    def _style_rect(self, subcontrol, fallback):
+        bar = self._scrollbar
+        rect = bar.style().subControlRect(
             QStyle.CC_ScrollBar,
-            option,
-            QStyle.SC_ScrollBarGroove,
+            self._option(),
+            subcontrol,
             bar,
         )
-        return groove if groove.isValid() else bar.rect()
+        return rect if rect.isValid() else fallback
+
+    def _groove_rect(self):
+        return self._style_rect(
+            QStyle.SC_ScrollBarGroove,
+            self._scrollbar.rect(),
+        )
+
+    def _slider_rect(self):
+        return self._style_rect(
+            QStyle.SC_ScrollBarSlider,
+            self._groove_rect(),
+        )
+
+    def _mark_center(self, line, groove, slider):
+        """Y насечки для строки.
+
+        Строки видимой страницы раскладываются по ползунку: так метка
+        стоит там же, где строка находится в текущем окне. Строки выше
+        и ниже страницы занимают свободную часть жёлоба.
+        """
+        total = max(1, int(self._total or 1))
+        line = max(0, min(int(line), total - 1))
+        bar = self._scrollbar
+        page = max(1, int(bar.pageStep() or 1))
+        first = max(0, int(bar.value() or 0))
+        if not slider.isValid() or slider.height() <= 0:
+            ratio = line / max(1, total - 1)
+            return groove.top() + int(
+                round(ratio * max(0, groove.height() - 1))
+            )
+        thumb_top = max(groove.top(), min(groove.bottom(), slider.top()))
+        thumb_bottom = max(
+            thumb_top,
+            min(groove.bottom(), slider.bottom()),
+        )
+        if line < first:
+            span = max(1, first)
+            ratio = line / span
+            top, bottom = groove.top(), thumb_top
+        elif line < first + page:
+            span = max(1, page - 1)
+            ratio = (line - first) / span
+            top, bottom = thumb_top, thumb_bottom
+        else:
+            span = max(1, total - (first + page))
+            ratio = (line - (first + page)) / span
+            top, bottom = thumb_bottom, groove.bottom()
+        return top + int(round(ratio * max(0, bottom - top)))
 
     def _mark_rects(self):
         """Прямоугольники насечек для текущей геометрии скроллбара.
@@ -173,14 +225,11 @@ class _ScrollChangePainter(QObject):
         groove = self._groove_rect()
         if groove.height() <= 0 or groove.width() <= 0:
             return ()
-        denominator = max(1, self._total - 1)
+        slider = self._slider_rect()
         thickness = self.MIN_THICKNESS
         rects = []
         for line in sorted(self._lines):
-            ratio = min(1.0, max(0.0, float(line) / denominator))
-            center = groove.top() + int(
-                round(ratio * max(0, groove.height() - 1))
-            )
+            center = self._mark_center(line, groove, slider)
             top = max(groove.top(), center - thickness // 2)
             bottom = top + thickness - 1
             if bottom > groove.bottom():
