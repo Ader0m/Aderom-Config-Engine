@@ -219,6 +219,13 @@ class SectionGraphFeature:
         def on_log(message, key=progress_key):
             self._on_graph_log(message, key)
 
+        def depends_on():
+            keys = []
+            for key in ("vfs.rebuild", "vfs.prebuild"):
+                if self.ctx.tasks.operation_active(key):
+                    keys.append(key)
+            return tuple(keys)
+
         self.ctx.tasks.run(
             work,
             on_done=lambda result, err: self._on_done(
@@ -231,6 +238,7 @@ class SectionGraphFeature:
             on_log=on_log,
             operation_key=operation_key,
             title="Граф связей: %s" % section_name,
+            depends_on=depends_on,
         )
 
     def _on_graph_log(self, message, progress_key):

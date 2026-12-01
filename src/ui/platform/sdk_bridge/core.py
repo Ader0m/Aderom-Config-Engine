@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import tempfile
 import threading
+import uuid
 import weakref
 from pathlib import Path
 
@@ -19,6 +21,7 @@ from sdk.features.patches.models import PatchTargetInfo
 from sdk.kernel.registrations import RegistrationHandle, remove_identity
 
 from .common import _SDK_API_MARKER, _to_patch_target_info, _to_section_graph_view
+from ..tasks import current_task
 from ..tree_summary import summarize_forest
 
 
@@ -291,11 +294,51 @@ class CoreApiAdapter:
                             log=None, overlay=None):
         forest = unwrap_forest(forest)
         graph = None
+        cache_service = getattr(self._provider, "cache_service", None)
+        cache_dir = getattr(cache_service, "resolved_cache_dir", None)
+        cache_format = getattr(cache_service, "format_version", None)
+        handle = current_task()
+        cancel_check = (
+            (lambda: handle.is_cancelled)
+            if handle is not None
+            else None
+        )
+        should_stop = (
+            (lambda: handle.is_cancelled)
+            if handle is not None
+            else None
+        )
+        cancel_path = str(
+            Path(tempfile.gettempdir())
+            / ("ace-graph-cancel-%s.flag" % uuid.uuid4().hex)
+        )
+        monitor_stop = None
+        monitor = None
         if (
             self._process_executor is not None
             and self._graph_worker is not None
         ):
             try:
+                if should_stop is not None:
+                    monitor_stop = threading.Event()
+
+                    def watch_cancel():
+                        while not monitor_stop.wait(0.1):
+                            if should_stop():
+                                try:
+                                    Path(cancel_path).touch(
+                                        exist_ok=True,
+                                    )
+                                except OSError:
+                                    pass
+                                return
+
+                    monitor = threading.Thread(
+                        target=watch_cancel,
+                        name="ace-graph-cancel",
+                        daemon=True,
+                    )
+                    monitor.start()
                 graph = self._process_executor.map(
                     self._graph_worker,
                     [(
@@ -304,16 +347,31 @@ class CoreApiAdapter:
                         bool(vfs_mode),
                         overlay,
                         getattr(forest, "scan_dir", None),
+                        cancel_path,
+                        str(cache_dir) if cache_dir is not None else None,
+                        cache_format,
                     )],
                     chunksize=1,
                     label="Граф связей: %s" % section_name,
+                    should_stop=should_stop,
                 )[0]
             except Exception as exc:
+                if should_stop is not None and should_stop():
+                    raise
                 if log is not None:
                     log(
                         "Граф: процессный путь недоступен (%s), "
                         "строю в текущем потоке" % exc
                     )
+            finally:
+                if monitor_stop is not None:
+                    monitor_stop.set()
+                if monitor is not None:
+                    monitor.join(timeout=1.0)
+                try:
+                    Path(cancel_path).unlink(missing_ok=True)
+                except OSError:
+                    pass
         if graph is None:
             graph = self._provider.graph.build_section_graph(
                 forest,
@@ -321,6 +379,7 @@ class CoreApiAdapter:
                 vfs_mode=vfs_mode,
                 log=log,
                 overlay=overlay,
+                cancel_check=cancel_check,
             )
         return _to_section_graph_view(graph)
 

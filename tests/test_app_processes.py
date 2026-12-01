@@ -22,6 +22,7 @@ from core.api.graph_jobs import build_section_graph_job
 from core.api.parallel import ProcessBudget, can_spawn_processes
 from core.api.patch_jobs import plan_ltx_patch_job, plan_xml_patch_job
 from core.api.patches import PatchOptions
+from core.tree.graph import GraphBuildCancelled
 
 
 class _PatchForest:
@@ -338,6 +339,34 @@ class ProcessExecutorTest(unittest.TestCase):
 
             self.assertEqual(graph.section_name, "test")
             self.assertIsNotNone(graph.root)
+
+    def test_section_graph_process_honours_cancel_event(self):
+        if not can_spawn_processes():
+            self.skipTest("spawn недоступен в этом окружении")
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = Path(directory) / "configs"
+            cfg.mkdir(parents=True)
+            source = cfg / "a.ltx"
+            source.write_text("[test]\nkey = other\n", encoding="cp1251")
+            forest = _GraphForest(cfg, source)
+            executor = ProcessExecutor(workers=2)
+            self.addCleanup(executor.shutdown)
+            cancel_path = cfg / "cancel.flag"
+            cancel_path.touch()
+
+            with self.assertRaises(GraphBuildCancelled):
+                executor.map(
+                    build_section_graph_job,
+                    [(
+                        forest,
+                        "test",
+                        True,
+                        None,
+                        cfg,
+                        str(cancel_path),
+                    )],
+                    chunksize=1,
+                )
 
     def test_preview_plan_uses_process_executor(self):
         if not can_spawn_processes():

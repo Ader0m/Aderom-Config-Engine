@@ -273,6 +273,49 @@ class PatchWriteAsyncTest(unittest.TestCase):
             self.assertTrue(controller.errors)
             self.assertIn("устарел", controller.errors[0])
 
+    def test_write_is_bound_to_forest_snapshot_not_overlay_revision(self):
+        with tempfile.TemporaryDirectory() as d:
+            project, forest, _services, controller = self._controller(d)
+            # Overlay проекта ушёл вперёд после правки черновика:
+            # workspace видит новую ревизию, а план предпросмотра собран
+            # для снимка леса (forest.cache_id).
+            controller.workspace = SimpleNamespace(
+                snapshot_id="OVERLAY-REVISION",
+            )
+            result = SimpleNamespace(
+                mod_dir=Path(d) / "ACE Patch - Demo",
+                written=(),
+                skipped=(),
+                excluded_count=0,
+                audit=(),
+            )
+
+            with patch(
+                "ui.controllers.project_controller.patch_write_enabled",
+                return_value=True,
+            ), patch(
+                "ui.controllers.project_controller."
+                "QFileDialog.getExistingDirectory",
+                return_value=d,
+            ), patch(
+                "ui.controllers.project_controller.write_preview_use_case",
+                return_value=result,
+            ) as use_case:
+                started = controller.write_preview(_preview(project))
+                self.assertTrue(started)
+                call = controller.tasks.calls[-1]
+                call["fn"](lambda _message: None)
+
+            provider = use_case.call_args.kwargs["snapshot_provider"]
+            self.assertEqual(provider(), forest.cache_id)
+            # Пересборка VFS во время записи видна провайдеру: он читает
+            # текущий лес, а не тот объект, что собран в предпросмотре.
+            controller._forest = SimpleNamespace(
+                scan_dir=forest.scan_dir,
+                cache_id="SNAP-REBUILT",
+            )
+            self.assertEqual(provider(), "SNAP-REBUILT")
+
     def test_second_write_is_rejected_while_running(self):
         with tempfile.TemporaryDirectory() as d:
             project, _forest, _services, controller = self._controller(d)

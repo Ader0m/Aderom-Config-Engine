@@ -23,6 +23,7 @@ class GraphServices:
         vfs_mode: bool = False,
         log=None,
         overlay=None,
+        cancel_check=None,
     ):
         """Построить граф связей для секции."""
         reported = {"error": False}
@@ -31,32 +32,46 @@ class GraphServices:
 
         def resolved_provider(root_path):
             try:
-                text, line_sources = self.resolver.assemble_resolved(
+                cached = self.resolver.get_cached_resolved(
                     root_path,
                     forest,
                     config_dir,
-                    log=None,
                     overlay=overlay,
                 )
-                return text, line_sources
+                if cached is None:
+                    if log and not reported["error"]:
+                        log(
+                            "resolved graph: нет предсборки для %s"
+                            % root_path
+                        )
+                        reported["error"] = True
+                    return None
+                return cached
             except Exception as exc:
                 if log and not reported["error"]:
-                    log("resolved graph: резолвер недоступен: %s" % exc)
+                    log("resolved graph: кэш недоступен: %s" % exc)
                     reported["error"] = True
                 return None
 
         def xml_provider(xml_path):
             try:
-                result = self.xml.resolve_output(
+                result = self.xml.get_cached_output(
                     xml_path,
                     config_dir,
-                    log=None,
                     overlay=overlay,
                 )
+                if result is None:
+                    if log and not reported["error"]:
+                        log(
+                            "resolved xml: нет предсборки для %s"
+                            % xml_path
+                        )
+                        reported["error"] = True
+                    return None
                 return result.text, result.line_sources
             except Exception as exc:
                 if log and not reported["error"]:
-                    log("resolved xml: XML-резолвер недоступен: %s" % exc)
+                    log("resolved xml: кэш недоступен: %s" % exc)
                     reported["error"] = True
                 return None
 
@@ -78,6 +93,7 @@ class GraphServices:
                 log=log,
                 snapshot_id=snapshot_id,
                 provider_id="core",
+                cancel_check=cancel_check,
             )
         finally:
             if log:

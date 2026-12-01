@@ -84,6 +84,15 @@ class CacheService:
             }
         )
 
+    @property
+    def format_version(self):
+        return self._format_version
+
+    @property
+    def resolved_cache_dir(self):
+        """Каталог дискового resolved-кэша (для дочернего процесса)."""
+        return getattr(self._resolved, "_cache_dir", None)
+
     # -------------------------------------------------- backend'ы
     def register_backend(self, namespace, backend):
         """Назначить бэкенд пространству имён явно.

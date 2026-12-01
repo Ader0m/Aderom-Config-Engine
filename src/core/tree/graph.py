@@ -33,6 +33,15 @@ GRAPH_SECTION_NAMESPACE = "graph.section"
 _GRAPH_READ_ERRORS = ContextVar("graph_read_errors", default=None)
 
 
+class GraphBuildCancelled(RuntimeError):
+    """Построение графа остановлено запросом пользователя."""
+
+
+def _check_cancel(cancel_check):
+    if cancel_check is not None and cancel_check():
+        raise GraphBuildCancelled("Построение графа отменено")
+
+
 # ------------------------------------------------------------ типы
 
 class EdgeType(Enum):
@@ -226,6 +235,7 @@ class ReferenceGraphBuilder:
         log=None,
         snapshot_id=None,
         provider_id=None,
+        cancel_check=None,
     ) -> SectionGraph:
         """Построить граф секции с кэшем по снимку.
 
@@ -237,6 +247,7 @@ class ReferenceGraphBuilder:
         работать по file stamps.
         """
         section = section_name.lower().strip()
+        _check_cancel(cancel_check)
         snapshot = str(
             snapshot_id or getattr(forest, "cache_id", "") or ""
         )
@@ -259,6 +270,7 @@ class ReferenceGraphBuilder:
                     resolved_provider,
                     xml_provider,
                     log,
+                    cancel_check=cancel_check,
                 )
 
             result = self._cache_service.get_or_compute(
@@ -278,6 +290,7 @@ class ReferenceGraphBuilder:
                 resolved_provider,
                 xml_provider,
                 log,
+                cancel_check=cancel_check,
             ).graph
         )
 
@@ -289,6 +302,7 @@ class ReferenceGraphBuilder:
         resolved_provider,
         xml_provider,
         log,
+        cancel_check=None,
     ) -> _GraphBuild:
         errors = []
         token = _GRAPH_READ_ERRORS.set(errors)
@@ -300,6 +314,7 @@ class ReferenceGraphBuilder:
                 resolved_provider,
                 xml_provider,
                 log,
+                cancel_check=cancel_check,
             )
         finally:
             _GRAPH_READ_ERRORS.reset(token)
@@ -313,6 +328,7 @@ class ReferenceGraphBuilder:
         resolved_provider,
         xml_provider,
         log,
+        cancel_check=None,
     ):
         if vfs_mode:
             # VFS-режим — диагностический: сравниваем сырое дерево с
@@ -322,6 +338,7 @@ class ReferenceGraphBuilder:
                     forest,
                     section,
                     log=log,
+                    cancel_check=cancel_check,
                 ),
                 True,
             )
@@ -334,6 +351,7 @@ class ReferenceGraphBuilder:
                 resolved_provider,
                 xml_provider=xml_provider,
                 log=log,
+                cancel_check=cancel_check,
             )
             if graph is not None:
                 return graph, complete
@@ -341,14 +359,35 @@ class ReferenceGraphBuilder:
                 log("resolved graph недоступен — fallback на исходные файлы")
             # Fallback на сырые файлы не считается полноценным снимком:
             # временная ошибка провайдера не должна отравлять кэш.
-            return self._build_raw(forest, section, log=log), False
+            return self._build_raw(
+                forest,
+                section,
+                log=log,
+                cancel_check=cancel_check,
+            ), False
 
-        return self._build_raw(forest, section, log=log), True
+        return self._build_raw(
+            forest,
+            section,
+            log=log,
+            cancel_check=cancel_check,
+        ), True
 
-    def _build_raw(self, forest, section: str, log=None) -> SectionGraph:
+    def _build_raw(
+        self,
+        forest,
+        section: str,
+        log=None,
+        cancel_check=None,
+    ) -> SectionGraph:
         """Старый режим: поиск по исходным .ltx + .script файлам."""
+        _check_cancel(cancel_check)
         # 1. Ищем объявление секции + ресурсы в теле секции
-        root_node, assets = self._find_declaration(forest, section)
+        root_node, assets = self._find_declaration(
+            forest,
+            section,
+            cancel_check,
+        )
         if root_node is None:
             raise ValueError(f"Секция '{section}' не найдена в дереве")
 
@@ -372,6 +411,7 @@ class ReferenceGraphBuilder:
         }
         pending = []
         for file_path in forest.files:
+            _check_cancel(cancel_check)
             text = self._read_file(file_path)
             self._index_declarations(text, file_path, declaration_index)
             if file_path == root_node.file_path:
@@ -400,11 +440,21 @@ class ReferenceGraphBuilder:
             )
 
         # 3. Сканируем .script файлы в scan_dir
-        self._append_script_children(children, forest, section)
+        self._append_script_children(
+            children,
+            forest,
+            section,
+            cancel_check=cancel_check,
+        )
 
         # 3.1. XML в raw-режиме: нужен для корректного сравнения VFS
         # «потерянных» связей, иначе XML всегда выглядит потерянным.
-        self._append_xml_raw_children(children, forest, section)
+        self._append_xml_raw_children(
+            children,
+            forest,
+            section,
+            cancel_check=cancel_check,
+        )
 
         # 4. XML — заглушка в старом смысле больше не нужна
 
@@ -414,11 +464,19 @@ class ReferenceGraphBuilder:
             children=children,
         )
 
-    def _build_resolved(self, forest, section, resolved_provider,
-                        xml_provider=None, log=None):
+    def _build_resolved(
+        self,
+        forest,
+        section,
+        resolved_provider,
+        xml_provider=None,
+        log=None,
+        cancel_check=None,
+    ):
         """Поиск по итоговым файлам резолвера (LTX-корням)."""
         from core.resolver.prebuild import resolved_ltx_roots
 
+        _check_cancel(cancel_check)
         roots = resolved_ltx_roots(forest)
         if not roots and xml_provider is None:
             return None, False
@@ -428,6 +486,7 @@ class ReferenceGraphBuilder:
         total = len(roots)
 
         for i, root in enumerate(roots, 1):
+            _check_cancel(cancel_check)
             try:
                 result = resolved_provider(root)
             except Exception as exc:
@@ -462,11 +521,13 @@ class ReferenceGraphBuilder:
             [(path, text) for path, text, _sources in items],
             section,
             resolved=True,
+            cancel_check=cancel_check,
         )
         children = []
 
         declaration_index = {}
         for path, text, _sources in items:
+            _check_cancel(cancel_check)
             self._index_declarations(text, path, declaration_index)
 
         if root_node is not None:
@@ -494,6 +555,7 @@ class ReferenceGraphBuilder:
             )
 
         for root, text, line_sources in items:
+            _check_cancel(cancel_check)
             matches = self._scan_ltx_text(text, section)
 
             if root_node is not None and root == root_node.file_path:
@@ -524,7 +586,12 @@ class ReferenceGraphBuilder:
             )
 
         # Скрипты не проходят через LTX-резолвер — их ищем по исходникам.
-        self._append_script_children(children, forest, section)
+        self._append_script_children(
+            children,
+            forest,
+            section,
+            cancel_check=cancel_check,
+        )
 
         # XML проходит через XmlResolver (include + DXML).
         if xml_provider is not None:
@@ -535,6 +602,7 @@ class ReferenceGraphBuilder:
                     section,
                     xml_provider,
                     log=log,
+                    cancel_check=cancel_check,
                 )
                 and complete
             )
@@ -564,12 +632,13 @@ class ReferenceGraphBuilder:
         ), complete
 
     def _append_xml_resolved_children(self, children, forest, section,
-                                      provider, log=None):
+                                      provider, log=None, cancel_check=None):
         paths = list(getattr(forest, "xml_files", ()) or ())
         total = len(paths)
         complete = True
 
         for i, path in enumerate(paths, 1):
+            _check_cancel(cancel_check)
             try:
                 result = provider(path)
             except Exception as exc:
@@ -610,8 +679,15 @@ class ReferenceGraphBuilder:
 
         return complete
 
-    def _append_xml_raw_children(self, children, forest, section):
+    def _append_xml_raw_children(
+        self,
+        children,
+        forest,
+        section,
+        cancel_check=None,
+    ):
         for path in (getattr(forest, "xml_files", ()) or ()):
+            _check_cancel(cancel_check)
             path = Path(path)
             matches = self._scan_xml_file(path, section)
             if matches:
@@ -622,12 +698,19 @@ class ReferenceGraphBuilder:
                     matches=matches,
                 ))
 
-    def _append_script_children(self, children, forest, section):
+    def _append_script_children(
+        self,
+        children,
+        forest,
+        section,
+        cancel_check=None,
+    ):
         scan_dir = Path(forest.scan_dir)
         if not scan_dir.is_dir():
             return
 
         for script_path in scan_files(scan_dir, {".script"}):
+            _check_cancel(cancel_check)
             matches = self._scan_script_file(script_path, section)
             if matches:
                 children.append(GraphNode(
@@ -732,7 +815,7 @@ class ReferenceGraphBuilder:
     # ------------------------------------------------------------ режим VFS
 
     def build_for_section_vfs(self, forest, section_name: str,
-                              log=None) -> SectionGraph:
+                              log=None, cancel_check=None) -> SectionGraph:
         """Построить граф по всем текстовым файлам VFS, без фильтра LtxForest.
 
         Сравнение «потерянных» связей идёт с сырым деревом
@@ -746,7 +829,11 @@ class ReferenceGraphBuilder:
         files = scan_files(Path(forest.scan_dir), TEXT_FILE_SUFFIXES)
 
         try:
-            final_graph = self._build_raw(forest, section)
+            final_graph = self._build_raw(
+                forest,
+                section,
+                cancel_check=cancel_check,
+            )
         except ValueError:
             final_graph = None
 
@@ -757,7 +844,11 @@ class ReferenceGraphBuilder:
             final_root = normalize_path(final_graph.root.file_path)
             files = [final_root] + [f for f in files if f != final_root]
 
-        root_node, assets = self._find_declaration_in_files(files, section)
+        root_node, assets = self._find_declaration_in_files(
+            files,
+            section,
+            cancel_check,
+        )
         if root_node is None:
             raise ValueError(f"Секция '{section}' не найдена во VFS")
 
@@ -778,6 +869,7 @@ class ReferenceGraphBuilder:
         }
         pending = []
         for file_path in files:
+            _check_cancel(cancel_check)
             text = self._read_file(file_path)
             self._index_declarations(text, file_path, declaration_index)
             if file_path == root_node.file_path:
@@ -853,27 +945,41 @@ class ReferenceGraphBuilder:
 
     # ------------------------------------------------------------ поиск объявления
 
-    def _find_declaration(self, forest, section: str):
+    def _find_declaration(self, forest, section: str, cancel_check=None):
         """
         Ищем объявление секции [секция] или [секция]:... в файлах леса.
         Возвращает ``(root_node, assets)``, где ``assets`` — список ссылок
         на ресурсы секции (``icons_texture``/``visual``).
         """
-        return self._find_declaration_in_files(forest.files, section)
+        return self._find_declaration_in_files(
+            forest.files,
+            section,
+            cancel_check,
+        )
 
-    def _find_declaration_in_files(self, files, section: str):
+    def _find_declaration_in_files(
+        self,
+        files,
+        section: str,
+        cancel_check=None,
+    ):
         """Ищет объявление секции в произвольном наборе файлов."""
-        items = [
-            (file_path, self._read_file(file_path))
-            for file_path in files
-        ]
-        return self._find_declaration_in_items(items, section)
+        items = []
+        for file_path in files:
+            _check_cancel(cancel_check)
+            items.append((file_path, self._read_file(file_path)))
+        return self._find_declaration_in_items(
+            items,
+            section,
+            cancel_check=cancel_check,
+        )
 
     def _find_declaration_in_items(
         self,
         items,
         section: str,
         resolved: bool = False,
+        cancel_check=None,
     ):
         """Ищет объявление секции в парах (file_path, text).
 
@@ -882,6 +988,7 @@ class ReferenceGraphBuilder:
         ``visual`` в теле найденной секции.
         """
         for file_path, text in items:
+            _check_cancel(cancel_check)
             if not text:
                 continue
 

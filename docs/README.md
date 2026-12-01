@@ -44,6 +44,7 @@ baseline — в `docs/baseline/`. Архив не является источн�
 | Данные проекта | схема `3`; one-time forward migration с backup; карта изменённых строк черновиков |
 | Кэш | `generated/cache-v2/*`; старый кэш не читается и удаляется при старте |
 | Снимок VFS | `WorkspaceSession.snapshot_id`; смена overlay — новая ревизия |
+| Патч и снимок | план предпросмотра и `expected_snapshot_id` записи привязаны к `forest.cache_id` (ADR-22); правки проекта отсекает `revision_token` |
 
 ### LTX Override и наследуемые значения
 
@@ -119,7 +120,9 @@ baseline — в `docs/baseline/`. Архив не является источн�
   `snapshot_id`/`overlay_revision` остаются у `TaskService`.
 - Core-построение графа связей также ушло в процесс
   (`core.api.graph_jobs`): module contributors собираются в родителе
-  поверх готового `SectionGraph`.
+  поверх готового `SectionGraph`. Граф читает только уже подготовленный
+  prebuild-кэш и не запускает Resolver4 по корням. Отмена передаётся в
+  процесс через cancel-sentinel и проверяется между файлами/корнями.
 - Остаточный GIL-долг: только CPU-код module contributors, который
   выполняется в родителе по определению — это живое расширение графа,
   а не чистый проход по данным.

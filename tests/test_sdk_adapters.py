@@ -551,6 +551,7 @@ class CanonicalRedirectTest(unittest.TestCase):
                 vfs_mode=False,
                 log=None,
                 overlay=None,
+                cancel_check=None,
             ):
                 match = SimpleNamespace(
                     edge_type="ltx_reference",

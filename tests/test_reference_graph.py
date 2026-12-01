@@ -14,6 +14,7 @@ from core.services.graph import GraphServices
 from core.tools.cache import project_overlay_signature
 from core.tree.graph import (
     EdgeType,
+    GraphBuildCancelled,
     GraphNode,
     MatchInfo,
     ReferenceGraphBuilder,
@@ -51,6 +52,45 @@ class ReferenceGraphTest(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def test_missing_section_reports_not_found(self):
+        self.system.write_text("[present]\nx = 1\n", encoding="utf-8")
+        forest = FakeForest(
+            roots=[self.system],
+            files=[self.system],
+            xml_files=[],
+            scan_dir=self.root,
+        )
+        calls = []
+
+        def provider(_path):
+            calls.append(_path)
+            return "[present]\nx = 1\n", []
+
+        with self.assertRaises(ValueError):
+            ReferenceGraphBuilder().build_for_section(
+                forest,
+                "missing",
+                resolved_provider=provider,
+            )
+
+        self.assertEqual(calls, [self.system])
+
+    def test_graph_cancellation_is_cooperative(self):
+        self.system.write_text("[present]\nx = 1\n", encoding="utf-8")
+        forest = FakeForest(
+            roots=[self.system],
+            files=[self.system],
+            xml_files=[],
+            scan_dir=self.root,
+        )
+
+        with self.assertRaises(GraphBuildCancelled):
+            ReferenceGraphBuilder().build_for_section(
+                forest,
+                "present",
+                cancel_check=lambda: True,
+            )
 
     def test_resolved_graph_includes_xml_references(self):
         forest = FakeForest(

@@ -106,6 +106,24 @@ class XmlResolveService:
             return self._cache_service.has("xml", key)
         return self._resolved_cache.has(key)
 
+    def get_cached_output(
+        self,
+        path,
+        config_dir,
+        dxml=True,
+        overlay=None,
+    ):
+        """Взять подготовленный XML-результат без вычисления."""
+        key = self.cache_key(
+            path,
+            config_dir,
+            dxml=dxml,
+            overlay=overlay,
+        )
+        if self._cache_service is not None:
+            return self._cache_service.get("xml", key)
+        return self._resolved_cache.get(key)
+
     def store_output(self, path, config_dir, value, dxml=True, key=None,
                      overlay=None):
         if key is None:

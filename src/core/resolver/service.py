@@ -531,6 +531,33 @@ class ResolverService:
             )
         return self._resolved_cache.has(key)
 
+    def get_cached_resolved(
+        self,
+        root_path,
+        forest,
+        config_dir,
+        overlay=None,
+    ):
+        """Взять уже подготовленный resolved-результат без вычисления.
+
+        Возвращает ``None``, если предсборка ещё не положила значение.
+        Используется графом: он не должен запускать Resolver4 по корням.
+        """
+        key = self.resolved_key(
+            root_path,
+            forest,
+            config_dir,
+            overlay=overlay,
+        )
+        if self._cache_service is not None:
+            snapshot_id = str(key[2] or "") if len(key) > 2 else ""
+            return self._cache_service.get(
+                "resolve.text",
+                key,
+                snapshot_id=snapshot_id,
+            )
+        return self._resolved_cache.get(key)
+
     def resolved_key(self, root_path, forest, config_dir, overlay=None):
         """Публичный ключ resolved-кэша для предсборки."""
         return self._resolved_key(

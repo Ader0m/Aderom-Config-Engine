@@ -3259,7 +3259,16 @@ class ProjectControllerMixin:
                 confirmed_risks=risks,
                 log=log,
                 cancel_check=cancelled,
-                snapshot_provider=lambda: self.workspace.snapshot_id,
+                # План предпросмотра привязан к снимку леса (ADR-22:
+                # expected_snapshot_id — текущий forest.cache_id).
+                # workspace.snapshot_id включает ревизию overlay и после
+                # правки проекта опережает лес, из которого собран план:
+                # сверка с ним отклоняла бы корректный патч. Правки
+                # проекта ловит revision_token предпросмотра, а подмену
+                # леса во время записи — живое чтение self._forest.
+                snapshot_provider=lambda: str(
+                    getattr(self._forest, "cache_id", "") or ""
+                ),
             )
 
         try:
