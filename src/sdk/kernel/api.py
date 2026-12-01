@@ -35,6 +35,30 @@ class TaskApi(Protocol):
         запускается раньше.
         """
 
+    def run_process(
+        self,
+        fn: Callable,
+        *args,
+        on_done: Optional[Callable] = None,
+        on_log: Optional[Callable] = None,
+        operation_key: Optional[str] = None,
+        title: Optional[str] = None,
+        depends_on=(),
+        priority: int = 0,
+    ):
+        """Выполнить ``fn(*args)`` в отдельном процессе.
+
+        ``fn`` должен быть top-level функцией, импортируемой в дочернем
+        процессе. Аргументы и результат — pickle-совместимые данные без
+        Qt, живых сервисов и файловых дескрипторов.
+
+        Возвращает тот же ``TaskHandle``, что и :meth:`run`. Состояние,
+        ``operation_key``, owner, зависимости и ``on_done``/``on_log``
+        остаются платформенными; ``on_log`` и ``on_done`` вызываются в
+        UI-потоке. Прогресс для одиночной процессной задачи грубый
+        (0/1 → 1/1); для детального прогресса используйте доменные API.
+        """
+
     def progress(
         self,
         done: Optional[int] = None,

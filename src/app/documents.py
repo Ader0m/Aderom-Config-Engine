@@ -26,6 +26,9 @@ from sdk.contracts.events import Events
 
 log = logging.getLogger(__name__)
 
+# Ниже этого размера полный разбор дешевле накладных расходов процесса.
+FIELD_EDIT_PROCESS_MIN_CHARS = 300_000
+
 
 def normalize_text(text) -> str:
     """Привести переводы строк к ``\\n`` (внутренний формат документа)."""
@@ -82,7 +85,8 @@ def apply_line_edit(
     """
     normalized = normalize_text(text)
     lines = normalized.split("\n")
-    sources = list(fit_sources(line_sources, len(lines)))
+    fitted_sources = fit_sources(line_sources, len(lines))
+    sources = list(fitted_sources)
 
     try:
         line_number = int(line_number)
@@ -98,6 +102,9 @@ def apply_line_edit(
         if index < 0 or index >= len(lines):
             raise ValueError("Строка %s не найдена" % line_number)
         lines[index] = body
+        # Замена значения не меняет карту источников: сохраняем тот же
+        # tuple, чтобы автосохранение не пересобирало миллион записей.
+        return "\n".join(lines), fitted_sources
 
     elif action == "delete":
         index = line_number - 1
@@ -214,6 +221,96 @@ def prepare_field_edit(
         new_text=new_text,
         new_sources=new_sources,
         parsed=new_parsed,
+        section=section,
+    )
+
+
+def prepare_field_edit_job(payload):
+    """Top-level worker: подготовить правку поля в дочернем процессе."""
+    return prepare_field_edit(*payload)
+
+
+@dataclass(frozen=True)
+class PreparedLineEdit:
+    """Результат фоновой подготовки правки одной строки."""
+
+    action: str
+    line_number: int
+    body: str
+    new_text: str
+    new_sources: tuple
+    parsed: object
+    section: str
+
+
+def _replace_line_text(text, line_sources, line_number, body):
+    """Заменить строку без полного разбора LTX."""
+    lines = text.split("\n")
+    index = int(line_number) - 1
+    if index < 0 or index >= len(lines):
+        raise ValueError("Строка %s не найдена" % line_number)
+    body = str(body or "").rstrip("\r\n")
+    if "\n" in body or "\r" in body:
+        raise ValueError("Правка строки не должна содержать переводы строк")
+    lines[index] = body
+    return "\n".join(lines), tuple(line_sources or ())
+
+
+def prepare_line_edit(
+    text,
+    line_sources,
+    action,
+    line_number,
+    new_line="",
+    parsed=None,
+    section="",
+):
+    """Подготовить правку строки без изменения документа.
+
+    Новый текст и источники считаются здесь, поэтому функцию можно
+    вызывать в рабочем потоке. Полный разбор нового LTX не выполняется:
+    структурный индекс будет пересобран только той операцией, которой
+    он действительно нужен.
+    """
+    text = normalize_text(text)
+    action = str(action or "").lower()
+    try:
+        line_number = int(line_number)
+    except (TypeError, ValueError):
+        raise ValueError("Некорректный номер строки: %r" % (line_number,))
+
+    body = str(new_line or "").rstrip("\r\n")
+    if action == "replace":
+        new_text, new_sources = _replace_line_text(
+            text,
+            line_sources,
+            line_number,
+            body,
+        )
+    else:
+        new_text, new_sources = apply_line_edit(
+            text,
+            line_sources,
+            action,
+            line_number,
+            body,
+        )
+
+    section = str(section or "").strip()
+    if not section:
+        if parsed is not None and getattr(parsed, "text", None) != text:
+            parsed = None
+        base = parsed if parsed is not None else parse_ltx_document(text)
+        probe = max(1, line_number) if action == "insert" else line_number
+        section = base.section_at_line(probe) or ""
+
+    return PreparedLineEdit(
+        action=action,
+        line_number=line_number,
+        body=body,
+        new_text=new_text,
+        new_sources=new_sources,
+        parsed=None,
         section=section,
     )
 
@@ -439,6 +536,7 @@ class ResolvedDocumentSession:
         self._spans = None
         self._span_by_name = None
         self._parsed = None
+        self._sources_edit = None
 
         # История нужна только когда текстового представления нет:
         # при открытом ResolvedView undo живёт в самом Scintilla.
@@ -461,6 +559,16 @@ class ResolvedDocumentSession:
     @property
     def line_sources(self):
         return self._line_sources
+
+    def take_sources_edit(self):
+        """Забрать описание одиночной вставки/удаления строки.
+
+        Нужно только для инкрементального обновления кэша line_sources
+        в проекте. После чтения описание сбрасывается.
+        """
+        value = self._sources_edit
+        self._sources_edit = None
+        return value
 
     @property
     def is_dirty(self) -> bool:
@@ -591,8 +699,10 @@ class ResolvedDocumentSession:
             return False
 
         old = (self._text, self._line_sources)
+        old_sources_edit = self._sources_edit
         self._text = normalized
         self._line_sources = sources
+        self._sources_edit = None
         self._spans = None
         self._span_by_name = None
         self._parsed = None
@@ -601,6 +711,7 @@ class ResolvedDocumentSession:
         if persist and not self._persist_state(atomic=atomic):
             if atomic:
                 self._text, self._line_sources = old
+                self._sources_edit = old_sources_edit
                 self.revision -= 1
                 self._spans = None
                 self._span_by_name = None
@@ -663,9 +774,18 @@ class ResolvedDocumentSession:
         old_spans = self._spans
         old_by_name = self._span_by_name
         old_parsed = self._parsed
+        old_sources_edit = self._sources_edit
+
+        if action == "insert":
+            sources_edit = ("insert", int(line_number))
+        elif action == "delete":
+            sources_edit = ("delete", int(line_number) - 1)
+        else:
+            sources_edit = None
 
         self._text = new_text
         self._line_sources = new_sources
+        self._sources_edit = sources_edit
         self._spans = None
         self._span_by_name = None
         self._parsed = parsed
@@ -674,6 +794,7 @@ class ResolvedDocumentSession:
         if persist and not self._persist_state(atomic=True):
             self._text = old_text
             self._line_sources = old_sources
+            self._sources_edit = old_sources_edit
             self.revision = old_revision
             self._spans = old_spans
             self._span_by_name = old_by_name

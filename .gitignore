@@ -8,6 +8,7 @@ src/generated
 /config/layout.json
 /config/file_open.json
 /config/modules.json
+/config/app.json
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

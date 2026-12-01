@@ -31,6 +31,8 @@ def build_module_context(
     capabilities=None,
     section_graph_contributors=None,
     items=None,
+    process_executor=None,
+    graph_worker=None,
 ):
     """Создать контекст модуля с явными адаптерами."""
     module_id = str(manifest.id or "")
@@ -44,12 +46,17 @@ def build_module_context(
     commands_api.bind_scope(scope)
     commands_api.bind_owner(module_id)
 
-    tasks_api = TaskApiAdapter.wrap(tasks)
+    tasks_api = TaskApiAdapter.wrap(
+        tasks,
+        process_executor=process_executor,
+    )
     tasks_api.bind_owner(module_id)
 
     core_api = CoreApiAdapter(
         services,
         contributors=section_graph_contributors,
+        process_executor=process_executor,
+        graph_worker=graph_worker,
     )
     core_api.bind_owner(module_id, scope)
 

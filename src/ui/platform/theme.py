@@ -382,7 +382,46 @@ QPushButton:default:hover {
     border-color: $accent_hover;
 }
 
+QPushButton[role="attention"] {
+    background-color: $accent;
+    border-color: $accent;
+    color: $text_bright;
+}
+
+QPushButton[role="attention"]:hover {
+    background-color: $accent_hover;
+    border-color: $accent_hover;
+}
+
 QPushButton:disabled {
+    background-color: $bg_panel;
+    color: $text_disabled;
+    border-color: $border;
+}
+
+/* Основное действие: синий фон — базовое состояние, а не признак
+   фокуса. Фокус показывается только светлой рамкой. */
+QPushButton[role="primary"] {
+    background-color: $accent;
+    border-color: $accent;
+    color: $text_bright;
+}
+
+QPushButton[role="primary"]:hover {
+    background-color: $accent_hover;
+    border-color: $accent_hover;
+}
+
+QPushButton[role="primary"]:pressed {
+    background-color: $selection;
+    border-color: $selection;
+}
+
+QPushButton[role="primary"]:focus {
+    border-color: $text_bright;
+}
+
+QPushButton[role="primary"]:disabled {
     background-color: $bg_panel;
     color: $text_disabled;
     border-color: $border;

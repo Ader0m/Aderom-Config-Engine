@@ -12,6 +12,8 @@ from app.features.items.icons import (
     ITEM_ICON_BUNDLE_NAMESPACE,
     ItemIconService,
 )
+from app.processes import ProcessExecutor
+from core.api.parallel import can_spawn_processes
 from core.cache.service import CacheService
 
 
@@ -73,6 +75,27 @@ class ItemIconTest(unittest.TestCase):
         self.assertEqual([section for section, _ in result], ["first", "second"])
         self.assertEqual(result[0][1].rgba, b"\xff\0\0\xff")
         self.assertEqual(result[1][1].rgba, b"\0\xff\0\xff")
+
+    def test_loads_icons_in_process_executor(self):
+        if not can_spawn_processes():
+            self.skipTest("spawn недоступен в этом окружении")
+        executor = ProcessExecutor(workers=2)
+        self.addCleanup(executor.shutdown)
+        service = _service(process_executor=executor)
+        requests = [
+            ("first", self.dds, 0, 0, 1, 1),
+            ("second", self.dds, 1, 0, 1, 1),
+            ("third", self.dds, 0, 1, 1, 1),
+            ("fourth", self.dds, 1, 1, 1, 1),
+        ]
+
+        result = service.load("catalog", requests)
+
+        self.assertEqual(
+            [section for section, _ in result],
+            ["first", "second", "third", "fourth"],
+        )
+        self.assertEqual(result[3][1].rgba, b"\xff\xff\xff\xff")
 
     def test_reports_structured_progress(self):
         service = _service(workers=1)

@@ -326,6 +326,19 @@ class PatchPreviewStaleTest(unittest.TestCase):
             dialog.force_close()
 
 
+class PatchPreviewWriteStyleTest(unittest.TestCase):
+    def test_write_button_uses_primary_role(self):
+        preview = _preview(((Path("configs/a.ltx"), "[a]\n"),))
+        dialog = ProjectPreviewDialog(preview)
+        try:
+            self.assertEqual(
+                dialog.write_button.property("role"),
+                "primary",
+            )
+        finally:
+            dialog.force_close()
+
+
 class PatchPreviewManagedWindowTest(unittest.TestCase):
     class _Controller(ProjectControllerMixin):
         def __init__(self, dialog, events=None):

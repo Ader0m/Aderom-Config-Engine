@@ -71,6 +71,70 @@ class TextSearchResult:
         )
 
 
+def collect_text_search_targets(root_dir, source_files=None, suffixes=None):
+    """Собрать файлы VFS и overlay-тексты для пакетного поиска.
+
+    Возвращает кортеж ``(path, relative_path, overlay_text_or_none)``.
+    Сам поиск может выполняться в отдельных процессах по этим целям.
+    """
+    root = normalize_path(root_dir) if root_dir else None
+    if root is None:
+        return ()
+    allowed = {
+        str(suffix).lower()
+        for suffix in (suffixes or TEXT_FILE_SUFFIXES)
+    }
+    files_by_key = {
+        path_key(path): path
+        for path in scan_files(root, allowed)
+    }
+    overlay_by_key = {}
+    if source_files:
+        root_key = _root_key(root)
+        for raw_path, text in source_files.items():
+            try:
+                path = normalize_path(raw_path)
+            except (TypeError, ValueError, OSError):
+                continue
+            if path.suffix.lower() not in allowed:
+                continue
+            key = path_key(path)
+            if key in files_by_key:
+                overlay_by_key[key] = str(text)
+                continue
+            if not _is_under(key, root_key):
+                continue
+            files_by_key[key] = path
+            overlay_by_key[key] = str(text)
+
+    return tuple(
+        (
+            path,
+            rel_path(path, root),
+            overlay_by_key.get(path_key(path)),
+        )
+        for path in sorted(
+            files_by_key.values(),
+            key=lambda item: rel_path(item, root).lower(),
+        )
+    )
+
+
+def scan_text_file(path, relative_path, text, needle, case_sensitive):
+    """Проверить один уже прочитанный текст файла."""
+    compare_case = bool(case_sensitive)
+    needle_cmp = needle if compare_case else needle.casefold()
+    return _scan_text(
+        Path(path),
+        str(text or ""),
+        needle_cmp,
+        compare_case,
+        None,
+        None,
+        relative_path=relative_path,
+    )
+
+
 def search_text_files(
     root_dir,
     query,
@@ -121,51 +185,19 @@ def search_text_files(
             overlay_revision=overlay_revision,
         )
 
-    allowed = {
-        str(suffix).lower()
-        for suffix in (suffixes or TEXT_FILE_SUFFIXES)
-    }
     compare_case = bool(case_sensitive)
     needle_cmp = needle if compare_case else needle.casefold()
-
-    files_by_key = {
-        path_key(path): path
-        for path in scan_files(root, allowed)
-    }
-    overlay_by_key = {}
-    if source_files:
-        root_key = _root_key(root)
-        for raw_path, text in source_files.items():
-            try:
-                path = normalize_path(raw_path)
-            except (TypeError, ValueError, OSError):
-                continue
-            if path.suffix.lower() not in allowed:
-                continue
-            key = path_key(path)
-            if key in files_by_key:
-                overlay_by_key[key] = str(text)
-                continue
-            if not _is_under(key, root_key):
-                continue
-            files_by_key[key] = path
-            overlay_by_key[key] = str(text)
-
-    paths = sorted(
-        files_by_key.values(),
-        key=lambda path: rel_path(path, root).lower(),
-    )
-    total = len(paths)
+    targets = collect_text_search_targets(root, source_files, suffixes)
+    total = len(targets)
     found = []
     matched_files = 0
     matched_total = 0
     scanned = 0
 
-    for index, path in enumerate(paths, 1):
+    for index, (path, relative_path, overlay_text) in enumerate(targets, 1):
         _raise_if_cancelled(cancel_check)
 
-        key = path_key(path)
-        text = overlay_by_key.get(key)
+        text = overlay_text
         if text is None:
             try:
                 text = read_text_safe(path)
@@ -186,6 +218,7 @@ def search_text_files(
             compare_case,
             root,
             cancel_check,
+            relative_path=relative_path,
         )
         if match is not None:
             matched_files += 1
@@ -224,6 +257,7 @@ def _scan_text(
     case_sensitive: bool,
     root: Path,
     cancel_check,
+    relative_path=None,
 ) -> Optional[TextSearchMatch]:
     count = 0
     first_line = 0
@@ -243,7 +277,11 @@ def _scan_text(
         return None
     return TextSearchMatch(
         path=path,
-        relative_path=rel_path(path, root),
+        relative_path=(
+            relative_path
+            if relative_path is not None
+            else rel_path(path, root)
+        ),
         matches=count,
         first_line=first_line,
         snippet=snippet,
@@ -293,5 +331,7 @@ __all__ = [
     "TextSearchCancelled",
     "TextSearchMatch",
     "TextSearchResult",
+    "collect_text_search_targets",
+    "scan_text_file",
     "search_text_files",
 ]

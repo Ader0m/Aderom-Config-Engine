@@ -182,6 +182,14 @@ class PatchRoundTripVerifier:
     def verify_report(self, generated: GeneratedPatch) -> RoundTripReport:
         """Проверить и выдать доверенный отчёт с provenance."""
         verification = self.verify(generated)
+        return self.report_for(generated, verification)
+
+    def report_for(self, generated: GeneratedPatch, verification):
+        """Обернуть готовую проверку в доверенный отчёт этого verifier'а.
+
+        Нужен процессному worker'у: проверка считается в дочернем процессе,
+        а provenance-токен обязан остаться от родительского verifier'а.
+        """
         return RoundTripReport(
             verification=verification,
             plan_id=generated_fingerprint(generated),

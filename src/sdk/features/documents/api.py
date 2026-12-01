@@ -52,8 +52,19 @@ class DocumentApi(Protocol):
         не перечитывать исходный файл при создании первого черновика.
         """
 
-    def write_project_texts(self, files) -> bool:
-        """Атомарно записать несколько текстовых черновиков проекта."""
+    def write_project_texts_async(
+        self,
+        files: Sequence[tuple[Path, str]],
+        on_done=None,
+    ) -> bool:
+        """Атомарно записать несколько текстовых черновиков проекта.
+
+        Все черновики подготавливаются в UI-потоке (stage), запись
+        выполняется в worker. Если хотя бы один файл не записался, уже
+        записанные черновики откатываются к предыдущим снимкам.
+        ``on_done(ok, error)`` вызывается в UI-потоке. Повторный запуск
+        для того же набора файлов не создаёт дубль.
+        """
 
     def resolved_draft(self, tab_id: str) -> Optional[ResolvedDraftInfo]:
         """Текущий resolved-черновик проекта по id вкладки."""
@@ -75,6 +86,24 @@ class DocumentApi(Protocol):
 
         Возвращает ``False``, если строка/документ не найдены или
         изменение не удалось зафиксировать.
+        """
+
+    def apply_resolved_line_edit_async(
+        self,
+        tab_id: str,
+        action: str,
+        line_number: int,
+        text: str = "",
+        section: str = "",
+        on_done=None,
+    ) -> bool:
+        """Поставить точечную правку строки в фоновую очередь.
+
+        Подготовка нового текста и карты источников выполняется в
+        worker; в UI применяется готовый ``LineEditIntent``.
+        ``section`` позволяет не строить LTX-индекс только ради имени
+        секции. ``on_done(ok, error)`` вызывается в UI-потоке.
+        Возвращает ``False``, если очередь недоступна.
         """
 
     def apply_resolved_field_edit(

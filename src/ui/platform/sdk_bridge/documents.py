@@ -86,8 +86,11 @@ class DocumentApiAdapter:
             )
         )
 
-    def write_project_texts(self, files):
-        return self._platform.write_project_texts(files)
+    def write_project_texts_async(self, files, on_done=None):
+        return self._platform.write_project_texts_async(
+            files,
+            on_done=on_done,
+        )
 
     def resolved_draft(self, tab_id):
         return self._platform.resolved_draft(tab_id)
@@ -104,6 +107,25 @@ class DocumentApiAdapter:
             action,
             line_number,
             text,
+            owner=self._owner,
+        )
+
+    def apply_resolved_line_edit_async(
+        self,
+        tab_id,
+        action,
+        line_number,
+        text="",
+        section="",
+        on_done=None,
+    ):
+        return self._platform.apply_resolved_line_edit_async(
+            tab_id,
+            action,
+            line_number,
+            text,
+            section=section,
+            on_done=on_done,
             owner=self._owner,
         )
 

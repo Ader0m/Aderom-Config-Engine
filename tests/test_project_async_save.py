@@ -112,6 +112,57 @@ class AsyncProjectSaveTest(unittest.TestCase):
         self.assertEqual(draft.saved_text, "SECOND")
         self.assertFalse(draft.is_dirty)
 
+    def test_batch_writes_all_files_in_one_task(self):
+        second = self.source.with_name("ru2.xml")
+        done = []
+
+        self.assertTrue(
+            self.api.write_project_texts_async(
+                ((self.source, "A"), (second, "B")),
+                on_done=lambda ok, error: done.append((ok, error)),
+            )
+        )
+        self.assertEqual(len(self.tasks.jobs), 1)
+        self.tasks.complete_next()
+
+        self.assertEqual(done, [(True, None)])
+        self.assertFalse(
+            self.api.project.get_draft(self.source).is_dirty
+        )
+        self.assertFalse(
+            self.api.project.get_draft(second).is_dirty
+        )
+        self.assertEqual(
+            self.api.project.get_draft(self.source).current_text,
+            "A",
+        )
+        self.assertEqual(
+            self.api.project.get_draft(second).current_text,
+            "B",
+        )
+
+    def test_duplicate_batch_is_rejected_while_running(self):
+        done = []
+
+        self.assertTrue(
+            self.api.write_project_texts_async(
+                ((self.source, "A"),),
+                on_done=lambda ok, error: done.append((ok, error)),
+            )
+        )
+        self.assertFalse(
+            self.api.write_project_texts_async(
+                ((self.source, "B"),),
+                on_done=lambda ok, error: done.append((ok, error)),
+            )
+        )
+
+        self.assertEqual(len(self.tasks.jobs), 1)
+        self.assertEqual(done, [(False, "Файл уже сохраняется: ru.xml")])
+
+        self.tasks.complete_next()
+        self.assertEqual(done[-1], (True, None))
+
     def test_tab_busy_flag_is_forwarded_to_editor(self):
         self.api.set_editor_tab_busy("tab.item", True)
         self.assertIn("tab.item", self.api.window.editor.tab_busy)
@@ -179,6 +230,25 @@ class AsyncProjectSaveTaskServiceTest(unittest.TestCase):
         self.assertEqual(draft.current_text, "NEW")
         self.assertEqual(draft.saved_text, "NEW")
         self.assertFalse(draft.is_dirty)
+
+    def test_batch_save_really_runs_in_background(self):
+        second = self.source.with_name("ru2.xml")
+        done = []
+
+        self.assertTrue(
+            self.api.write_project_texts_async(
+                ((self.source, "A"), (second, "B")),
+                on_done=lambda ok, error: done.append((ok, error)),
+            )
+        )
+
+        self.assertTrue(self._wait_until(lambda: done))
+        self.assertEqual(done, [(True, None)])
+        for path, expected in ((self.source, "A"), (second, "B")):
+            draft = self.api.project.get_draft(path)
+            self.assertEqual(draft.current_text, expected)
+            self.assertEqual(draft.saved_text, expected)
+            self.assertFalse(draft.is_dirty)
 
 
 if __name__ == "__main__":

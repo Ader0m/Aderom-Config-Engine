@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import threading
 from dataclasses import replace
@@ -284,6 +285,13 @@ class ProjectControllerMixin:
                     tab_id,
                     revision,
                 ),
+                on_done=lambda done, _error: (
+                    self._apply_resolved_change_map(
+                        tab_id,
+                        revision,
+                        bool(done),
+                    )
+                ),
                 operation_key=(
                     "project.change_map:resolved:%s:%s:%s"
                     % (project.id, tab_id, revision)
@@ -296,6 +304,22 @@ class ProjectControllerMixin:
                 "Проект: не удалось запустить карту resolved %s: %s"
                 % (tab_id, exc)
             )
+
+    def _apply_resolved_change_map(self, tab_id, revision, ok):
+        """Показать маркеры, когда фоновая карта строк готова."""
+        if not ok or not self.project.is_active:
+            return
+        draft = self.project.get_resolved_draft(tab_id)
+        if draft is None or int(draft.revision) != int(revision):
+            return
+        editor = self._editor_widget()
+        if editor is None:
+            return
+        view = editor.get_tab(tab_id)
+        from ..editor import ResolvedView
+
+        if isinstance(view, ResolvedView):
+            view.set_change_ranges(draft.change_ranges)
 
     def write_project_text(self, path, text):
         """Сохранить новый текст файла в черновик активного проекта."""
@@ -524,74 +548,238 @@ class ProjectControllerMixin:
             error,
         )
 
-    def write_project_texts(self, files):
-        """Атомарно записать несколько черновиков проекта.
+    def write_project_texts_async(self, files, on_done=None):
+        """Атомарно записать несколько текстовых черновиков в фоне.
 
-        Сначала сохраняются все файлы. Если хотя бы один не записался,
-        уже сохранённые возвращаются к предыдущему состоянию.
+        В UI-потоке выполняется только подготовка черновиков
+        (``stage_text_draft``); JSON-файлы пишет worker. При ошибке
+        записи подготовленные черновики откатываются к снимкам. Если
+        проект изменился во время записи, результат отклоняется.
         """
         if not self.project.is_active:
-            self.set_status(
-                "Создайте проект, чтобы создавать файлы",
-                7000,
-            )
+            message = "Создайте проект, чтобы создавать файлы"
+            self.set_status(message, 7000)
+            if on_done is not None:
+                on_done(False, message)
             return False
 
-        staged = []
+        by_key = {}
         for path, text in files:
             path = Path(path)
-            draft = self.project.get_draft(path)
-            staged.append(
-                (
-                    path,
-                    replace(draft) if draft is not None else None,
-                )
+            by_key[self.project.path_key(path)] = (
+                path,
+                str(text or ""),
             )
-
-        try:
-            for path, text in files:
-                path = Path(path)
-                self.project.save_draft(
-                    path,
-                    text,
-                    defer_change_map=True,
-                )
-        except ProjectError as exc:
-            for path, snapshot in staged:
-                try:
-                    if snapshot is not None:
-                        self.project.restore_draft(snapshot)
-                    else:
-                        self.project.remove_draft(path)
-                except Exception:
-                    self.log(
-                        "Проект: не удалось откатить %s" % path
-                    )
-            self.show_error(
-                "Не удалось записать файлы проекта:\n%s\n"
-                "Изменения отменены." % exc
-            )
+        normalized = list(by_key.values())
+        if not normalized:
+            message = "Нет файлов для записи"
+            self.set_status(message, 5000)
+            if on_done is not None:
+                on_done(False, message)
             return False
 
-        for path, _text in files:
-            self._schedule_change_map(path)
+        keys = tuple(by_key)
+        for key, (path, _text) in by_key.items():
+            if (
+                key in self._text_batch_active
+                or key in self._text_save_jobs
+                or key in self._text_save_pending
+            ):
+                message = "Файл уже сохраняется: %s" % path.name
+                self.set_status(message, 5000)
+                if on_done is not None:
+                    on_done(False, message)
+                return False
+
+        staged = []
+        try:
+            for path, text in normalized:
+                draft = self.project.get_draft(path)
+                snapshot = replace(draft) if draft is not None else None
+                target, payload, revision, saved_at = (
+                    self.project.stage_text_draft(path, text)
+                )
+                staged.append(
+                    {
+                        "path": path,
+                        "text": text,
+                        "snapshot": snapshot,
+                        "target": target,
+                        "payload": payload,
+                        "revision": revision,
+                        "saved_at": saved_at,
+                    }
+                )
+        except Exception as exc:
+            rollback_errors = self._rollback_text_batch(staged)
+            message = str(exc)
+            if rollback_errors:
+                message += "\nОткат: " + "; ".join(rollback_errors)
+            self.log("Проект: не удалось подготовить файлы: %s" % message)
+            if on_done is not None:
+                on_done(False, message)
+            return False
+
+        digest = hashlib.sha1(
+            "|".join(sorted(keys)).encode("utf-8", "replace")
+        ).hexdigest()[:16]
+        title = (
+            "Сохранение текста: %s" % normalized[0][0].name
+            if len(normalized) == 1
+            else "Сохранение файлов проекта: %d" % len(normalized)
+        )
+        job = {
+            "files": tuple(normalized),
+            "keys": keys,
+            "staged": staged,
+            "project": self.project.active,
+            "on_done": on_done,
+        }
+        self._text_batch_active.update(keys)
+        self._update_project_status()
+
+        def work(_log):
+            try:
+                for item in staged:
+                    if not self.project.write_staged_draft(
+                        item["path"],
+                        item["target"],
+                        item["payload"],
+                        item["revision"],
+                    ):
+                        raise ProjectError(
+                            "Черновик изменён во время сохранения: %s"
+                            % item["path"].name
+                        )
+            except Exception:
+                job["rollback_errors"] = self._rollback_text_batch(
+                    staged
+                )
+                raise
+            return True
+
+        def finish(_result, error):
+            self._finish_text_batch(job, error)
+
+        if self.tasks is None:
+            try:
+                work(None)
+            except Exception as exc:
+                finish(None, exc)
+            else:
+                finish(True, None)
+            return True
 
         try:
-            self._invalidate_paths([path for path, _ in files])
+            self.tasks.run(
+                work,
+                on_done=finish,
+                operation_key="project.text-batch:%s" % digest,
+                title=title,
+                owner=PLATFORM_OWNER,
+            )
         except Exception as exc:
-            self.log("Проект: не удалось сбросить кэш резолва: %s" % exc)
+            self._text_batch_active.difference_update(keys)
+            rollback_errors = self._rollback_text_batch(staged)
+            message = str(exc)
+            if rollback_errors:
+                message += "\nОткат: " + "; ".join(rollback_errors)
+            self._update_project_status()
+            self.log(
+                "Проект: не удалось запустить сохранение файлов: %s"
+                % message
+            )
+            if on_done is not None:
+                on_done(False, message)
+            return False
+        return True
 
-        if self.window is not None:
-            editor = getattr(self.window, "editor", None)
-            if editor is not None:
-                for path, text in files:
-                    try:
-                        editor.mark_clean(path, text)
-                    except Exception:
-                        pass
+    def _rollback_text_batch(self, staged):
+        """Вернуть черновики к снимкам; вызывается вне UI-цикла."""
+        errors = []
+        for item in reversed(staged):
+            path = item["path"]
+            try:
+                if item["snapshot"] is not None:
+                    self.project.restore_draft(item["snapshot"])
+                else:
+                    self.project.remove_draft(path)
+            except Exception as exc:
+                errors.append("%s: %s" % (path, exc))
+        return errors
+
+    def _finish_text_batch(self, job, error):
+        keys = job["keys"]
+        self._text_batch_active.difference_update(keys)
+        staged = job["staged"]
+        message = None
+        ok = False
+
+        if error is None:
+            if not self.project.is_active:
+                message = "Проект закрыт во время сохранения"
+            elif self.project.active is not job.get("project"):
+                message = "Во время сохранения открыт другой проект"
+            else:
+                ok = True
+                for item in staged:
+                    if not self.project.mark_draft_saved(
+                        item["path"],
+                        item["revision"],
+                        item["saved_at"],
+                    ):
+                        ok = False
+                        message = (
+                            "Черновик изменён во время сохранения: %s"
+                            % item["path"].name
+                        )
+                        break
+        else:
+            message = str(error)
+            rollback_errors = job.get("rollback_errors") or []
+            if rollback_errors:
+                message += "\nОткат: " + "; ".join(rollback_errors)
+
+        if ok:
+            for path, _text in job["files"]:
+                self._schedule_change_map(path)
+            try:
+                self._invalidate_paths(
+                    [path for path, _text in job["files"]],
+                )
+            except Exception as exc:
+                self.log(
+                    "Проект: не удалось сбросить кэш резолва: %s" % exc
+                )
+            if self.window is not None:
+                editor = getattr(self.window, "editor", None)
+                if editor is not None:
+                    for path, text in job["files"]:
+                        try:
+                            editor.mark_clean(path, text)
+                        except Exception:
+                            pass
+            self.log(
+                "Проект: сохранены файлы: %s"
+                % ", ".join(path.name for path, _ in job["files"])
+            )
+        elif message:
+            self.log("Проект: ошибка сохранения файлов: %s" % message)
+
+        callback = job.get("on_done")
+        if callback is not None:
+            try:
+                callback(ok, message)
+            except Exception:
+                logger.exception(
+                    "Ошибка обработчика фонового сохранения файлов"
+                )
 
         self._update_project_status()
-        return True
+        self._resume_patch_preview_after_save(
+            job.get("project"),
+            error,
+        )
 
     def register_project_asset_type(self, asset_type, owner=None):
         """Зарегистрировать тип двоичного ресурса от имени модуля."""
@@ -874,9 +1062,12 @@ class ProjectControllerMixin:
                     if draft is not None:
                         saved_texts[event.path] = draft.current_text
                 elif event.kind == "resolved":
-                    self.window.editor.mark_tab_clean(event.key)
                     document = self._resolved_documents.get(str(event.key))
                     if document is not None:
+                        self.window.editor.mark_tab_clean(
+                            event.key,
+                            document.current_text,
+                        )
                         document.mark_saved()
                         view = self.window.editor.get_tab(document.tab_id)
                         if view is not None and hasattr(
@@ -884,6 +1075,8 @@ class ProjectControllerMixin:
                             "set_dirty_state",
                         ):
                             view.set_dirty_state(False)
+                    else:
+                        self.window.editor.mark_tab_clean(event.key)
             if saved_texts:
                 self.window.editor.mark_clean_many(
                     saved_texts,
@@ -2218,9 +2411,12 @@ class ProjectControllerMixin:
                 elif event.kind == "resolved":
                     if not self._resolved_saved_current(event):
                         continue
-                    self.window.editor.mark_tab_clean(event.key)
                     document = self._resolved_documents.get(str(event.key))
                     if document is not None:
+                        self.window.editor.mark_tab_clean(
+                            event.key,
+                            document.current_text,
+                        )
                         document.mark_saved()
                         view = self.window.editor.get_tab(document.tab_id)
                         if view is not None and hasattr(
@@ -2230,6 +2426,8 @@ class ProjectControllerMixin:
                             # Документ — источник истины; view не должен
                             # заново копировать многомегабайтный текст.
                             view.set_dirty_state(False)
+                    else:
+                        self.window.editor.mark_tab_clean(event.key)
             if saved_texts:
                 self.window.editor.mark_clean_many(
                     saved_texts,
@@ -2713,9 +2911,24 @@ class ProjectControllerMixin:
     ):
         """Полный round-trip в фоне; результат прикладывается к элементам."""
         verifier = self.services.patch.patch_roundtrip
+        resolver_script = None
+        adapter = getattr(verifier, "adapter", None)
+        if adapter is None:
+            resolver = getattr(verifier, "resolver_service", None)
+            if resolver is not None:
+                adapter = resolver.get_adapter()
+        if adapter is not None:
+            resolver_script = adapter.resolver_script
+        process_executor = getattr(self, "process_executor", None)
 
         def work(log):
-            reports = verify_preview_roundtrip(preview, verifier, log)
+            reports = verify_preview_roundtrip(
+                preview,
+                verifier,
+                log,
+                process_executor=process_executor,
+                resolver_script=resolver_script,
+            )
             updated = apply_roundtrip_reports(preview, reports)
             # Плоская проекция для UI строится здесь, в фоне.
             return reports, updated, updated.view

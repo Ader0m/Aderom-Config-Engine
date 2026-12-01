@@ -106,6 +106,20 @@ class _Platform:
     def resolved_document_title(self, tab_id):
         return "[Res]system.ltx"
 
+    def apply_resolved_line_edit_async(
+        self,
+        tab_id,
+        action,
+        line_number,
+        text="",
+        section="",
+        on_done=None,
+        owner=None,
+    ):
+        if on_done is not None:
+            on_done(True, None)
+        return True
+
     def apply_resolved_field_edit_async(
         self,
         tab_id,

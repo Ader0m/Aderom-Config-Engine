@@ -41,6 +41,7 @@ class CoreComposition:
         xml_resolve_service=None,
         cache_service=None,
         snapshot_service=None,
+        process_budget=None,
     ):
         self.cache_service = cache_service
         self.snapshot_service = snapshot_service
@@ -69,6 +70,7 @@ class CoreComposition:
             resolver_service,
             xml_resolve_service,
             cache_service=cache_service,
+            budget=process_budget,
         )
         self.graph = GraphServices(
             graph_builder,

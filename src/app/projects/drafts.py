@@ -18,6 +18,7 @@ import json
 import logging
 import sys
 import threading
+import time
 import zlib
 from array import array
 from pathlib import Path
@@ -144,7 +145,11 @@ def _serialize_line_sources(line_sources) -> dict:
     record_index = {}
     ids = array("I")
 
-    for source in line_sources or ():
+    for position, source in enumerate(line_sources or ()):
+        if position % 8192 == 0:
+            # Карта на миллион строк не должна надолго занимать GIL:
+            # иначе watchdog и UI-события ждут окончания прохода.
+            time.sleep(0)
         if source is None:
             ids.append(0)
             continue
@@ -165,6 +170,83 @@ def _serialize_line_sources(line_sources) -> dict:
     return {
         "version": LINE_SOURCE_IDS_VERSION,
         "sources": records,
+        "ids": base64.b64encode(packed).decode("ascii"),
+    }
+
+
+def update_line_sources_payload(
+    payload,
+    old_sources,
+    new_sources,
+    action,
+    index,
+) -> Optional[dict]:
+    """Обновить готовую карту при вставке/удалении одной строки.
+
+    Возвращает ``None``, если карта другого формата или изменение не
+    является одиночной вставкой/удалением. Полная пересборка тогда
+    остаётся страховочным путём.
+    """
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("version") != LINE_SOURCE_IDS_VERSION:
+        return None
+    try:
+        ids = array("I")
+        ids.frombytes(
+            zlib.decompress(
+                base64.b64decode(payload.get("ids") or "")
+            )
+        )
+    except Exception:
+        return None
+
+    old_sources = tuple(old_sources or ())
+    new_sources = tuple(new_sources or ())
+    if len(ids) != len(old_sources):
+        return None
+
+    try:
+        index = int(index)
+    except (TypeError, ValueError):
+        return None
+
+    sources = list(payload.get("sources") or ())
+    if action == "insert":
+        if len(new_sources) != len(old_sources) + 1:
+            return None
+        if index < 0 or index >= len(new_sources):
+            return None
+        source = new_sources[index]
+        if source is None:
+            source_id = 0
+        else:
+            record = _line_source_record(source)
+            key = _line_source_key(record)
+            source_id = 0
+            for record_index, existing in enumerate(sources, 1):
+                if _line_source_key(existing) == key:
+                    source_id = record_index
+                    break
+            if source_id == 0:
+                sources.append(record)
+                source_id = len(sources)
+        ids.insert(index, source_id)
+    elif action == "delete":
+        if len(new_sources) != len(old_sources) - 1:
+            return None
+        if index < 0 or index >= len(ids):
+            return None
+        del ids[index]
+    else:
+        return None
+
+    if sys.byteorder != "little":
+        ids.byteswap()
+    packed = zlib.compress(ids.tobytes(), 1)
+    return {
+        "version": LINE_SOURCE_IDS_VERSION,
+        "sources": sources,
         "ids": base64.b64encode(packed).decode("ascii"),
     }
 
@@ -475,6 +557,7 @@ class DraftStore:
         saved_at=None,
         change_ranges=None,
         revision=None,
+        line_sources_payload=None,
     ) -> Dict[str, object]:
         current = str(draft.current_text or "")
         original = str(draft.original_text or "")
@@ -489,6 +572,10 @@ class DraftStore:
             if change_ranges is None
             else change_ranges
         )
+        if line_sources_payload is None:
+            line_sources_payload = _serialize_line_sources(
+                draft.line_sources
+            )
 
         data = {
             "version": RESOLVED_DRAFT_VERSION,
@@ -496,7 +583,7 @@ class DraftStore:
             "root_path": str(draft.root_path),
             "title": draft.title,
             "current_text": _pack_text(current),
-            "line_sources": _serialize_line_sources(draft.line_sources),
+            "line_sources": line_sources_payload,
             "revision": effective_revision,
             "updated_at": draft.updated_at,
             "saved_at": (
@@ -506,7 +593,21 @@ class DraftStore:
         # Обычный случай после автосохранения: original == current.
         # Не храним вторую копию; при чтении восстановим её.
         if original != current:
-            data["original_text"] = _pack_text(original)
+            packed_original = getattr(
+                draft,
+                "_packed_original",
+                None,
+            )
+            packed_ref = getattr(
+                draft,
+                "_packed_original_ref",
+                None,
+            )
+            if packed_original is None or packed_ref is not original:
+                packed_original = _pack_text(original)
+                setattr(draft, "_packed_original", packed_original)
+                setattr(draft, "_packed_original_ref", original)
+            data["original_text"] = packed_original
         if saved != current:
             data["saved_text"] = _pack_text(saved)
         return cls.apply_change_map(
@@ -561,16 +662,16 @@ class DraftStore:
                     original_text,
                 )
             revision = int(data.get("revision") or 0)
-            return ProjectResolvedDraft(
+            raw_sources = data.get("line_sources")
+            line_sources = _deserialize_line_sources(raw_sources)
+            draft = ProjectResolvedDraft(
                 root_path=Path(data["root_path"]),
                 title=str(data.get("title") or ""),
                 original_text=original_text,
                 current_text=current_text,
                 saved_text=saved_text,
                 tab_id=str(data.get("tab_id") or ""),
-                line_sources=_deserialize_line_sources(
-                    data.get("line_sources")
-                ),
+                line_sources=line_sources,
                 revision=revision,
                 updated_at=float(data.get("updated_at") or 0.0),
                 saved_at=float(data.get("saved_at") or 0.0),
@@ -579,6 +680,26 @@ class DraftStore:
                     revision,
                 ),
             )
+            if isinstance(raw_sources, dict):
+                # Компактная карта уже есть в файле: не сериализуем
+                # миллион источников заново при первом автосохранении.
+                # Кэш валиден только при точном совпадении числа строк.
+                expected = current_text.count("\n") + 1
+                if (
+                    raw_sources.get("version") == LINE_SOURCE_IDS_VERSION
+                    and len(line_sources) == expected
+                ):
+                    setattr(
+                        draft,
+                        "_line_sources_payload",
+                        raw_sources,
+                    )
+                    setattr(
+                        draft,
+                        "_line_sources_ref",
+                        line_sources,
+                    )
+            return draft
         except Exception as exc:
             log.warning(
                 "Проект: не удалось прочитать resolved-черновик %s: %s",

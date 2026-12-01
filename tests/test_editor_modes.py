@@ -165,6 +165,34 @@ class EditorModeTest(unittest.TestCase):
         self.assertLessEqual(center, slider.bottom())
         editor.hide()
 
+    def test_set_change_ranges_does_not_copy_full_text(self):
+        editor = CodeEditor()
+        self.addCleanup(editor.deleteLater)
+        editor.show_text("one\ntwo\nthree\n", "a.ltx", readonly=True)
+        with patch.object(
+            editor,
+            "text",
+            side_effect=AssertionError("full text must not be copied"),
+        ):
+            editor.set_change_ranges(((1, 2),))
+        self.assertTrue(self._has_change_marker(editor.editor, 1))
+
+    def test_resolved_set_change_ranges_does_not_copy_full_text(self):
+        view = ResolvedView()
+        self.addCleanup(view.deleteLater)
+        view.set_content(
+            "one\ntwo\nthree\n",
+            [None, None, None, None],
+            "a.ltx",
+        )
+        with patch.object(
+            view,
+            "text",
+            side_effect=AssertionError("full text must not be copied"),
+        ):
+            view.set_change_ranges(((1, 2),))
+        self.assertTrue(self._has_change_marker(view.editor, 1))
+
     def test_resolved_view_marks_draft_changes_after_save(self):
         view = ResolvedView()
         self.addCleanup(view.deleteLater)

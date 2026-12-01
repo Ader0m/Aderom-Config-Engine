@@ -49,7 +49,7 @@ def normalize_operation_key(owner, key):
     return "%s:%s" % (owner, key)
 
 STATE_LABELS = {
-    QUEUED: "в очереди",
+    QUEUED: "ожидает",
     RUNNING: "выполняется",
     DONE: "готово",
     FAILED: "ошибка",

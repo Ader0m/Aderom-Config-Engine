@@ -93,6 +93,26 @@ class _Documents:
             on_done(ok, None if ok else "write failed")
         return ok
 
+    def apply_resolved_line_edit_async(
+        self,
+        tab_id,
+        action,
+        line_number,
+        text="",
+        section="",
+        on_done=None,
+    ):
+        key, _sep, value = str(text).partition(" = ")
+        self.field_edits.append((tab_id, section, key, value))
+        if on_done is not None:
+            on_done(True, None)
+        return True
+
+    def apply_resolved_line_edit(self, tab_id, action, line_number, text=""):
+        key, _sep, value = str(text).partition(" = ")
+        self.field_edits.append((tab_id, "", key, value))
+        return True
+
     def apply_resolved_field_edit_async(
         self,
         tab_id,

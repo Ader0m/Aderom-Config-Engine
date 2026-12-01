@@ -31,6 +31,7 @@ from core.patching.ltx.document import (
     parse_ltx_document,
     parse_value,
 )
+from core.patching.ltx.formatting import format_ltx_indentation
 from core.patching.ltx.generator import DltxGenerator, PatchGenerationError
 from core.patching.ltx.source import (
     apply_replacements,
@@ -504,6 +505,7 @@ class LtxOverrideService:
             # количество строк; вставка сдвигает все отмеченные строки
             # ниже неё, поэтому карту ведём в одной координате.
             changed_lines = set(line_map)
+            raw_text: Optional[str] = None
 
             if line_map or inserts:
                 text, encoding = apply_replacements(winner, line_map)
@@ -540,6 +542,12 @@ class LtxOverrideService:
                         )
                     )
                     continue
+                # Проверка ниже сравнивает исходную копию без
+                # переформатирования. Патчу отдаём уже выровненный текст:
+                # меняются только ведущие пробелы ключей, число строк и
+                # карта changed_lines остаются прежними.
+                raw_text = text
+                text = format_ltx_indentation(text)
             else:
                 _original, encoding = read_ltx(winner)
                 text = edited_text
@@ -588,7 +596,7 @@ class LtxOverrideService:
                         ok = False
                         break
                 if ok:
-                    ok = expected == text
+                    ok = expected == raw_text
             else:
                 ok = True
             checks.append(

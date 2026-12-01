@@ -18,7 +18,10 @@ from app.documents import (
     ReplaceTextIntent,
     ResetIntent,
     UndoIntent,
+    FIELD_EDIT_PROCESS_MIN_CHARS,
     prepare_field_edit,
+    prepare_field_edit_job,
+    prepare_line_edit,
 )
 from app.projects import ProjectError
 from PyQt5.QtCore import QTimer
@@ -431,7 +434,16 @@ class ResolvedDocumentMixin:
         draft = self.project.get_resolved_draft(tab_id)
         if draft is None:
             return None
-        return draft.change_ranges
+        ranges = draft.change_ranges
+        if (
+            not ranges
+            and str(draft.original_text or "")
+            != str(draft.current_text or "")
+        ):
+            # Карта могла не посчитаться линейным diff на большом тексте.
+            # Фоновая задача пересчитает её семантически и обновит вид.
+            self._schedule_resolved_change_map(tab_id)
+        return ranges
 
     @staticmethod
     def _reload_resolved_view(
@@ -477,6 +489,7 @@ class ResolvedDocumentMixin:
                 document.original_text,
                 document.current_text,
                 line_sources=document.line_sources,
+                sources_edit=document.take_sources_edit(),
             )
         except ProjectError as exc:
             self.log(
@@ -521,10 +534,10 @@ class ResolvedDocumentMixin:
 
         if self.window is not None:
             try:
-                self.window.editor.mark_tab_clean(document.tab_id)
-                view = self.window.editor.get_tab(document.tab_id)
-                if view is not None and hasattr(view, "mark_clean"):
-                    view.mark_clean(document.current_text)
+                self.window.editor.mark_tab_clean(
+                    document.tab_id,
+                    document.current_text,
+                )
             except Exception as exc:
                 self.log("Проект: не удалось обновить вкладку: %s" % exc)
 
@@ -691,6 +704,35 @@ class ResolvedDocumentMixin:
         return ok
 
     # -------------------------------------------------- фоновые правки полей
+    def apply_resolved_line_edit_async(
+        self,
+        tab_id,
+        action,
+        line_number,
+        text="",
+        section="",
+        on_done=None,
+        owner=None,
+    ):
+        """Поставить правку строки в фоновую очередь.
+
+        Worker готовит новый текст и источники; UI применяет готовый
+        ``LineEditIntent`` с проверкой ревизии. Если ``section`` задана,
+        полный LTX-индекс для её поиска не строится.
+        """
+        return self._enqueue_resolved_edit(
+            tab_id,
+            {
+                "kind": "line",
+                "action": str(action or ""),
+                "line_number": int(line_number),
+                "text": str(text or ""),
+                "section": str(section or ""),
+            },
+            on_done,
+            owner=owner,
+        )
+
     def apply_resolved_field_edit_async(
         self,
         tab_id,
@@ -792,26 +834,83 @@ class ResolvedDocumentMixin:
             self._apply_resolved_edit_sync(document, job)
             return
 
-        if job.get("kind") == "rename":
+        if job.get("kind") == "line":
+            action = job.get("action", "")
+            line_number = int(job.get("line_number", 0))
+            body = job.get("text", "")
             section = job.get("section", "")
-            key = job.get("new_key", "")
-            old_key = job.get("old_key", "")
-        else:
-            section = job.get("section", "")
-            key = job.get("key", "")
-            old_key = None
-        value = job.get("value", "")
 
-        def work(_log):
-            return prepare_field_edit(
-                text,
-                sources,
-                section,
-                key,
-                value,
-                old_key=old_key,
-                parsed=parsed,
+            def work(_log):
+                return prepare_line_edit(
+                    text,
+                    sources,
+                    action,
+                    line_number,
+                    body,
+                    parsed=parsed,
+                    section=section,
+                )
+
+            operation_key = (
+                "platform.documents.line-edit:%s:%d"
+                % (tab_id, line_number)
             )
+            title = "Правка строки: %s" % (document.title or tab_id)
+        else:
+            if job.get("kind") == "rename":
+                section = job.get("section", "")
+                key = job.get("new_key", "")
+                old_key = job.get("old_key", "")
+            else:
+                section = job.get("section", "")
+                key = job.get("key", "")
+                old_key = None
+            value = job.get("value", "")
+
+            def work(_log):
+                executor = getattr(self, "process_executor", None)
+                wanted_key = old_key if old_key is not None else key
+                needs_parse = parsed is None or old_key is not None
+                if parsed is not None and not needs_parse:
+                    needs_parse = parsed.field_line(
+                        section,
+                        wanted_key,
+                    ) <= 0
+                if (
+                    executor is not None
+                    and needs_parse
+                    and len(text) >= FIELD_EDIT_PROCESS_MIN_CHARS
+                ):
+                    payload = (
+                        text,
+                        sources,
+                        section,
+                        key,
+                        value,
+                        old_key,
+                        parsed,
+                    )
+                    return executor.map(
+                        prepare_field_edit_job,
+                        [payload],
+                        chunksize=1,
+                        label="Правка документа",
+                    )[0]
+                return prepare_field_edit(
+                    text,
+                    sources,
+                    section,
+                    key,
+                    value,
+                    old_key=old_key,
+                    parsed=parsed,
+                )
+
+            operation_key = "platform.documents.edit:%s:%s" % (
+                tab_id,
+                section.lower(),
+            )
+            title = "Правка документа: %s" % (document.title or tab_id)
 
         def done(prepared, error):
             self._on_resolved_edit_prepared(
@@ -827,11 +926,8 @@ class ResolvedDocumentMixin:
             run(
                 work,
                 on_done=done,
-                operation_key="platform.documents.edit:%s:%s" % (
-                    tab_id,
-                    section.lower(),
-                ),
-                title="Правка документа: %s" % (document.title or tab_id),
+                operation_key=operation_key,
+                title=title,
                 owner=PLATFORM_OWNER,
             )
         except Exception as exc:
@@ -839,7 +935,15 @@ class ResolvedDocumentMixin:
 
     def _apply_resolved_edit_sync(self, document, job):
         tab_id = document.tab_id
-        if job.get("kind") == "rename":
+        if job.get("kind") == "line":
+            ok = document.apply(
+                LineEditIntent(
+                    job.get("action", ""),
+                    int(job.get("line_number", 0)),
+                    job.get("text", ""),
+                )
+            )
+        elif job.get("kind") == "rename":
             ok = document.apply(
                 RenameFieldIntent(
                     job.get("section", ""),

@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
+import time
 from pathlib import Path
 
 from sdk import (
@@ -35,7 +37,9 @@ from sdk.features.documents import engine_source_text, parse_engine_text
 from sdk.contracts.events import Events
 
 from PyQt5.QtCore import (
+    QAbstractListModel,
     QMimeData,
+    QModelIndex,
     QPersistentModelIndex,
     QPoint,
     QRectF,
@@ -57,8 +61,6 @@ from PyQt5.QtGui import (
     QPalette,
     QPen,
     QPixmap,
-    QStandardItem,
-    QStandardItemModel,
     QTextCharFormat,
     QTextCursor,
 )
@@ -225,7 +227,21 @@ class ItemFilterProxy(QSortFilterProxyModel):
         self.invalidateFilter()
 
     def filterAcceptsRow(self, row, parent):
-        index = self.sourceModel().index(row, 0, parent)
+        if not self._needle and self._kinds is None:
+            return True
+
+        model = self.sourceModel()
+        if isinstance(model, ItemListModel):
+            item = model.row_at(row)
+            if item is None:
+                return False
+            if self._needle and self._needle not in item.search_text:
+                return False
+            if self._kinds is not None and item.kind not in self._kinds:
+                return False
+            return True
+
+        index = model.index(row, 0, parent)
         if not index.isValid():
             return False
 
@@ -240,6 +256,224 @@ class ItemFilterProxy(QSortFilterProxyModel):
                 return False
 
         return True
+
+
+class _ItemRow:
+    """Готовая строка каталога без Qt-объектов.
+
+    Строки собирает фоновая задача; UI-поток только отдаёт их модели.
+    ``icon`` создаётся лениво при первом обращении видимой строки.
+    """
+
+    __slots__ = (
+        "entry",
+        "label",
+        "tooltip",
+        "search_text",
+        "kind",
+        "icon",
+    )
+
+    def __init__(self, entry, label, tooltip, search_text, kind):
+        self.entry = entry
+        self.label = label
+        self.tooltip = tooltip
+        self.search_text = search_text
+        self.kind = kind
+        self.icon = None
+
+
+def _item_label(entry):
+    """Короткая сводка полей прямо в списке предметов."""
+    parts = []
+    kind = entry.field("kind")
+    weight = entry.field("inv_weight")
+    cost = entry.field("cost")
+    if kind:
+        parts.append(str(kind))
+    if weight:
+        parts.append("вес %s" % weight)
+    if cost:
+        parts.append("цена %s" % cost)
+
+    if not parts:
+        return entry.section
+    return "%s\n%s" % (entry.section, " • ".join(parts))
+
+
+def _entry_tooltip(entry):
+    parts = [entry.section]
+    if entry.name_text:
+        parts.append(entry.name_text)
+    icon_texture = entry.field("icons_texture") or entry.icon_texture
+    parts.append("icons_texture: %s" % icon_texture)
+    parts.append(
+        "inv_grid: x=%d, y=%d, %d×%d"
+        % (
+            entry.icon_x,
+            entry.icon_y,
+            entry.icon_width,
+            entry.icon_height,
+        )
+    )
+    if entry.icon_path is None:
+        parts.append("Текстура не найдена")
+    else:
+        parts.append(str(entry.icon_path))
+    return "\n".join(parts)
+
+
+def _search_text(entry):
+    """Строка для прокси-фильтра: секция и основные поля."""
+    return " ".join(
+        [
+            entry.section,
+            entry.field("kind") or "",
+            entry.field("inv_name") or "",
+            entry.field("description") or "",
+            entry.field("$spawn") or "",
+            getattr(entry, "name_text", "") or "",
+            getattr(entry, "description_text", "") or "",
+        ]
+    ).lower()
+
+
+def build_item_rows(entries):
+    """Собрать строки каталога в фоне, без создания Qt-объектов."""
+    rows = []
+    for entry in sorted(entries, key=lambda item: item.section.lower()):
+        rows.append(
+            _ItemRow(
+                entry=entry,
+                label=_item_label(entry),
+                tooltip=_entry_tooltip(entry),
+                search_text=_search_text(entry),
+                kind=(entry.field("kind") or "").strip(),
+            )
+        )
+    return rows
+
+
+class ItemListModel(QAbstractListModel):
+    """Лёгкая модель каталога: O(1) на применение готовых строк.
+
+    В отличие от ``QStandardItemModel`` не создаёт по объекту на каждый
+    предмет. Иконка строится только для видимой строки.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._rows = []
+        self._row_by_section = {}
+        self._icon_provider = None
+
+    def set_icon_provider(self, provider):
+        self._icon_provider = provider
+
+    def rowCount(self, parent=QModelIndex()):
+        if parent.isValid():
+            return 0
+        return len(self._rows)
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid():
+            return None
+        row_index = index.row()
+        if row_index < 0 or row_index >= len(self._rows):
+            return None
+        row = self._rows[row_index]
+
+        if role == Qt.DisplayRole:
+            return row.label
+        if role == Qt.ToolTipRole:
+            return row.tooltip
+        if role == ENTRY_ROLE:
+            return row.entry
+        if role == SEARCH_ROLE:
+            return row.search_text
+        if role == KIND_ROLE:
+            return row.kind
+        if role == Qt.DecorationRole:
+            if row.icon is None:
+                if self._icon_provider is None:
+                    return None
+                row.icon = self._icon_provider(row.entry.section)
+            return row.icon
+        return None
+
+    def set_rows(self, rows):
+        self.beginResetModel()
+        self._rows = list(rows or ())
+        self._row_by_section = {
+            str(row.entry.section).lower(): index
+            for index, row in enumerate(self._rows)
+        }
+        self.endResetModel()
+
+    def index_of(self, section):
+        return self._row_by_section.get(str(section or "").lower(), -1)
+
+    def entry_at(self, row_index):
+        if row_index < 0 or row_index >= len(self._rows):
+            return None
+        return self._rows[row_index].entry
+
+    def row_at(self, row_index):
+        if row_index < 0 or row_index >= len(self._rows):
+            return None
+        return self._rows[row_index]
+
+    def update_entry(self, section, entry):
+        row_index = self.index_of(section)
+        if row_index < 0:
+            return False
+        row = self._rows[row_index]
+        old_section = str(row.entry.section)
+        row.entry = entry
+        row.label = _item_label(entry)
+        row.tooltip = _entry_tooltip(entry)
+        row.search_text = _search_text(entry)
+        row.kind = (entry.field("kind") or "").strip()
+        row.icon = None
+        if old_section.lower() != str(entry.section).lower():
+            self._row_by_section.pop(old_section.lower(), None)
+            self._row_by_section[str(entry.section).lower()] = row_index
+        model_index = self.index(row_index, 0)
+        self.dataChanged.emit(model_index, model_index)
+        return True
+
+    def append_entry(self, entry):
+        row_index = len(self._rows)
+        self.beginInsertRows(QModelIndex(), row_index, row_index)
+        self._rows.append(
+            _ItemRow(
+                entry=entry,
+                label=_item_label(entry),
+                tooltip=_entry_tooltip(entry),
+                search_text=_search_text(entry),
+                kind=(entry.field("kind") or "").strip(),
+            )
+        )
+        self._row_by_section[str(entry.section).lower()] = row_index
+        self.endInsertRows()
+        return True
+
+    def remove_section(self, section):
+        row_index = self.index_of(section)
+        if row_index < 0:
+            return False
+        self.beginRemoveRows(QModelIndex(), row_index, row_index)
+        self._rows.pop(row_index)
+        self._row_by_section = {
+            str(row.entry.section).lower(): index
+            for index, row in enumerate(self._rows)
+        }
+        self.endRemoveRows()
+        return True
+
+    def clear_icons(self):
+        for row in self._rows:
+            row.icon = None
 
 
 def _image_from_region(region) -> QImage | None:
@@ -457,6 +691,8 @@ class ItemViewerFeature:
         self._request_seq = 0
         self._catalog = None
         self._images = {}
+        # Цвета ``%c[name]`` читаются в фоне вместе с каталогом.
+        self._colors = {}
         # Каталог пересобирается лениво: после инвалидации system.ltx
         # окно остаётся живым, а данные обновляются при повторном
         # открытии или по кнопке «Обновить».
@@ -480,7 +716,12 @@ class ItemViewerFeature:
 
         # Фоновые сохранения текста: не более одной задачи на файл.
         self._text_save_jobs = {}
+        self._text_plan_inflight = set()
         self._text_save_seq = 0
+        # Недавние XML-сохранения этого окна. Их текст уже применён к
+        # карточке точечно; PROJECT_SAVED не должен помечать весь
+        # каталог устаревшим только из-за перевода.
+        self._own_text_paths = {}
         self._disposed = False
 
         # Очередь правок полей карточки. Пользователь может менять
@@ -496,6 +737,11 @@ class ItemViewerFeature:
         self._entry_refresh_seq = 0
         self._entry_refresh_tokens = {}
         self._entry_refresh_inflight = set()
+        # Блоки секций текущего resolved-текста. Пересборка карточки
+        # после правки XML не должна заново искать секцию в 40 МБ.
+        self._entry_blocks = {}
+        self._entry_blocks_text = None
+        self._entry_blocks_lock = threading.Lock()
 
         self._pending_sections = set()
         self._pending_cards = set()
@@ -566,25 +812,8 @@ class ItemViewerFeature:
             return None
 
     def _color_definitions(self):
-        """Цвета ``%c[name]`` из общего каталога ядра."""
-        services = getattr(self.ctx, "services", None)
-        getter = getattr(services, "color_definitions", None)
-        if not callable(getter):
-            return {}
-        session = self.session
-        forest = getattr(session, "forest", None) if session else None
-        if forest is None:
-            return {}
-        config_dir = getattr(session, "config_dir", None) if session else None
-        try:
-            return getter(
-                forest,
-                overlay=self._project_overlay(),
-                config_dir=config_dir,
-            ) or {}
-        except Exception as exc:
-            self.ctx.ui.log("Цвета движка недоступны: %s" % exc)
-            return {}
+        """Уже прочитанные цвета ``%c[name]`` без I/O в UI-потоке."""
+        return self._colors
 
     # -------------------------------------------------- жизненный цикл
     def show(self):
@@ -632,10 +861,18 @@ class ItemViewerFeature:
         token = self._request_seq
         stale_seq = self._stale_seq
         waiting_for_vfs = self.ctx.tasks.operation_active("vfs.rebuild")
+        waiting_for_prebuild = self.ctx.tasks.operation_active(
+            "vfs.prebuild"
+        )
         if waiting_for_vfs:
             self.ctx.ui.set_status("Предметы: ожидание сборки VFS…")
             self.ctx.ui.log(
                 "Просмотр предметов: ожидание сборки VFS."
+            )
+        elif waiting_for_prebuild:
+            self.ctx.ui.set_status("Предметы: ожидание предсборки VFS…")
+            self.ctx.ui.log(
+                "Просмотр предметов: ожидание предсборки VFS."
             )
         elif not self.session.has_tree:
             self.ctx.ui.show_error(
@@ -644,16 +881,32 @@ class ItemViewerFeature:
             return
 
         def depends_on():
-            if self.ctx.tasks.operation_active("vfs.rebuild"):
-                return ("vfs.rebuild",)
-            return ()
+            keys = []
+            for key in ("vfs.rebuild", "vfs.prebuild"):
+                if self.ctx.tasks.operation_active(key):
+                    keys.append(key)
+            return tuple(keys)
 
-        if not waiting_for_vfs:
+        if not waiting_for_vfs and not waiting_for_prebuild:
             self.ctx.ui.set_status("Предметы: сборка каталога…")
             self.ctx.ui.log("Просмотр игровых предметов: сборка каталога…")
 
+        overlay = self._project_overlay()
+        config_dir = getattr(self.session, "config_dir", None)
+
         def work(log):
             forest = self.session.forest
+            if forest is not None:
+                try:
+                    self.ctx.services.ensure_prebuild(
+                        forest,
+                        config_dir,
+                        overlay=overlay,
+                    )
+                except Exception as exc:
+                    log("Предметы: предсборка недоступна: %s" % exc)
+            self.ctx.services.wait_prebuild(log, timeout=300)
+
             root = self.ctx.items.item_catalog_root(forest)
             rel = (
                 self.ctx.services.relative_path(forest, root)
@@ -668,7 +921,6 @@ class ItemViewerFeature:
                 if tab_id
                 else None
             )
-            overlay = self._project_overlay()
             has_overlay = bool(
                 getattr(overlay, "source_files", None)
                 or getattr(overlay, "resolved_edits", None)
@@ -683,7 +935,7 @@ class ItemViewerFeature:
                         self.ctx.services.assemble_resolved(
                             root,
                             forest,
-                            self.session.config_dir,
+                            config_dir,
                             log=log,
                             overlay=overlay,
                         )
@@ -744,6 +996,25 @@ class ItemViewerFeature:
                 for icon in icons
             }
 
+            # Строки списка — обычные Python-объекты. Это позволяет
+            # UI-потоку не создавать по Qt-объекту на каждый предмет.
+            rows = build_item_rows(catalog.items)
+
+            colors = {}
+            try:
+                color_getter = self.ctx.services.color_definitions
+            except AttributeError:
+                color_getter = None
+            if color_getter is not None:
+                try:
+                    colors = color_getter(
+                        forest,
+                        overlay=overlay,
+                        config_dir=config_dir,
+                    ) or {}
+                except Exception as exc:
+                    log("Цвета движка недоступны: %s" % exc)
+
             context = {
                 "root_path": root,
                 "tab_id": tab_id,
@@ -753,7 +1024,7 @@ class ItemViewerFeature:
                 "saved_text": saved,
                 "line_sources": line_sources,
             }
-            return catalog, images, context
+            return catalog, images, rows, colors, context
 
         self.ctx.tasks.run(
             work,
@@ -806,9 +1077,13 @@ class ItemViewerFeature:
         self._field_pump_scheduled = False
         self._entry_refresh_tokens.clear()
         self._entry_refresh_inflight.clear()
+        with self._entry_blocks_lock:
+            self._entry_blocks.clear()
+            self._entry_blocks_text = None
         for job in list(self._text_save_jobs.values()):
             self._set_save_busy(job, False)
         self._text_save_jobs.clear()
+        self._own_text_paths.clear()
 
         if self._window is not None:
             self.ctx.ui.close_module_window(self.WINDOW_KEY)
@@ -863,9 +1138,10 @@ class ItemViewerFeature:
             )
             return
 
-        catalog, images, context = result
+        catalog, images, rows, colors, context = result
         self._catalog = catalog
         self._images = images or {}
+        self._colors = colors or {}
         previous_tab = self._tab_id
         self._apply_context(context)
         self._ensure_root_document(context, previous_tab)
@@ -935,10 +1211,6 @@ class ItemViewerFeature:
                 ),
                 on_save=self._save_now,
                 on_create_item=self._create_item,
-                on_item_entry=lambda section: self._item_entry(
-                    self._tab_id,
-                    section,
-                ),
                 on_open_card=lambda section: self.open_card(
                     self._tab_id,
                     section,
@@ -952,9 +1224,14 @@ class ItemViewerFeature:
                 ),
                 document_title=self._title,
                 defer_field_refresh=True,
+                defer_entry_refresh=self._background_available(),
+                on_request_entry=lambda section: self._request_entry_refresh(
+                    self._tab_id,
+                    section,
+                ),
             )
 
-        self._window.set_catalog(catalog, images)
+        self._window.set_catalog(catalog, images, rows)
         pending = self._pending_drop_section
         if pending:
             self._pending_drop_section = ""
@@ -980,7 +1257,7 @@ class ItemViewerFeature:
 
     @staticmethod
     def _saved_event_invalidates_catalog(event):
-        """Сохранение LTX/XML меняет резолв system.ltx."""
+        """Сохранение LTX/XML может изменить резолв system.ltx."""
         path = getattr(event, "path", None)
         if path is None:
             return False
@@ -994,20 +1271,73 @@ class ItemViewerFeature:
         saved_events = (
             event if isinstance(event, (list, tuple)) else (event,)
         )
+        now = time.monotonic()
+        expired = [
+            key
+            for key, stamp in self._own_text_paths.items()
+            if now - stamp > 30.0
+        ]
+        for key in expired:
+            self._own_text_paths.pop(key, None)
+        external = []
+        for saved in saved_events:
+            path = getattr(saved, "path", None)
+            key = self._path_key(path) if path is not None else ""
+            saved_at = self._own_text_paths.get(key)
+            if saved_at is not None:
+                self._own_text_paths.pop(key, None)
+                if now - saved_at <= 30.0:
+                    # Это наш XML-черновик: карточка уже обновляется
+                    # точечно через RESOLVED_DOCUMENT_CHANGED.
+                    continue
+            external.append(saved)
         if any(
             self._saved_event_invalidates_catalog(saved)
-            for saved in saved_events
+            for saved in external
         ):
             self._mark_catalog_stale("сохранён LTX/XML проекта")
 
-        cards = []
-        if self._window is not None:
-            cards.append(getattr(self._window, "card", None))
-        cards.extend(card for _tab, _section, card in self._cards.values())
-        for card in cards:
-            refresh = getattr(card, "refresh_color_suggestions", None)
-            if callable(refresh):
-                refresh()
+        forest = self.session.forest if self.session is not None else None
+        if forest is None:
+            return
+        overlay = self._project_overlay()
+        config_dir = getattr(self.session, "config_dir", None)
+
+        def work(_log):
+            try:
+                getter = self.ctx.services.color_definitions
+            except AttributeError:
+                return {}
+            try:
+                return getter(
+                    forest,
+                    overlay=overlay,
+                    config_dir=config_dir,
+                ) or {}
+            except Exception:
+                return {}
+
+        def done(colors, error):
+            if error is not None or not colors:
+                return
+            self._colors = colors
+            cards = []
+            if self._window is not None:
+                cards.append(getattr(self._window, "card", None))
+            cards.extend(
+                card for _tab, _section, card in self._cards.values()
+            )
+            for card in cards:
+                refresh = getattr(card, "refresh_color_suggestions", None)
+                if callable(refresh):
+                    refresh()
+
+        self._run_task(
+            work,
+            done,
+            operation_key="items.colors",
+            title="Цвета предметов",
+        )
 
     def _on_project_changed(self, _project):
         """Перепривязать корневой документ каталога к новому проекту.
@@ -1020,13 +1350,17 @@ class ItemViewerFeature:
         # Смена проекта меняет overlay, а значит и резолв system.ltx.
         if self._window is not None:
             self._mark_catalog_stale("смена проекта")
+        # Блоки секций относятся к старому resolved-тексту.
+        with self._entry_blocks_lock:
+            self._entry_blocks.clear()
+            self._entry_blocks_text = None
         # Удержания относились к освобождённым документам.
         self._retained.clear()
         if self._disposed or not self._tab_id or self._root_path is None:
             return
         if not self.ctx.ui.is_project_active():
             return
-        if self._snapshot(self._tab_id) is not None:
+        if self.ctx.documents.has_resolved_document(self._tab_id):
             return
         self._ensure_root_document(
             {
@@ -1071,15 +1405,141 @@ class ItemViewerFeature:
         self.ctx.documents.release_resolved_document(tab_id)
         self._retained.discard(tab_id)
 
-    def _item_entry(self, tab_id, section):
+    def _background_available(self):
+        """Есть ли штатный TaskService для фоновых пересборок."""
         try:
-            return self.ctx.items.item_entry(tab_id, section)
+            tasks = self.ctx.tasks
+        except AttributeError:
+            return False
+        try:
+            run = tasks.run
+        except AttributeError:
+            return False
+        return run is not None
+
+    def _run_task(self, work, on_done, operation_key, title):
+        """Выполнить доменную работу в фоне.
+
+        В production это ``ctx.tasks.run``. Минимальные тестовые
+        контексты без TaskService выполняют ``work`` синхронно, чтобы
+        модуль оставался тестируемым без Qt-цикла.
+        """
+        if self._background_available():
+            try:
+                self.ctx.tasks.run(
+                    work,
+                    on_done=on_done,
+                    operation_key=operation_key,
+                    title=title,
+                )
+                return True
+            except Exception as exc:
+                self.ctx.ui.log(
+                    "Предметы: не удалось запустить задачу %s: %s"
+                    % (title, exc)
+                )
+                return False
+
+        try:
+            result = work(lambda message: None)
         except Exception as exc:
-            self.ctx.ui.log(
-                "Предметы: не удалось получить карточку [%s]: %s"
-                % (section, exc)
-            )
+            on_done(None, exc)
+            return False
+        on_done(result, None)
+        return True
+
+    def _path_key(self, path):
+        try:
+            return self.ctx.paths.key(path)
+        except Exception:
+            return str(Path(path)).lower()
+
+    def _known_entry(self, tab_id, section):
+        """Уже показанная проекция без обращения к документу."""
+        tab_id = str(tab_id or "")
+        wanted = str(section or "").lower()
+        if not tab_id or not wanted:
             return None
+
+        if self._window is not None and tab_id == self._tab_id:
+            entry = self._window.entry_for_section(wanted)
+            if entry is not None:
+                return entry
+
+        for root_tab, card_section, card in list(self._cards.values()):
+            if root_tab != tab_id:
+                continue
+            if str(card_section).lower() != wanted:
+                continue
+            try:
+                entry = card.entry()
+            except Exception:
+                entry = None
+            if entry is not None:
+                return entry
+        return None
+
+    def _has_card_view(self, tab_id, section):
+        """Есть ли для секции настоящая карточка (а не тестовый дублёр)."""
+        tab_id = str(tab_id or "")
+        wanted = str(section or "").lower()
+        if self._window is not None and tab_id == self._tab_id:
+            return True
+        for root_tab, card_section, card in self._cards.values():
+            if root_tab != tab_id:
+                continue
+            if str(card_section).lower() != wanted:
+                continue
+            if isinstance(card, ItemCardView):
+                return True
+        return False
+
+    @staticmethod
+    def _section_block(text, section):
+        """Вырезать блок секции из resolved-текста.
+
+        Быстрый поиск через ``str.find``: регулярное выражение по 40 МБ
+        занимает сотни миллисекунд и держит GIL. Для штатных секций
+        (нижний регистр) поиск занимает единицы миллисекунд.
+        """
+        wanted = str(section or "").strip().lower()
+        if not wanted:
+            return None
+        source = str(text or "")
+        needle = "[%s]" % wanted
+        index = source.find(needle)
+        if index < 0:
+            index = source.lower().find(needle)
+        if index < 0:
+            return None
+
+        last = -1
+        last_start = -1
+        while index >= 0:
+            line_start = source.rfind("\n", 0, index) + 1
+            prefix = source[line_start:index].strip()
+            if prefix in ("", "!", "!!", "@"):
+                last = index
+                last_start = line_start
+            index = source.find(needle, index + 1)
+        if last < 0:
+            return None
+
+        position = source.find("\n", last)
+        end = len(source)
+        while position != -1:
+            line_start = position + 1
+            line_end = source.find("\n", line_start)
+            if line_end == -1:
+                line_end = len(source)
+            line = source[line_start:line_end].lstrip(" \t")
+            if line.startswith(("[", "![", "@[", "!![")):
+                end = line_start
+                break
+            position = line_end if line_end < len(source) else -1
+
+        offset = source.count("\n", 0, last_start)
+        return source[last_start:end], offset
 
     def _request_entry_refresh(self, tab_id, section):
         """Пересобрать проекцию предмета без блокировки UI-потока.
@@ -1105,35 +1565,91 @@ class ItemViewerFeature:
         if self._start_entry_build(key, token, tab_id, section):
             return
 
-        # Платформа не даёт фоновых задач: остаёмся на синхронном пути,
-        # чтобы поведение в минимальных контекстах не менялось.
-        entry = self._item_entry(tab_id, section)
+        if self._background_available():
+            # В production не возвращаемся к синхронной сборке: лучше
+            # оставить последнюю показанную проекцию, чем блокировать UI.
+            self.ctx.ui.log(
+                "Предметы: фоновая пересборка карточки [%s] недоступна"
+                % section
+            )
+            self._entry_refresh_tokens.pop(key, None)
+            entry = self._known_entry(tab_id, section)
+            if entry is not None:
+                self._apply_entry_refresh(tab_id, section, entry)
+            return
+
+        # Без TaskService синхронную сборку не выполняем: показываем
+        # последнюю известную проекцию.
         self._entry_refresh_tokens.pop(key, None)
-        self._apply_entry_refresh(tab_id, section, entry)
 
     def _start_entry_build(self, key, token, tab_id, section):
-        run = getattr(getattr(self.ctx, "tasks", None), "run", None)
+        try:
+            run = self.ctx.tasks.run
+        except AttributeError:
+            return False
         forest = getattr(self.session, "forest", None) if self.session else None
-        builder = self.ctx.items.build_item_entry
-        snapshot = self._snapshot(tab_id)
-        if (
-            snapshot is None
-            or forest is None
-            or not callable(run)
-            or not callable(builder)
-        ):
+        try:
+            builder = self.ctx.items.build_item_entry
+        except AttributeError:
+            builder = None
+        try:
+            from_block = self.ctx.items.build_item_entry_from_block
+        except AttributeError:
+            from_block = None
+        if run is None or (builder is None and from_block is None):
             return False
 
-        text = snapshot.text
         overlay = self._project_overlay()
 
         def work(_log):
-            return builder(
-                forest,
-                text,
-                section,
-                overlay=overlay,
+            snapshot = self.ctx.documents.resolved_draft(tab_id)
+            if snapshot is None:
+                return None
+            text = snapshot.text
+
+            with self._entry_blocks_lock:
+                if text is not self._entry_blocks_text:
+                    # Новый resolved-текст: старые блоки не должны
+                    # удерживать предыдущую 40-МБ строку в памяти.
+                    self._entry_blocks.clear()
+                    self._entry_blocks_text = text
+                cached = self._entry_blocks.get(key)
+
+            if from_block is None:
+                return builder(
+                    forest,
+                    text,
+                    section,
+                    overlay=overlay,
+                )
+            found = (
+                cached
+                if cached is not None
+                else self._section_block(text, section)
             )
+            if found is None:
+                return None
+            with self._entry_blocks_lock:
+                self._entry_blocks[key] = (found[0], found[1])
+            try:
+                return from_block(
+                    forest,
+                    found[0],
+                    section,
+                    found[1],
+                    overlay=overlay,
+                )
+            except (AttributeError, NotImplementedError):
+                # Минимальный тестовый провайдер умеет только полный
+                # путь; production всегда имеет from_block.
+                if builder is None:
+                    return None
+                return builder(
+                    forest,
+                    text,
+                    section,
+                    overlay=overlay,
+                )
 
         def done(entry, error):
             self._entry_refresh_inflight.discard(key)
@@ -1189,7 +1705,7 @@ class ItemViewerFeature:
                 "Предметы: не удалось обновить карточку [%s]: %s"
                 % (section, error)
             )
-            entry = self._item_entry(tab_id, section)
+            entry = self._known_entry(tab_id, section)
 
         self._entry_refresh_tokens.pop(key, None)
         self._apply_entry_refresh(tab_id, section, entry)
@@ -1229,7 +1745,20 @@ class ItemViewerFeature:
         return ""
 
     def _go_to_section(self, tab_id, section):
-        entry = self._item_entry(tab_id, section)
+        entry = self._known_entry(tab_id, section)
+        if entry is None:
+            if self._background_available():
+                self.ctx.ui.set_status(
+                    "Карточка [%s] ещё загружается" % section,
+                    3000,
+                )
+                self._request_entry_refresh(tab_id, section)
+                return
+            self.ctx.ui.set_status(
+                "Карточка [%s] ещё загружается" % section,
+                3000,
+            )
+            return
         line = entry.line_number if entry is not None else None
         self.ctx.documents.open_resolved_document(tab_id, line)
 
@@ -1243,6 +1772,14 @@ class ItemViewerFeature:
             for section in (getattr(change, "sections", ()) or ())
         )
         full = bool(getattr(change, "full", False))
+        with self._entry_blocks_lock:
+            if full or not sections:
+                for key in list(self._entry_blocks):
+                    if key[0] == tab_id:
+                        self._entry_blocks.pop(key, None)
+            else:
+                for section in sections:
+                    self._entry_blocks.pop((tab_id, section), None)
 
         if tab_id == self._tab_id:
             focus_line = int(getattr(change, "focus_line", 0) or 0)
@@ -1253,6 +1790,11 @@ class ItemViewerFeature:
                 self._mark_catalog_stale("system.ltx")
             elif sections:
                 self._pending_sections.update(sections)
+                # Правка секции меняет system.ltx. Текущую карточку
+                # обновляем сразу, но полный каталог честно помечаем
+                # устаревшим: пересоберём при следующем открытии/кнопке,
+                # не блокируя это окно.
+                self._mark_catalog_stale("system.ltx")
             elif not focus_line:
                 self._pending_full = True
                 self._mark_catalog_stale("system.ltx")
@@ -1287,12 +1829,12 @@ class ItemViewerFeature:
             and focus_line
             and self._tab_id
         ):
-            section = self.ctx.documents.resolved_section_at_line(
-                self._tab_id,
-                focus_line,
-            )
-            if section:
-                sections.add(section.lower())
+            # Разбор «какая секция под курсором» может построить
+            # LTX-индекс на десятки мегабайт. Делаем это в фоне и
+            # возвращаемся в _flush_refresh после готовности секции.
+            self._pending_cards.update(cards)
+            self._request_focus_section(focus_line)
+            return
 
         requested = set()
 
@@ -1326,6 +1868,31 @@ class ItemViewerFeature:
             # проекцию через _apply_entry_refresh.
             self._request_entry_refresh(root_tab, section)
 
+    def _request_focus_section(self, focus_line):
+        tab_id = self._tab_id
+        if not tab_id:
+            return
+
+        def work(_log):
+            return self.ctx.documents.resolved_section_at_line(
+                tab_id,
+                int(focus_line),
+            )
+
+        def done(section, error):
+            if error is not None or not section:
+                return
+            self._pending_sections.add(str(section).lower())
+            self._flush_refresh()
+
+        self._run_task(
+            work,
+            done,
+            operation_key="items.focus-section:%s:%d"
+            % (tab_id, int(focus_line)),
+            title="Секция под курсором",
+        )
+
     def _on_tab_closed(self, tab_id):
         record = self._cards.pop(str(tab_id), None)
         if record is None:
@@ -1339,12 +1906,6 @@ class ItemViewerFeature:
         section = str(getattr(request, "section", "") or "")
         if not tab_id or not section:
             return False
-        if self._item_entry(tab_id, section) is None:
-            self.ctx.ui.set_status(
-                "Секция [%s] не является предметом" % section,
-                5000,
-            )
-            return True
         self.open_card(tab_id, section)
         return True
 
@@ -1378,14 +1939,25 @@ class ItemViewerFeature:
                 ),
                 existing[2],
             )
-            existing[2].refresh()
+            entry = self._known_entry(tab_id, section)
+            if entry is not None:
+                existing[2].refresh(entry)
+            else:
+                existing[2].refresh()
             return
 
         self.ctx.documents.retain_resolved_document(tab_id)
         self._card_retains.add(card_tab_id)
+        background = self._background_available()
+
+        def current_entry():
+            entry = self._known_entry(tab_id, section)
+            if entry is not None:
+                return entry
+            return self.entry_for_section(section)
 
         card = ItemCardView(
-            get_entry=lambda: self._item_entry(tab_id, section),
+            get_entry=current_entry,
             get_image=self._image,
             can_edit=lambda: self._can_edit_tab(tab_id),
             on_replace_line=lambda line, text: self._replace_line(
@@ -1441,6 +2013,11 @@ class ItemViewerFeature:
             document_title=self._document_title(tab_id),
             preview=False,
             defer_field_refresh=True,
+            on_request_entry=lambda value: self._request_entry_refresh(
+                tab_id,
+                value,
+            ),
+            sync_fetch=not background,
         )
         self._cards[card_tab_id] = (tab_id, section, card)
         self.ctx.ui.open_tab(
@@ -1452,7 +2029,11 @@ class ItemViewerFeature:
             ),
             card,
         )
-        card.refresh()
+        entry = self._known_entry(tab_id, section)
+        if entry is not None:
+            card.refresh(entry)
+        else:
+            card.refresh()
 
     def accept_item_section(self, data) -> bool:
         """Принять предметную секцию в viewer (capability dragdrop)."""
@@ -1471,30 +2052,29 @@ class ItemViewerFeature:
         return True
 
     def _can_edit_tab(self, tab_id):
+        if not self.ctx.ui.is_project_active():
+            return False
         if self.ctx.documents.has_resolved_document(tab_id):
-            return bool(self.ctx.ui.is_project_active())
+            return True
         return bool(
-            self.ctx.ui.is_project_active()
-            and self.ctx.documents.resolved_draft(tab_id) is not None
+            str(tab_id) == self._tab_id
+            and self._root_path is not None
         )
 
     # -------------------------------------------------- правка
     def _same_path(self, left, right):
         return self.ctx.paths.same(left, right)
 
-    def _snapshot(self, tab_id):
-        try:
-            return self.ctx.documents.resolved_draft(tab_id)
-        except Exception:
-            return None
-
-    def _new_file_for_line(self, tab_id, line_number):
-        overlay = self._project_overlay()
+    def _new_file_for_line(
+        self,
+        tab_id,
+        line_number,
+        snapshot=None,
+        overlay=None,
+    ):
         if overlay is None:
-            return None
-
-        snapshot = self._snapshot(tab_id)
-        if snapshot is None:
+            overlay = self._project_overlay()
+        if overlay is None or snapshot is None:
             return None
         text = snapshot.text
         sources = tuple(snapshot.line_sources or ())
@@ -1508,86 +2088,175 @@ class ItemViewerFeature:
         index = int(line_number) - 1
         if 0 <= index < len(sources):
             source = sources[index]
-            path = getattr(source, "path", None)
-            if path is not None:
+            source_path = getattr(source, "path", None)
+            if source_path is not None:
                 for candidate in new_files:
-                    if self._same_path(candidate, path):
+                    if self._same_path(candidate, source_path):
                         return candidate
-
-        section = self.ctx.services.ltx_section_at_line(text, line_number)
-        if not section:
-            return None
-
-        for path, text in (overlay.source_files or {}).items():
-            candidate = Path(path)
-            if candidate not in new_files:
-                continue
-            if (
-                self.ctx.services.ltx_section_bounds(
-                    str(text or ""),
-                    section,
-                )
-                is not None
-            ):
-                return candidate
-
         return None
 
-    def _edit_new_item_file(self, tab_id, line_number, action, new_line=None):
-        path = self._new_file_for_line(tab_id, line_number)
-        if path is None:
-            return False
+    def _start_line_edit(self, tab_id, action, line_number, new_line=None):
+        """Правка строки: поиск нового файла и разбор — в фоне."""
+        overlay = self._project_overlay()
+        outcome = {"ok": True}
 
-        snapshot = self._snapshot(tab_id)
-        if snapshot is None:
-            return False
-        text = snapshot.text
-
-        section = self.ctx.services.ltx_section_at_line(text, line_number)
-        if not section:
-            return False
-
-        lines = text.split("\n")
-        index = int(line_number) - 1
-        old_line = lines[index] if 0 <= index < len(lines) else ""
-        key = self.ctx.services.ltx_key_from_line(old_line)
-
-        text = self.ctx.documents.read_project_text(path)
-        updated = self.ctx.services.ltx_edit_section(
-            text,
-            section,
-            key,
-            action,
-            new_line=new_line,
-        )
-        if updated is None:
-            self.ctx.ui.show_error(
-                "Не удалось изменить секцию [%s] в %s"
-                % (section, Path(path).name)
+        def work(_log):
+            snapshot = self.ctx.documents.resolved_draft(tab_id)
+            if snapshot is None:
+                return {"error": "Resolved-документ не найден"}
+            text = snapshot.text
+            if overlay is None:
+                return {"resolved": True}
+            path = self._new_file_for_line(
+                tab_id,
+                line_number,
+                snapshot=snapshot,
+                overlay=overlay,
             )
-            return False
+            section = self.ctx.services.ltx_section_at_line(
+                text,
+                line_number,
+            )
+            if path is None:
+                if not section:
+                    return {"resolved": True}
+                new_files = {
+                    Path(item) for item in (overlay.new_files or ())
+                }
+                for candidate_path, candidate_text in (
+                    overlay.source_files or {}
+                ).items():
+                    candidate = Path(candidate_path)
+                    if candidate not in new_files:
+                        continue
+                    if (
+                        self.ctx.services.ltx_section_bounds(
+                            str(candidate_text or ""),
+                            section,
+                        )
+                        is not None
+                    ):
+                        path = candidate
+                        break
+                if path is None:
+                    return {"resolved": True}
 
-        if not self.ctx.documents.write_project_text(path, updated):
-            return False
+            if not section:
+                return {"error": "Секция строки не найдена"}
 
-        self.ctx.ui.log(
-            "Проект: изменён новый файл %s (секция [%s])"
-            % (Path(path).name, section)
+            lines = text.split("\n")
+            index = int(line_number) - 1
+            old_line = lines[index] if 0 <= index < len(lines) else ""
+            key = self.ctx.services.ltx_key_from_line(old_line)
+
+            current = self.ctx.documents.read_project_text(path)
+            updated = self.ctx.services.ltx_edit_section(
+                current,
+                section,
+                key,
+                action,
+                new_line=new_line,
+            )
+            if updated is None:
+                return {
+                    "error": "Не удалось изменить секцию [%s] в %s"
+                    % (section, Path(path).name)
+                }
+            return {
+                "path": Path(path),
+                "updated": updated,
+                "section": section,
+            }
+
+        def done(result, error):
+            if error is not None:
+                outcome["ok"] = False
+                self.ctx.ui.show_error(
+                    "Не удалось изменить строку %s:\n%s"
+                    % (line_number, error)
+                )
+                return
+            if not result:
+                outcome["ok"] = False
+                return
+            if result.get("error"):
+                outcome["ok"] = False
+                self.ctx.ui.show_error(str(result["error"]))
+                return
+            if result.get("resolved"):
+                def resolved_saved(ok, edit_error):
+                    if ok:
+                        return
+                    outcome["ok"] = False
+                    if edit_error:
+                        self.ctx.ui.log(
+                            "Предметы: правка строки %s не применена: %s"
+                            % (line_number, edit_error)
+                        )
+                    self.ctx.ui.show_error(
+                        "Не удалось изменить строку %s в "
+                        "resolved-документе." % line_number
+                    )
+
+                started = (
+                    self.ctx.documents.apply_resolved_line_edit_async(
+                        tab_id,
+                        action,
+                        line_number,
+                        str(new_line or "").rstrip("\r\n"),
+                        on_done=resolved_saved,
+                    )
+                )
+                if not started:
+                    outcome["ok"] = False
+                    self.ctx.ui.show_error(
+                        "Не удалось изменить строку %s в "
+                        "resolved-документе." % line_number
+                    )
+                return
+
+            path = result["path"]
+            writer = self.ctx.documents.write_project_text_async
+
+            def saved(ok, save_error):
+                if not ok:
+                    outcome["ok"] = False
+                    if save_error:
+                        self.ctx.ui.log(
+                            "Предметы: не удалось сохранить %s: %s"
+                            % (Path(path).name, save_error)
+                        )
+                    return
+                self.ctx.ui.log(
+                    "Проект: изменён новый файл %s (секция [%s])"
+                    % (Path(path).name, result["section"])
+                )
+                self.ctx.ui.set_status(
+                    "Изменения записаны в %s" % Path(path).name,
+                    5000,
+                )
+                if str(tab_id) == self._tab_id:
+                    self.show()
+
+            writer(path, result["updated"], on_done=saved)
+
+        started = self._run_task(
+            work,
+            done,
+            operation_key="items.line-edit:%s:%s:%d"
+            % (tab_id, action, int(line_number)),
+            title="Правка строки предмета: %s" % line_number,
         )
-        self.ctx.ui.set_status(
-            "Изменения записаны в %s" % Path(path).name,
-            5000,
-        )
-        if str(tab_id) == self._tab_id:
-            self.show()
-        return True
+        if not self._background_available():
+            return bool(started and outcome["ok"])
+        return started
 
     def _can_edit(self):
         return bool(
             self.ctx.ui.is_project_active()
             and self._root_path is not None
             and self._tab_id
-            and self._snapshot(self._tab_id) is not None
+            and self.ctx.documents.has_resolved_document(self._tab_id)
         )
 
     def _apply_field(self, tab_id, section, key, value):
@@ -1759,6 +2428,14 @@ class ItemViewerFeature:
             self._report_field_job_failed(job)
         else:
             # Документ уже изменён; проекция пересобирается в фоне.
+            with self._entry_blocks_lock:
+                self._entry_blocks.pop(
+                    (
+                        str(job.get("tab_id", "")),
+                        str(job.get("section", "")).lower(),
+                    ),
+                    None,
+                )
             self._request_entry_refresh(
                 job.get("tab_id", ""),
                 job.get("section", ""),
@@ -1832,79 +2509,195 @@ class ItemViewerFeature:
             )
             return False
 
-        entry = self._item_entry(tab_id, section)
-        if entry is None:
-            self.ctx.ui.show_error(
-                "Секция [%s] не является предметом." % section
-            )
-            return False
-
         field = str(field).lower()
-        if field == "name":
-            source = entry.name_source
-            label = "названия"
-        else:
-            source = entry.description_source
-            label = "описания"
-
-        if source is None or source.path is None:
-            self.ctx.ui.show_error(
-                "Не найден ключ локализации для %s секции [%s]."
-                % (label, section)
+        label = "названия" if field == "name" else "описания"
+        plan_key = (str(tab_id), str(section).lower(), field)
+        if plan_key in self._text_plan_inflight:
+            self.ctx.ui.set_status(
+                "Текст предмета уже сохраняется: %s" % section,
+                5000,
             )
             return False
 
-        path = Path(source.path)
-        key = str(source.key or "")
-        if not key:
-            self.ctx.ui.show_error(
-                "У строки локализации отсутствует id."
+        known_entry = self._known_entry(tab_id, section)
+        if known_entry is not None:
+            source = (
+                known_entry.name_source
+                if field == "name"
+                else known_entry.description_source
             )
-            return False
-
-        reader = self.ctx.documents.read_project_text
-        editor = self.ctx.items.edit_localization_text
+            source_path = getattr(source, "path", None)
+            if source_path is not None:
+                path_key = self.ctx.paths.key(Path(source_path))
+                if path_key in self._text_save_jobs:
+                    self.ctx.ui.set_status(
+                        "Файл уже сохраняется: %s"
+                        % Path(source_path).name,
+                        5000,
+                    )
+                    return False
 
         context = self._item_text_edit_context()
-        if (
-            context is not None
-            and not self._is_project_owned_localization(path)
-        ):
-            return self._save_item_text_plan(
+        overlay = self._project_overlay()
+        new_files = {
+            self.ctx.paths.key(item)
+            for item in (getattr(overlay, "new_files", ()) or ())
+        }
+        outcome = {"ok": True}
+
+        def work(_log):
+            entry = known_entry
+            if entry is None:
+                entry = self.ctx.items.item_entry(tab_id, section)
+            if entry is None:
+                return {
+                    "error": "Секция [%s] не является предметом." % section
+                }
+
+            source = (
+                entry.name_source
+                if field == "name"
+                else entry.description_source
+            )
+            if source is None or source.path is None:
+                return {
+                    "error": (
+                        "Не найден ключ локализации для %s секции [%s]."
+                        % (label, section)
+                    )
+                }
+
+            path = Path(source.path)
+            key = str(source.key or "")
+            if not key:
+                return {"error": "У строки локализации отсутствует id."}
+
+            owned = (
+                context is not None
+                and self.ctx.paths.key(path) in new_files
+            )
+            if context is not None and not owned:
+                project_name, scan_dir = context
+                try:
+                    xml_path = self.ctx.items.item_text_edit_path(
+                        entry,
+                        field,
+                        project_name,
+                        scan_dir,
+                    )
+                except ValueError as exc:
+                    return {"error": str(exc)}
+                if xml_path is None:
+                    return {
+                        "error": (
+                            "Не найден ключ локализации для %s секции [%s]."
+                            % (label, section)
+                        )
+                    }
+
+                current = (
+                    self.ctx.documents.read_project_text(xml_path) or ""
+                )
+                try:
+                    plan = self.ctx.items.plan_item_text_edit(
+                        entry,
+                        field,
+                        value,
+                        project_name,
+                        xml_path,
+                        current,
+                    )
+                except ValueError as exc:
+                    return {"error": str(exc)}
+                except Exception as exc:
+                    return {
+                        "error": (
+                            "Не удалось подготовить текст предмета [%s]: %s"
+                            % (section, exc)
+                        )
+                    }
+
+                plan_key_value = (
+                    plan.field_edits[0].key
+                    if plan.field_edits
+                    else field
+                )
+                return {
+                    "entry": entry,
+                    "path": plan.xml_path,
+                    "key": plan_key_value,
+                    "current": current,
+                    "updated": plan.xml_text,
+                    "fields": plan.field_edits,
+                }
+
+            current = self.ctx.documents.read_project_text(path)
+            updated = self.ctx.items.edit_localization_text(
+                current,
+                key,
+                str(value or ""),
+            )
+            if updated is None:
+                return {
+                    "error": (
+                        "Не удалось найти строку %s в %s."
+                        % (key, Path(path).name)
+                    )
+                }
+            return {
+                "entry": entry,
+                "path": path,
+                "key": key,
+                "current": current,
+                "updated": updated,
+                "fields": (),
+            }
+
+        def done(result, error):
+            self._text_plan_inflight.discard(plan_key)
+            if error is not None:
+                outcome["ok"] = False
+                self.ctx.ui.show_error(
+                    "Не удалось подготовить текст предмета [%s]:\n%s"
+                    % (section, error)
+                )
+                return
+            if not result:
+                outcome["ok"] = False
+                return
+            if result.get("error"):
+                outcome["ok"] = False
+                self.ctx.ui.show_error(str(result["error"]))
+                return
+            if result["updated"] == result["current"]:
+                return
+            if not self._write_item_text(
                 tab_id,
                 section,
-                field,
-                entry,
+                result["path"],
+                result["key"],
                 label,
-                value,
-                context,
-            )
+                result["current"],
+                result["updated"],
+                fields=result.get("fields", ()),
+                entry=result.get("entry"),
+            ):
+                outcome["ok"] = False
 
-        current = reader(path)
-        updated = editor(
-            current,
-            key,
-            str(value or ""),
+        self._text_plan_inflight.add(plan_key)
+        started = self._run_task(
+            work,
+            done,
+            operation_key="items.text-plan:%s:%s"
+            % (tab_id, section.lower()),
+            title="Текст предмета: %s" % section,
         )
-        if updated is None:
-            self.ctx.ui.show_error(
-                "Не удалось найти строку %s в %s."
-                % (key, Path(path).name)
-            )
+        if not started:
+            self._text_plan_inflight.discard(plan_key)
             return False
-
-        if updated == current:
-            return True
-
-        return self._write_item_text(
-            tab_id,
-            section,
-            path,
-            key,
-            label,
-            current,
-            updated,
-        )
+        if not self._background_available():
+            return bool(outcome["ok"])
+        return True
 
     def _item_text_edit_context(self):
         """Проект и каталог конфигов для правки текста предмета."""
@@ -1924,79 +2717,6 @@ class ItemViewerFeature:
             return None
         return project_name, Path(scan_dir)
 
-    def _is_project_owned_localization(self, path):
-        """Создан ли XML-файл самим проектом, а не взят из VFS."""
-        overlay = self.ctx.ui.project_overlay()
-        key = self.ctx.paths.key(path)
-        return any(
-            self.ctx.paths.key(item) == key
-            for item in (overlay.new_files or ())
-        )
-
-    def _save_item_text_plan(
-        self,
-        tab_id,
-        section,
-        field,
-        entry,
-        label,
-        value,
-        context,
-    ):
-        """Получить доменный план и записать его через документы."""
-        project_name, scan_dir = context
-        try:
-            xml_path = self.ctx.items.item_text_edit_path(
-                entry,
-                field,
-                project_name,
-                scan_dir,
-            )
-        except ValueError as exc:
-            self.ctx.ui.show_error(str(exc))
-            return False
-        if xml_path is None:
-            self.ctx.ui.show_error(
-                "Не найден ключ локализации для %s секции [%s]."
-                % (label, section)
-            )
-            return False
-
-        current = self.ctx.documents.read_project_text(xml_path) or ""
-        try:
-            plan = self.ctx.items.plan_item_text_edit(
-                entry,
-                field,
-                value,
-                project_name,
-                xml_path,
-                current,
-            )
-        except ValueError as exc:
-            self.ctx.ui.show_error(str(exc))
-            return False
-        except Exception as exc:
-            self.ctx.ui.log(
-                "Предметы: не удалось подготовить ключи [%s]: %s"
-                % (section, exc)
-            )
-            self.ctx.ui.show_error(
-                "Не удалось подготовить текст предмета [%s]." % section
-            )
-            return False
-
-        key = plan.field_edits[0].key if plan.field_edits else field
-        return self._write_item_text(
-            tab_id,
-            section,
-            plan.xml_path,
-            key,
-            label,
-            current,
-            plan.xml_text,
-            fields=plan.field_edits,
-        )
-
     def _write_item_text(
         self,
         tab_id,
@@ -2007,6 +2727,7 @@ class ItemViewerFeature:
         current,
         updated,
         fields=(),
+        entry=None,
     ):
         """Записать XML-черновик и затем, при необходимости, поля предмета."""
         writer = self.ctx.documents.write_project_text_async
@@ -2025,6 +2746,7 @@ class ItemViewerFeature:
             updated,
             writer,
             fields=fields,
+            entry=entry,
         )
 
     def _text_save_cards(self, tab_id, section):
@@ -2077,6 +2799,7 @@ class ItemViewerFeature:
         label,
         text,
         fields=(),
+        entry=None,
     ):
         """Снимок операции записи текста предмета."""
         self._text_save_seq += 1
@@ -2089,6 +2812,7 @@ class ItemViewerFeature:
             "label": str(label or ""),
             "text": str(text or ""),
             "fields": tuple(fields or ()),
+            "entry": entry,
             "cards": self._text_save_cards(tab_id, section),
         }
 
@@ -2103,6 +2827,7 @@ class ItemViewerFeature:
         updated,
         writer,
         fields=(),
+        entry=None,
     ):
         """Поставить запись XML в очередь и заблокировать представления."""
         path = Path(path)
@@ -2126,8 +2851,10 @@ class ItemViewerFeature:
             label,
             updated,
             fields=fields,
+            entry=entry,
         )
         self._text_save_jobs[path_key] = job
+        self._own_text_paths[path_key] = time.monotonic()
         self._set_save_busy(job, True)
         self.ctx.ui.set_status(
             "Сохранение текста: %s…" % path.name,
@@ -2154,6 +2881,7 @@ class ItemViewerFeature:
         if not started:
             if self._text_save_jobs.get(path_key) is job:
                 self._text_save_jobs.pop(path_key, None)
+            self._own_text_paths.pop(path_key, None)
             self._set_save_busy(job, False)
             self.ctx.ui.show_error(
                 "Не удалось запустить сохранение XML %s." % path.name
@@ -2167,6 +2895,7 @@ class ItemViewerFeature:
 
         path = Path(job["path"])
         if not ok:
+            self._own_text_paths.pop(self._path_key(path), None)
             if error:
                 self.ctx.ui.show_error(
                     "Не удалось сохранить XML %s:\n%s"
@@ -2249,6 +2978,53 @@ class ItemViewerFeature:
                     return
                 process(index + 1)
 
+            # Если строка поля уже известна из карточки, правим её
+            # точечно: не строим LTX-индекс на весь system.ltx.
+            line_number = 0
+            entry = job.get("entry")
+            if entry is not None:
+                wanted = str(key).lower()
+                for field in entry.fields:
+                    if field.key.lower() == wanted:
+                        line_number = int(field.line_number or 0)
+                        break
+
+            if line_number > 0:
+                new_line = "%s = %s" % (key, value)
+                try:
+                    started = (
+                        self.ctx.documents.apply_resolved_line_edit_async(
+                            job["tab_id"],
+                            "replace",
+                            line_number,
+                            new_line,
+                            section=job.get("section", ""),
+                            on_done=done,
+                        )
+                    )
+                except Exception as exc:
+                    self.ctx.ui.log(
+                        "Предметы: строка %s не поставлена в очередь: %s"
+                        % (line_number, exc)
+                    )
+                    started = False
+                if started or state["called"]:
+                    return
+                try:
+                    ok = bool(
+                        self.ctx.documents.apply_resolved_line_edit(
+                            job["tab_id"],
+                            "replace",
+                            line_number,
+                            new_line,
+                        )
+                    )
+                except Exception as exc:
+                    fail(str(exc))
+                    return
+                done(ok, None if ok else "правка не применена")
+                return
+
             try:
                 started = (
                     self.ctx.documents.apply_resolved_field_edit_async(
@@ -2300,68 +3076,23 @@ class ItemViewerFeature:
         self._request_entry_refresh(tab_id, section)
 
     def _replace_line(self, tab_id, line_number, new_line):
-        if self._new_file_for_line(tab_id, line_number) is not None:
-            return self._edit_new_item_file(
-                tab_id,
-                line_number,
-                "replace",
-                new_line=new_line,
-            )
-
-        ok = self.ctx.documents.apply_resolved_line_edit(
+        return self._start_line_edit(
             tab_id,
             "replace",
             line_number,
-            str(new_line).rstrip("\r\n"),
+            new_line=new_line,
         )
-        if not ok:
-            self.ctx.ui.show_error(
-                "Не удалось изменить строку %s в resolved-документе."
-                % line_number
-            )
-        return ok
 
     def _delete_line(self, tab_id, line_number):
-        if self._new_file_for_line(tab_id, line_number) is not None:
-            return self._edit_new_item_file(
-                tab_id,
-                line_number,
-                "delete",
-            )
-
-        ok = self.ctx.documents.apply_resolved_line_edit(
-            tab_id,
-            "delete",
-            line_number,
-        )
-        if not ok:
-            self.ctx.ui.show_error(
-                "Не удалось удалить строку %s в resolved-документе."
-                % line_number
-            )
-        return ok
+        return self._start_line_edit(tab_id, "delete", line_number)
 
     def _insert_line(self, tab_id, line_number, new_line):
-        if self._new_file_for_line(tab_id, line_number) is not None:
-            return self._edit_new_item_file(
-                tab_id,
-                line_number,
-                "insert",
-                new_line=new_line,
-            )
-
-        ok = self.ctx.documents.apply_resolved_line_edit(
+        return self._start_line_edit(
             tab_id,
             "insert",
             line_number,
-            str(new_line).rstrip("\r\n"),
+            new_line=new_line,
         )
-        if not ok:
-            self.ctx.ui.show_error(
-                "Не удалось вставить строку после %s в resolved-документе."
-                % line_number
-            )
-        return ok
 
     def _open_text_source(self, source):
         """Открыть XML-файл на строке объявления строки локализации."""
@@ -2412,59 +3143,109 @@ class ItemViewerFeature:
             return False
 
         project_name = self.ctx.ui.project_name() or "project"
-        item_path, xml_path = self.ctx.items.creation_paths(
-            scan_dir,
-            project_name,
-        )
+        catalog = self._catalog
+        outcome = {"ok": True}
 
-        item_text = self.ctx.documents.read_project_text(item_path)
-        xml_text = self.ctx.documents.read_project_text(xml_path)
-
-        known_sections = set(
-            self.ctx.services.ltx_declared_sections(item_text)
-        )
-        known_sections.update(
-            section_info.name.lower()
-            for section_info in (
-                getattr(self._catalog, "sections", ()) or ()
-            )
-        )
-
-        try:
-            plan = self.ctx.items.plan_item_creation(
-                item_text,
-                xml_text,
-                known_sections,
-                section,
-                parent,
-                self.ctx.items.parent_fields(self._catalog, parent),
+        def work(_log):
+            item_path, xml_path = self.ctx.items.creation_paths(
+                scan_dir,
                 project_name,
             )
-        except ValueError as exc:
-            self.ctx.ui.show_error(str(exc))
-            return False
+            item_text = self.ctx.documents.read_project_text(item_path)
+            xml_text = self.ctx.documents.read_project_text(xml_path)
 
-        if not self.ctx.documents.write_project_texts(
-            (
-                (item_path, plan.item_text),
-                (xml_path, plan.xml_text),
+            known_sections = set(
+                self.ctx.services.ltx_declared_sections(item_text)
             )
-        ):
-            return False
+            known_sections.update(
+                section_info.name.lower()
+                for section_info in (
+                    getattr(catalog, "sections", ()) or ()
+                )
+            )
 
-        self.ctx.ui.log(
-            "Проект: создан предмет [%s] (%s, %s)"
-            % (plan.section, item_path.name, xml_path.name)
+            try:
+                plan = self.ctx.items.plan_item_creation(
+                    item_text,
+                    xml_text,
+                    known_sections,
+                    section,
+                    parent,
+                    self.ctx.items.parent_fields(catalog, parent),
+                    project_name,
+                )
+            except ValueError as exc:
+                return {"error": str(exc)}
+            return {
+                "item_path": item_path,
+                "xml_path": xml_path,
+                "plan": plan,
+            }
+
+        def done(result, error):
+            if error is not None:
+                outcome["ok"] = False
+                self.ctx.ui.show_error(
+                    "Не удалось создать предмет [%s]:\n%s"
+                    % (section, error)
+                )
+                return
+            if not result:
+                outcome["ok"] = False
+                return
+            if result.get("error"):
+                outcome["ok"] = False
+                self.ctx.ui.show_error(str(result["error"]))
+                return
+
+            item_path = result["item_path"]
+            xml_path = result["xml_path"]
+            plan = result["plan"]
+
+            def saved(ok, save_error):
+                if not ok:
+                    outcome["ok"] = False
+                    self.ctx.ui.show_error(
+                        "Не удалось записать файлы предмета [%s]:\n%s"
+                        % (
+                            section,
+                            save_error or "неизвестная ошибка",
+                        )
+                    )
+                    return
+                self.ctx.ui.log(
+                    "Проект: создан предмет [%s] (%s, %s)"
+                    % (plan.section, item_path.name, xml_path.name)
+                )
+                self.ctx.ui.set_status(
+                    "Предмет [%s] добавлен в проект" % plan.section,
+                    6000,
+                )
+                self._mark_catalog_stale("создан предмет")
+                self._register_virtual_files(
+                    (item_path, plan.item_text),
+                    (xml_path, plan.xml_text),
+                )
+
+            started = self.ctx.documents.write_project_texts_async(
+                (
+                    (item_path, plan.item_text),
+                    (xml_path, plan.xml_text),
+                ),
+                on_done=saved,
+            )
+            if not started:
+                outcome["ok"] = False
+
+        started = self._run_task(
+            work,
+            done,
+            operation_key="items.create:%s" % str(section).lower(),
+            title="Создание предмета: %s" % section,
         )
-        self.ctx.ui.set_status(
-            "Предмет [%s] добавлен в проект" % plan.section,
-            6000,
-        )
-        self._register_virtual_files(
-            (item_path, plan.item_text),
-            (xml_path, plan.xml_text),
-        )
-        return True
+        if not self._background_available():
+            return bool(started and outcome["ok"])
+        return started
 
     def _register_virtual_files(self, *files):
         """Обновить VFS после создания файлов проекта.
@@ -2952,6 +3733,8 @@ class ItemCardView(QWidget):
         document_title="",
         preview=False,
         defer_field_refresh=False,
+        on_request_entry=None,
+        sync_fetch=True,
         parent=None,
     ):
         super().__init__(parent)
@@ -2985,6 +3768,8 @@ class ItemCardView(QWidget):
         self._document_title = str(document_title or "")
         self._preview = bool(preview)
         self._defer_field_refresh = bool(defer_field_refresh)
+        self._on_request_entry = on_request_entry
+        self._sync_fetch = bool(sync_fetch)
         self._entry = None
         self._pending_entry = _MISSING
         self._populating_fields = False
@@ -2992,6 +3777,7 @@ class ItemCardView(QWidget):
         self._saving = False
         self._shown_name = ""
         self._shown_description = ""
+        self._force_description_render = False
 
         self._placeholder = _placeholder_pixmap(
             self._palette("text_muted")
@@ -3247,9 +4033,16 @@ class ItemCardView(QWidget):
     def section(self):
         return self._section
 
-    def set_section(self, section):
+    def entry(self):
+        """Текущая показанная проекция (без обращения к документу)."""
+        return self._entry
+
+    def set_section(self, section, entry=_MISSING):
         self._section = str(section or "")
-        self.refresh()
+        if entry is _MISSING:
+            self.refresh()
+        else:
+            self.refresh(entry)
 
     def refresh_theme(self):
         border = self._palette("border")
@@ -3262,7 +4055,10 @@ class ItemCardView(QWidget):
             "QSplitter::handle:vertical:hover { "
             "background-color: %s; }" % (border, accent)
         )
-        self.refresh()
+        # Тема могла изменить цвет текста: заставляем описание
+        # перерисоваться, даже если сам текст не изменился.
+        self._force_description_render = True
+        self.refresh(self._entry)
 
     def refresh(self, entry=_MISSING):
         try:
@@ -3282,6 +4078,18 @@ class ItemCardView(QWidget):
             return
 
         if entry is _MISSING:
+            if not self._sync_fetch and self._on_request_entry is not None:
+                # В production карточка не имеет права синхронно
+                # собирать проекцию: показываем текущую, а владелец
+                # окна пришлёт готовую из фоновой задачи.
+                if self._section:
+                    try:
+                        self._on_request_entry(self._section)
+                    except Exception:
+                        log.exception(
+                            "Не удалось запросить карточку предмета"
+                        )
+                return
             try:
                 entry = self._get_entry() if self._get_entry else None
             except Exception:
@@ -3338,6 +4146,7 @@ class ItemCardView(QWidget):
 
     # -------------------------------------------------- отрисовка
     def _show_details(self, entry):
+        previous = self._entry
         self._entry = entry
         image = self._get_image(entry.section) if self._get_image else None
         self.icon_label.setPixmap(self._detail_pixmap(image))
@@ -3383,11 +4192,16 @@ class ItemCardView(QWidget):
                 self._text_source_editable(description_source)
             )
             self.description_panel.setVisible(has_description)
-            self.description_label.set_engine_text(
-                description_raw,
-                self._engine_color_defs(),
-                self._palette("text"),
-            )
+            if (
+                self._force_description_render
+                or description_raw != self._shown_description
+            ):
+                self.description_label.set_engine_text(
+                    description_raw,
+                    self._engine_color_defs(),
+                    self._palette("text"),
+                )
+            self._force_description_render = False
             self.description_label.set_edit_allowed(
                 description_editable
             )
@@ -3425,44 +4239,50 @@ class ItemCardView(QWidget):
         )
         self.meta_label.setText(meta)
 
-        self._populating_fields = True
-        self.fields_table.setUpdatesEnabled(False)
-        self.fields_table.clearContents()
-        self.fields_table.setRowCount(len(entry.fields))
-
-        any_editable = False
-
-        for row, field in enumerate(entry.fields):
-            key_item = QTableWidgetItem(field.key)
-            value_item = QTableWidgetItem(field.value)
-            value_item.setToolTip(field.value)
-
-            # Право на правку проверяет сама таблица в момент вызова:
-            # проект мог появиться уже после отрисовки карточки.
-            can_edit_field = field.line_number > 0
-            any_editable = any_editable or can_edit_field
-            for column, table_item in ((0, key_item), (1, value_item)):
-                flags = table_item.flags()
-                if can_edit_field:
-                    flags |= Qt.ItemIsEditable
-                else:
-                    flags &= ~Qt.ItemIsEditable
-                table_item.setFlags(flags)
-                self.fields_table.setItem(row, column, table_item)
-
-        self.fields_table.set_edit_allowed(self._can_edit)
-        self.fields_table.setEditTriggers(
-            (
-                QAbstractItemView.DoubleClicked
-                | QAbstractItemView.EditKeyPressed
-            )
-            if any_editable
-            else QAbstractItemView.NoEditTriggers
+        fields_changed = (
+            previous is None
+            or previous.section != entry.section
+            or previous.fields != entry.fields
         )
+        if fields_changed:
+            self._populating_fields = True
+            self.fields_table.setUpdatesEnabled(False)
+            self.fields_table.clearContents()
+            self.fields_table.setRowCount(len(entry.fields))
 
-        self.fields_table.resizeRowsToContents()
-        self.fields_table.setUpdatesEnabled(True)
-        self._populating_fields = False
+            any_editable = False
+
+            for row, field in enumerate(entry.fields):
+                key_item = QTableWidgetItem(field.key)
+                value_item = QTableWidgetItem(field.value)
+                value_item.setToolTip(field.value)
+
+                # Право на правку проверяет сама таблица в момент вызова:
+                # проект мог появиться уже после отрисовки карточки.
+                can_edit_field = field.line_number > 0
+                any_editable = any_editable or can_edit_field
+                for column, table_item in ((0, key_item), (1, value_item)):
+                    flags = table_item.flags()
+                    if can_edit_field:
+                        flags |= Qt.ItemIsEditable
+                    else:
+                        flags &= ~Qt.ItemIsEditable
+                    table_item.setFlags(flags)
+                    self.fields_table.setItem(row, column, table_item)
+
+            self.fields_table.set_edit_allowed(self._can_edit)
+            self.fields_table.setEditTriggers(
+                (
+                    QAbstractItemView.DoubleClicked
+                    | QAbstractItemView.EditKeyPressed
+                )
+                if any_editable
+                else QAbstractItemView.NoEditTriggers
+            )
+
+            self.fields_table.resizeRowsToContents()
+            self.fields_table.setUpdatesEnabled(True)
+            self._populating_fields = False
 
     @staticmethod
     def _raw_source_text(source, fallback=""):
@@ -3650,6 +4470,7 @@ class ItemCardView(QWidget):
             self.fields_table.setRowCount(0)
             self._shown_name = ""
             self._shown_description = ""
+            self._force_description_render = False
         finally:
             self._populating_text = False
 
@@ -3943,6 +4764,8 @@ class ItemViewerWindow(QDialog):
         on_redo=None,
         document_title="",
         defer_field_refresh=False,
+        defer_entry_refresh=False,
+        on_request_entry=None,
         parent=None,
     ):
         super().__init__(parent)
@@ -3972,11 +4795,11 @@ class ItemViewerWindow(QDialog):
         self._on_redo = on_redo
         self._document_title = str(document_title or "")
         self._defer_field_refresh = bool(defer_field_refresh)
+        self._defer_entry_refresh = bool(defer_entry_refresh)
+        self._on_request_entry = on_request_entry
 
         self._catalog = None
         self._images = {}
-        self._entries = []
-        self._model_items = {}
         self._updating = False
         self._populating_fields = False
         self._current_entry = None
@@ -4018,7 +4841,9 @@ class ItemViewerWindow(QDialog):
 
         # Модель + прокси: фильтрация меняет только прокси и не вызывает
         # setHidden() для тысяч элементов (именно это давало мерцание).
-        self.model = QStandardItemModel(self)
+        # Модель лёгкая: по объекту на видимую строку, а не на весь каталог.
+        self.model = ItemListModel(self)
+        self.model.set_icon_provider(self._gallery_icon)
         self.proxy = ItemFilterProxy(self)
         self.proxy.setSourceModel(self.model)
 
@@ -4067,7 +4892,9 @@ class ItemViewerWindow(QDialog):
         self.list_view.setIconSize(QSize(GALLERY_ICON_SIZE, GALLERY_ICON_SIZE))
         self.list_view.setGridSize(QSize(128, 146))
         self.list_view.setWordWrap(True)
-        self.list_view.setUniformItemSizes(False)
+        # Сетка фиксированная: не заставляем вид запрашивать иконку и
+        # sizeHint у каждой строки каталога при раскладке.
+        self.list_view.setUniformItemSizes(True)
         self.list_view.setSpacing(4)
         self.list_view.setSelectionMode(
             QAbstractItemView.SingleSelection
@@ -4104,6 +4931,8 @@ class ItemViewerWindow(QDialog):
             document_title=self._document_title,
             preview=True,
             defer_field_refresh=self._defer_field_refresh,
+            on_request_entry=self._request_entry_for_section,
+            sync_fetch=not self._defer_entry_refresh,
         )
         splitter.addWidget(self.card)
 
@@ -4142,17 +4971,24 @@ class ItemViewerWindow(QDialog):
         )
 
     # -------------------------------------------------- наполнение
-    def set_catalog(self, catalog, images):
-        """Полностью пересобрать модель под новый каталог."""
+    def set_catalog(self, catalog, images, rows=None):
+        """Применить готовый каталог: O(1) на создание строк модели.
+
+        ``rows`` собирает фоновая задача. Без них (тесты, прямой вызов)
+        строки собираются здесь; Qt-объекты на каждый предмет не
+        создаются в любом случае.
+        """
         self._catalog = catalog
         self._images = images or {}
+        if rows is None:
+            rows = build_item_rows(catalog.items)
 
         source = (
             catalog.source_path.name
             if catalog.source_path is not None
             else "не найден"
         )
-        info = "Источник: %s • предметов: %d" % (source, len(catalog.items))
+        info = "Источник: %s • предметов: %d" % (source, len(rows))
         if catalog.warnings:
             info += "\n" + "\n".join(catalog.warnings)
         self.info_label.setText(info)
@@ -4161,17 +4997,12 @@ class ItemViewerWindow(QDialog):
         self._updating = True
         self.list_view.setUpdatesEnabled(False)
 
-        self.model.clear()
-        self._model_items = {}
-        self._entries = list(catalog.items)
-        self._entries.sort(key=lambda item: item.section.lower())
+        self.model.set_rows(rows)
+        self.model.set_icon_provider(self._gallery_icon)
 
         # Список kind: обычные строки, выбранные подсвечиваются темой.
         kinds = sorted(
-            {
-                (entry.field("kind") or "").strip()
-                for entry in self._entries
-            },
+            {row.kind for row in rows},
             key=lambda kind: (kind == "", kind.lower()),
         )
 
@@ -4184,19 +5015,6 @@ class ItemViewerWindow(QDialog):
         self.kind_list.selectAll()
         self.kind_list.blockSignals(False)
 
-        for entry in self._entries:
-            image = self._images.get(entry.section)
-            pixmap = self._gallery_pixmap(image)
-
-            item = QStandardItem(QIcon(pixmap), self._item_label(entry))
-            item.setEditable(False)
-            item.setData(entry, ENTRY_ROLE)
-            item.setData(self._search_text(entry), SEARCH_ROLE)
-            item.setData((entry.field("kind") or "").strip(), KIND_ROLE)
-            item.setToolTip(self._entry_tooltip(entry))
-            self.model.appendRow(item)
-            self._model_items[entry.section] = item
-
         self.proxy.set_filters(
             self.filter_edit.text(),
             self._selected_kinds(),
@@ -4205,7 +5023,7 @@ class ItemViewerWindow(QDialog):
         self._updating = False
 
         self._current_entry = None
-        self.card.set_section(None)
+        self.card.set_section(None, None)
         self._select_first_visible()
 
     def _first_entry(self):
@@ -4216,7 +5034,7 @@ class ItemViewerWindow(QDialog):
     def _select_first_visible(self):
         entry = self._first_entry()
         if entry is None:
-            self.card.set_section(None)
+            self.card.set_section(None, None)
             return
 
         was_updating = self._updating
@@ -4225,16 +5043,13 @@ class ItemViewerWindow(QDialog):
         self._updating = was_updating
 
         self._current_entry = entry
-        self.card.set_section(entry.section)
+        self.card.set_section(entry.section, entry)
 
     def _entry_from_index(self, index):
         if index is None or not index.isValid():
             return None
         source = self.proxy.mapToSource(index)
-        item = self.model.itemFromIndex(source)
-        if item is None:
-            return None
-        return item.data(ENTRY_ROLE)
+        return self.model.entry_at(source.row())
 
     def _gallery_pixmap(self, image):
         if image is None or image.isNull():
@@ -4253,59 +5068,9 @@ class ItemViewerWindow(QDialog):
             )
         return pixmap
 
-    @staticmethod
-    def _item_label(entry):
-        """Короткая сводка полей прямо в списке предметов."""
-        parts = []
-        kind = entry.field("kind")
-        weight = entry.field("inv_weight")
-        cost = entry.field("cost")
-        if kind:
-            parts.append(str(kind))
-        if weight:
-            parts.append("вес %s" % weight)
-        if cost:
-            parts.append("цена %s" % cost)
-
-        if not parts:
-            return entry.section
-        return "%s\n%s" % (entry.section, " • ".join(parts))
-
-    def _entry_tooltip(self, entry):
-        parts = [entry.section]
-        if entry.name_text:
-            parts.append(entry.name_text)
-        icon_texture = entry.field("icons_texture") or entry.icon_texture
-        parts.append("icons_texture: %s" % icon_texture)
-        parts.append(
-            "inv_grid: x=%d, y=%d, %d×%d"
-            % (
-                entry.icon_x,
-                entry.icon_y,
-                entry.icon_width,
-                entry.icon_height,
-            )
-        )
-        if entry.icon_path is None:
-            parts.append("Текстура не найдена")
-        else:
-            parts.append(str(entry.icon_path))
-        return "\n".join(parts)
-
-    @staticmethod
-    def _search_text(entry):
-        """Строка для прокси-фильтра: секция и основные поля."""
-        return " ".join(
-            [
-                entry.section,
-                entry.field("kind") or "",
-                entry.field("inv_name") or "",
-                entry.field("description") or "",
-                entry.field("$spawn") or "",
-                getattr(entry, "name_text", "") or "",
-                getattr(entry, "description_text", "") or "",
-            ]
-        ).lower()
+    def _gallery_icon(self, section):
+        """QIcon только для строки, которую реально спросил вид."""
+        return QIcon(self._gallery_pixmap(self._images.get(section)))
 
     # -------------------------------------------------- выбор
     def _on_item_context_menu(self, position):
@@ -4338,41 +5103,47 @@ class ItemViewerWindow(QDialog):
         entry = self._entry_from_index(current)
         if entry is None:
             self._current_entry = None
-            self.card.set_section(None)
+            self.card.set_section(None, None)
             return
 
         if entry is self._current_entry:
             return
 
         self._current_entry = entry
-        self.card.set_section(entry.section)
+        self.card.set_section(entry.section, entry)
+
+    def _request_entry_for_section(self, section):
+        """Фоновая пересборка выбранного предмета (без UI-потока)."""
+        if self._on_request_entry is not None:
+            try:
+                self._on_request_entry(section)
+            except Exception:
+                log.exception("Не удалось запросить проекцию предмета")
 
     def _live_entry(self):
         section = self.card.section()
         if self._on_item_entry is not None:
             return self._on_item_entry(section)
-        return self._entry_for_section(section)
+        return self.entry_for_section(section)
 
-    def _entry_for_section(self, section):
-        wanted = str(section or "").lower()
-        for entry in self._entries:
-            if entry.section.lower() == wanted:
-                return entry
-        return None
+    def entry_for_section(self, section):
+        row_index = self.model.index_of(section)
+        if row_index < 0:
+            return None
+        return self.model.entry_at(row_index)
 
     def select_section(self, section) -> bool:
         """Выбрать предмет в каталоге по имени секции."""
-        entry = self._entry_for_section(section)
-        if entry is None:
+        row_index = self.model.index_of(section)
+        if row_index < 0:
             return False
-        for row in range(self.proxy.rowCount()):
-            index = self.proxy.index(row, 0)
-            candidate = self._entry_from_index(index)
-            if candidate is not None and candidate.section == entry.section:
-                self.list_view.setCurrentIndex(index)
-                self.list_view.scrollTo(index)
-                return True
-        return False
+        source_index = self.model.index(row_index, 0)
+        index = self.proxy.mapFromSource(source_index)
+        if not index.isValid():
+            return False
+        self.list_view.setCurrentIndex(index)
+        self.list_view.scrollTo(index)
+        return True
 
     def _image_for(self, section):
         return self._images.get(section)
@@ -4387,47 +5158,9 @@ class ItemViewerWindow(QDialog):
             self._remove_section(section)
             return
 
-        replaced = False
-        for index, existing in enumerate(self._entries):
-            if existing.section == entry.section:
-                self._entries[index] = entry
-                replaced = True
-                break
-        if not replaced:
-            self._entries.append(entry)
+        if not self.model.update_entry(entry.section, entry):
+            self.model.append_entry(entry)
 
-        model_item = self._model_items.get(entry.section)
-        if model_item is None:
-            item = QStandardItem(
-                QIcon(
-                    self._gallery_pixmap(
-                        self._images.get(entry.section)
-                    )
-                ),
-                self._item_label(entry),
-            )
-            item.setEditable(False)
-            item.setData(entry, ENTRY_ROLE)
-            item.setData(self._search_text(entry), SEARCH_ROLE)
-            item.setData(
-                (entry.field("kind") or "").strip(),
-                KIND_ROLE,
-            )
-            item.setToolTip(self._entry_tooltip(entry))
-            self.model.appendRow(item)
-            self._model_items[entry.section] = item
-            model_item = item
-        else:
-            model_item.setData(entry, ENTRY_ROLE)
-            model_item.setData(self._search_text(entry), SEARCH_ROLE)
-            model_item.setData(
-                (entry.field("kind") or "").strip(),
-                KIND_ROLE,
-            )
-            model_item.setText(self._item_label(entry))
-            model_item.setToolTip(self._entry_tooltip(entry))
-
-        self.proxy.invalidateFilter()
         if (
             self._current_entry is not None
             and self._current_entry.section == entry.section
@@ -4436,31 +5169,15 @@ class ItemViewerWindow(QDialog):
             self.card.refresh(entry)
 
     def _remove_section(self, section):
-        wanted = str(section or "").lower()
-        if not wanted:
+        if not self.model.remove_section(section):
             return
-        self._entries = [
-            entry
-            for entry in self._entries
-            if entry.section.lower() != wanted
-        ]
-        model_item = self._model_items.pop(wanted, None)
-        if model_item is None:
-            for key, candidate in list(self._model_items.items()):
-                if str(key).lower() == wanted:
-                    model_item = self._model_items.pop(key)
-                    break
-        if model_item is not None:
-            row = self.model.row(model_item)
-            if row >= 0:
-                self.model.removeRow(row)
-        self.proxy.invalidateFilter()
         if (
             self._current_entry is not None
-            and self._current_entry.section.lower() == wanted
+            and self._current_entry.section.lower()
+            == str(section or "").lower()
         ):
             self._current_entry = None
-            self.card.set_section(None)
+            self.card.set_section(None, None)
 
     # -------------------------------------------------- фильтр / кнопки
     def closeEvent(self, event):
@@ -4470,7 +5187,7 @@ class ItemViewerWindow(QDialog):
 
     def showEvent(self, event):
         super().showEvent(event)
-        self.card.refresh()
+        self.card.refresh(self._current_entry)
 
     def _request_save(self):
         if self._on_save is not None:
@@ -4481,13 +5198,16 @@ class ItemViewerWindow(QDialog):
         self._filter_timer.start()
 
     def _selected_kinds(self):
-        """Выбранные kind или None, если список kind пуст."""
+        """Выбранные kind или None, если выбраны все."""
         if self.kind_list.count() == 0:
             return None
-        return {
+        selected = {
             str(item.data(Qt.UserRole) or "")
             for item in self.kind_list.selectedItems()
         }
+        if len(selected) == self.kind_list.count():
+            return None
+        return selected
 
     def _on_kind_selection_changed(self):
         if self._updating:
@@ -4512,12 +5232,12 @@ class ItemViewerWindow(QDialog):
 
         if entry is None:
             self._current_entry = None
-            self.card.set_section(None)
+            self.card.set_section(None, None)
             return
 
         if entry is not previous:
             self._current_entry = entry
-            self.card.set_section(entry.section)
+            self.card.set_section(entry.section, entry)
 
     def _restore_or_first_entry(self, previous):
         """Сохранить выбранный предмет, если он прошёл фильтр."""
@@ -4546,6 +5266,17 @@ class ItemViewerWindow(QDialog):
             if self._refresh_pending
             else "Обновить каталог"
         )
+        self._update_refresh_style()
+
+    def _update_refresh_style(self):
+        role = "attention" if self._refresh_pending else ""
+        if self.refresh_btn.property("role") == role:
+            return
+        self.refresh_btn.setProperty("role", role)
+        style = self.refresh_btn.style()
+        style.unpolish(self.refresh_btn)
+        style.polish(self.refresh_btn)
+        self.refresh_btn.update()
 
     def _refresh(self):
         if self._on_refresh is not None:
@@ -4605,7 +5336,9 @@ class ItemViewerWindow(QDialog):
         self._placeholder = _placeholder_pixmap(
             self._palette("text_muted")
         )
+        self.model.clear_icons()
         self.card.refresh_theme()
+        self._update_refresh_style()
         self.update()
 
     def _palette(self, name, fallback=None):

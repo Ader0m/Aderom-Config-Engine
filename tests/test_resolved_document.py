@@ -70,6 +70,7 @@ class ResolvedDocumentTest(unittest.TestCase):
         self.assertEqual(doc.current_text, "[a]\nx = 9\n[b]\ny = 2\n")
         self.assertEqual(doc.line_sources[1], None)
         self.assertEqual(doc.revision, 1)
+        self.assertIsNone(doc.take_sources_edit())
 
     def test_apply_line_edit_insert_and_delete_sources(self):
         doc = self._make()
@@ -79,6 +80,7 @@ class ResolvedDocumentTest(unittest.TestCase):
             "[a]\nx = 1\nz = 3\n[b]\ny = 2\n",
         )
         self.assertEqual(len(doc.line_sources), doc.line_count)
+        self.assertEqual(doc.take_sources_edit(), ("insert", 2))
 
         self.assertTrue(doc.apply_line_edit("delete", 3))
         self.assertEqual(
@@ -86,6 +88,7 @@ class ResolvedDocumentTest(unittest.TestCase):
             "[a]\nx = 1\n[b]\ny = 2\n",
         )
         self.assertEqual(len(doc.line_sources), doc.line_count)
+        self.assertEqual(doc.take_sources_edit(), ("delete", 2))
 
     def test_apply_line_edit_invalid_line_is_rolled_back(self):
         doc = self._make()

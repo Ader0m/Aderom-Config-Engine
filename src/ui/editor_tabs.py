@@ -178,11 +178,14 @@ class EditorTabs(QTabWidget):
             self._tab_dirty.discard(str(tab_id))
         return True
 
-    def mark_tab_clean(self, tab_id):
+    def mark_tab_clean(self, tab_id, text=None):
         widget = self._tab_ids.get(tab_id)
         marker = getattr(widget, "mark_clean", None)
         if callable(marker):
-            marker()
+            if text is None:
+                marker()
+            else:
+                marker(text)
         self.set_tab_dirty(tab_id, False)
 
     def set_editable(self, editable):

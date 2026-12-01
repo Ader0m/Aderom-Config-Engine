@@ -127,10 +127,17 @@ class PrebuildService:
     результаты; новая ревизия overlay собирается следующим проходом.
     """
 
-    def __init__(self, resolver, xml_resolver=None, workers=None):
+    def __init__(
+        self,
+        resolver,
+        xml_resolver=None,
+        workers=None,
+        budget=None,
+    ):
         self._resolver = resolver
         self._xml_resolver = xml_resolver
         self._workers = workers
+        self._budget = budget
         self._lock = threading.RLock()
         self._thread = None
         self._pool = None
@@ -647,11 +654,25 @@ class PrebuildService:
             for path, key, *rest in missing
         ]
         pool = None
+        budget_granted = 0
         try:
+            if self._budget is not None:
+                budget_granted = self._budget.acquire(
+                    min(workers, max(1, len(jobs))),
+                    stop_event,
+                )
+                if budget_granted <= 0:
+                    return
+            else:
+                budget_granted = min(workers, max(1, len(jobs)))
+
+            if stop_event.is_set():
+                return
+
             ctx = mp.get_context("spawn")
             try:
                 pool = ctx.Pool(
-                    processes=min(workers, max(1, len(jobs))),
+                    processes=budget_granted,
                     initializer=initializer,
                     initargs=initargs,
                 )
@@ -688,6 +709,8 @@ class PrebuildService:
                 self._log_progress(stop_event, jobs)
         finally:
             self._close_pool(pool, stop_event)
+            if self._budget is not None and budget_granted:
+                self._budget.release(budget_granted)
 
     @staticmethod
     def _close_pool(pool, stop_event):

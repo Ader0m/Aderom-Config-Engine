@@ -1107,37 +1107,51 @@ class ResolvedDocumentPlatformTest(unittest.TestCase):
 
             self.assertFalse(api.project.get_draft(path).is_dirty)
 
-    def test_write_project_texts_rolls_back_on_failure(self):
+    def test_write_project_texts_async_rolls_back_on_failure(self):
         from unittest.mock import patch
 
         from app.projects import ProjectError
 
         with tempfile.TemporaryDirectory() as d:
             api, _events = self._api(d)
+            tasks = _DeferredTasks()
+            api.tasks = tasks
             first = Path(d) / "first.ltx"
             second = Path(d) / "second.ltx"
             api.project.save_draft(first, "old")
 
-            original_save = api.project.save_draft
+            original_write = api.project.write_staged_draft
             calls = {"count": 0}
 
-            def failing_save(path, text=None, **kwargs):
+            def failing_write(path, target, payload, revision):
                 calls["count"] += 1
                 if calls["count"] == 2:
                     raise ProjectError("disk full")
-                return original_save(path, text, **kwargs)
+                return original_write(path, target, payload, revision)
 
+            done = []
             with patch.object(
                 api.project,
-                "save_draft",
-                side_effect=failing_save,
+                "write_staged_draft",
+                side_effect=failing_write,
             ):
-                self.assertFalse(
-                    api.write_project_texts(
-                        ((first, "new"), (second, "new"))
+                self.assertTrue(
+                    api.write_project_texts_async(
+                        ((first, "new"), (second, "new")),
+                        on_done=lambda ok, error: done.append(
+                            (ok, error)
+                        ),
                     )
                 )
+                self.assertEqual(len(tasks.calls), 1)
+                work, on_done = tasks.calls[0]
+                try:
+                    work(lambda _message: None)
+                except Exception as exc:
+                    on_done(None, exc)
 
+            self.assertEqual(done[0][0], False)
+            self.assertIsNotNone(done[0][1])
             self.assertEqual(api.project.get_text(first), "old")
             self.assertIsNone(api.project.get_text(second))
 

@@ -97,6 +97,18 @@ class _DocumentOwnerPlatform:
                                  owner=None):
         return self._record("line_edit", owner)
 
+    def apply_resolved_line_edit_async(
+        self,
+        tab_id,
+        action,
+        line_number,
+        text="",
+        section="",
+        on_done=None,
+        owner=None,
+    ):
+        return self._record("line_edit_async", owner)
+
     def apply_resolved_field_edit(self, tab_id, section, key, value,
                                   owner=None):
         return self._record("field_edit", owner)
@@ -395,6 +407,9 @@ class SdkAdapterTest(unittest.TestCase):
         self.assertTrue(documents.apply_resolved_line_edit(
             "tab", "replace", 2, "x = 1",
         ))
+        self.assertTrue(documents.apply_resolved_line_edit_async(
+            "tab", "replace", 2, "x = 1",
+        ))
         self.assertTrue(documents.apply_resolved_field_edit(
             "tab", "section", "key", "value",
         ))
@@ -433,6 +448,7 @@ class SdkAdapterTest(unittest.TestCase):
             [call[0] for call in platform.calls],
             [
                 "line_edit",
+                "line_edit_async",
                 "field_edit",
                 "rename",
                 "field_edit_async",

@@ -601,6 +601,39 @@ class ProjectServiceTest(unittest.TestCase):
                 service.get_resolved_draft("resolved:tab").is_dirty
             )
 
+    def test_resolved_value_edit_keeps_line_sources_object(self):
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d) / "projects"
+            source = Path(d) / "a.ltx"
+            service = ProjectService(base)
+            service.create("Sources")
+            sources = (None, None, None)
+
+            service.update_resolved_draft(
+                "resolved:tab",
+                source,
+                "RESOLVED: a.ltx",
+                "[a]\nx = 3\n",
+                "[a]\nx = 3\n",
+                line_sources=sources,
+            )
+            draft = service.get_resolved_draft("resolved:tab")
+            self.assertIs(draft.line_sources, sources)
+
+            service.update_resolved_draft(
+                "resolved:tab",
+                source,
+                "RESOLVED: a.ltx",
+                "[a]\nx = 3\n",
+                "[a]\nx = 4\n",
+                line_sources=sources,
+            )
+
+            self.assertIs(
+                service.get_resolved_draft("resolved:tab").line_sources,
+                sources,
+            )
+
     def test_content_revision_tracks_changes_not_saves(self):
         with tempfile.TemporaryDirectory() as d:
             service = ProjectService(Path(d) / "projects")

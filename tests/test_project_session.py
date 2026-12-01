@@ -202,10 +202,14 @@ class ProjectServiceSessionTest(unittest.TestCase):
     def test_status_text_uses_snapshot(self):
         self.service.create("Snapshot")
         self.assertIn("Проект: Snapshot", self.service.status_text())
-        self.assertIn("режим: root", self.service.status_text())
+        self.assertIn("LTX: root", self.service.status_text())
+        self.assertIn("XML: подмена", self.service.status_text())
 
         self.service.set_patch_mode("on_file")
-        self.assertIn("режим: on_file", self.service.status_text())
+        self.assertIn("LTX: on_file", self.service.status_text())
+
+        self.service.set_xml_patch_mode("xml_override")
+        self.assertIn("XML: override", self.service.status_text())
 
     def test_close_deactivates_project(self):
         self.service.create("Closing")

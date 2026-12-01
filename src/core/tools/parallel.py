@@ -11,6 +11,62 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
+
+
+class ProcessBudget:
+    """Общий лимит одновременно занятых процессных слотов.
+
+    Бюджет не создаёт процессы сам. Его делят общий ``ProcessExecutor`` и
+    ``PrebuildService``: каждый берёт слоты на время прохода и возвращает
+    их после завершения. Это не даёт двум пулам одновременно занять
+    больше процессоров, чем разрешено настройкой.
+    """
+
+    def __init__(self, total):
+        self._condition = threading.Condition()
+        self._total = max(1, int(total or 1))
+        self._used = 0
+
+    @property
+    def total(self) -> int:
+        with self._condition:
+            return self._total
+
+    @property
+    def used(self) -> int:
+        with self._condition:
+            return self._used
+
+    def set_total(self, total):
+        """Изменить лимит; уже выданные слоты не отбираются."""
+        with self._condition:
+            self._total = max(1, int(total or 1))
+            self._condition.notify_all()
+
+    def acquire(self, wanted, stop_event=None) -> int:
+        """Зарезервировать до ``wanted`` слотов.
+
+        Возвращает фактически выданное число. Если ``stop_event``
+        выставлен, ожидание прекращается и возвращается ``0``.
+        """
+        wanted = max(1, int(wanted or 1))
+        with self._condition:
+            while self._used >= self._total:
+                if stop_event is not None and stop_event.is_set():
+                    return 0
+                self._condition.wait(timeout=0.2)
+            granted = min(wanted, self._total - self._used)
+            self._used += granted
+            return granted
+
+    def release(self, count):
+        count = max(0, int(count or 0))
+        if not count:
+            return
+        with self._condition:
+            self._used = max(0, self._used - count)
+            self._condition.notify_all()
 
 
 def default_workers(env_var, max_workers=None) -> int:
@@ -40,12 +96,13 @@ def default_workers(env_var, max_workers=None) -> int:
 def can_spawn_processes() -> bool:
     """Можно ли безопасно поднять ``spawn``-пул.
 
-    Из ``python -c``/stdin и из замороженного приложения дочерний процесс
-    не сможет импортировать ``__main__`` и зависнет навсегда. В этом
-    случае лучше сразу работать последовательно.
+    Из ``python -c``/stdin дочерний процесс не сможет импортировать
+    ``__main__`` и зависнет навсегда. В замороженном приложении spawn
+    работает только при вызове ``multiprocessing.freeze_support()`` в
+    точке входа; composition root делает это до создания пулов.
     """
     if getattr(sys, "frozen", False):
-        return False
+        return True
 
     main = sys.modules.get("__main__")
     path = getattr(main, "__file__", None)

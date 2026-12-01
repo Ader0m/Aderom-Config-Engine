@@ -46,6 +46,21 @@ class _Platform:
         self.applied.append((tab_id, action, line_number, text))
         return True
 
+    def apply_resolved_line_edit_async(
+        self,
+        tab_id,
+        action,
+        line_number,
+        text="",
+        section="",
+        on_done=None,
+        owner=None,
+    ):
+        self.applied.append((tab_id, action, line_number, text))
+        if on_done is not None:
+            on_done(True, None)
+        return True
+
 
 class DocumentApiAdapterTest(unittest.TestCase):
     def _adapter(self):
@@ -70,6 +85,26 @@ class DocumentApiAdapterTest(unittest.TestCase):
             platform.applied,
             [("tab", "replace", 2, "x")],
         )
+
+    def test_async_line_edit_is_delegated(self):
+        platform, _events, adapter = self._adapter()
+        done = []
+
+        self.assertTrue(
+            adapter.apply_resolved_line_edit_async(
+                "tab",
+                "replace",
+                2,
+                "x = 1",
+                on_done=lambda ok, error: done.append((ok, error)),
+            )
+        )
+
+        self.assertEqual(
+            platform.applied,
+            [("tab", "replace", 2, "x = 1")],
+        )
+        self.assertEqual(done, [(True, None)])
 
     def test_subscribe_receives_document_changes(self):
         _platform, events, adapter = self._adapter()

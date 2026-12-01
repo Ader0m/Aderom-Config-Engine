@@ -12,7 +12,7 @@ UI-слой НЕ меняет базовое дерево: он строит п�
 
 from pathlib import Path
 
-from PyQt5.QtCore import Qt, pyqtSignal
+from PyQt5.QtCore import Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QBrush, QColor
 from PyQt5.QtWidgets import QStyle, QTreeWidget, QTreeWidgetItem
 
@@ -109,6 +109,8 @@ class FileTreeWidget(QTreeWidget):
 
         self.setHeaderLabels(["Имя", "Файлов в дереве", "Прямых детей"])
         self.setColumnWidth(0, 520)
+        self._dir_icon = self.style().standardIcon(QStyle.SP_DirIcon)
+        self._file_icon = self.style().standardIcon(QStyle.SP_FileIcon)
 
         self.setSortingEnabled(True)
         self.sortByColumn(1, Qt.DescendingOrder)
@@ -286,10 +288,7 @@ class FileTreeWidget(QTreeWidget):
                     [name, str(total), str(direct)]
                 )
                 item.setData(0, Qt.UserRole, folder_key)
-                item.setIcon(
-                    0,
-                    self.style().standardIcon(QStyle.SP_DirIcon),
-                )
+                item.setIcon(0, self._dir_icon)
                 self._folder_items[folder_key] = item
                 self._child_index[(parent_key, name)] = item
                 parent_item.addChild(item)
@@ -299,10 +298,7 @@ class FileTreeWidget(QTreeWidget):
                 key = str(path)
                 item = SortableTreeWidgetItem([path.name, "1", "0"])
                 item.setData(0, Qt.UserRole, key)
-                item.setIcon(
-                    0,
-                    self.style().standardIcon(QStyle.SP_FileIcon),
-                )
+                item.setIcon(0, self._file_icon)
                 self._path_to_item[key] = item
                 self._child_index[(parent_key, path.name)] = item
                 parent_item.addChild(item)
@@ -313,35 +309,57 @@ class FileTreeWidget(QTreeWidget):
 
     # -------------------------------------------------- наполнение узлов
     def _populate(self, parent_item, parent_key, entries):
-        dir_icon = self.style().standardIcon(QStyle.SP_DirIcon)
+        entries = list(entries or ())
+        if not entries:
+            return
 
         # Массовая вставка: отключаем сортировку и перерисовку, иначе Qt
         # пересортировывает детей на КАЖДОМ addChild -> O(N^2) на 3k узлов.
         sorting_was = self.isSortingEnabled()
         self.setSortingEnabled(False)
         self.setUpdatesEnabled(False)
-        try:
-            for e in entries:
-                if e[0] == "folder":
-                    _, name, fkey, total, direct = e
-                    item = SortableTreeWidgetItem([name, str(total), str(direct)])
-                    item.setData(0, Qt.UserRole, fkey)
-                    item.setIcon(0, dir_icon)
-                    self._folder_items[fkey] = item
-                    self._child_index[(parent_key, name)] = item
-                    item.addChild(SortableTreeWidgetItem())
-                    parent_item.addChild(item)
-                else:
-                    self._add_node(parent_item, e[1], parent_key)
-        finally:
-            self.setUpdatesEnabled(True)
-            if sorting_was:
-                self.setSortingEnabled(True)
-            # ОДИН проход сортировки на всё наполненное событие
-            self.sortByColumn(
-                self.sortColumn(),
-                self.header().sortIndicatorOrder(),
-            )
+        state = {"index": 0}
+
+        def finish():
+            try:
+                self.setUpdatesEnabled(True)
+                if sorting_was:
+                    self.setSortingEnabled(True)
+                # ОДИН проход сортировки на всё наполненное событие
+                self.sortByColumn(
+                    self.sortColumn(),
+                    self.header().sortIndicatorOrder(),
+                )
+            except RuntimeError:
+                pass
+
+        def step():
+            try:
+                end = min(len(entries), state["index"] + 100)
+                for e in entries[state["index"]:end]:
+                    if e[0] == "folder":
+                        _, name, fkey, total, direct = e
+                        item = SortableTreeWidgetItem(
+                            [name, str(total), str(direct)]
+                        )
+                        item.setData(0, Qt.UserRole, fkey)
+                        item.setIcon(0, self._dir_icon)
+                        self._folder_items[fkey] = item
+                        self._child_index[(parent_key, name)] = item
+                        item.addChild(SortableTreeWidgetItem())
+                        parent_item.addChild(item)
+                    else:
+                        self._add_node(parent_item, e[1], parent_key)
+            except RuntimeError:
+                # Дерево пересобрано, пока пачка ещё добавлялась.
+                return
+            state["index"] = end
+            if end < len(entries):
+                QTimer.singleShot(0, step)
+            else:
+                finish()
+
+        step()
     
     def _add_node(self, parent_item, path, parent_key=None):
         key = str(path)
@@ -368,7 +386,7 @@ class FileTreeWidget(QTreeWidget):
             [name, str(f.subtree_counts.get(path, 1)), str(direct)],
         )
         item.setData(0, Qt.UserRole, key)
-        item.setIcon(0, self.style().standardIcon(QStyle.SP_FileIcon))
+        item.setIcon(0, self._file_icon)
         if key in self._changed:
             item.setForeground(0, self._changed_brush)
         self._path_to_item[key] = item
@@ -406,8 +424,8 @@ class FileTreeWidget(QTreeWidget):
             return
 
         item.takeChildren()
-        self._populate(item, key, entries)
         self._populated.add(key)
+        self._populate(item, key, entries)
 
     # -------------------------------------------------- изменения проекта
     def set_changed_paths(self, paths):
@@ -415,6 +433,7 @@ class FileTreeWidget(QTreeWidget):
 
         Набор хранится на всё время жизни дерева: файлы добавляются
         лениво, и цвет должен примениться при создании их элементов.
+        Перекрашиваются только изменившие флаг узлы, а не всё дерево.
         """
         changed = {
             str(Path(path))
@@ -423,31 +442,53 @@ class FileTreeWidget(QTreeWidget):
         }
         if changed == self._changed:
             return
+        previous = self._changed
         self._changed = changed
-        self._apply_changed_colors()
+        self._apply_changed_colors(previous)
 
-    def _apply_changed_colors(self):
-        for key, item in self._path_to_item.items():
-            if key in self._changed:
+    def _apply_changed_colors(self, previous=None, force=False):
+        if force or previous is None:
+            added = set(self._changed)
+            removed = set()
+        else:
+            added = self._changed - previous
+            removed = previous - self._changed
+
+        for key in added:
+            item = self._path_to_item.get(key)
+            if item is not None:
                 item.setForeground(0, self._changed_brush)
-            else:
+        for key in removed:
+            item = self._path_to_item.get(key)
+            if item is not None:
                 item.setForeground(0, QBrush())
 
     # -------------------------------------------------- поиск: подсветка
-    def highlight(self, paths):
-        self._highlight = {str(p) for p in paths}
+    def highlight(self, paths, force=False):
+        wanted = {str(p) for p in paths}
+        if not force and wanted == self._highlight:
+            return
+        previous = self._highlight
+        self._highlight = wanted
+        added = wanted if force else wanted - previous
+        removed = set() if force else previous - wanted
 
-        for key, item in self._path_to_item.items():
-            if key in self._highlight:
+        for key in added:
+            item = self._path_to_item.get(key)
+            if item is not None:
                 item.setBackground(0, self.HL_COLOR)
-            else:
+        for key in removed:
+            item = self._path_to_item.get(key)
+            if item is not None:
                 item.setBackground(0, QBrush())
 
     def clear_highlight(self):
+        previous = self._highlight
         self._highlight = set()
-
-        for item in self._path_to_item.values():
-            item.setBackground(0, QBrush())
+        for key in previous:
+            item = self._path_to_item.get(key)
+            if item is not None:
+                item.setBackground(0, QBrush())
 
     def refresh_theme(self):
         self.HL_COLOR = QColor(
@@ -456,8 +497,8 @@ class FileTreeWidget(QTreeWidget):
         self._changed_brush = QBrush(
             QColor(theme_service().palette.syn_comment)
         )
-        self.highlight(self._highlight)
-        self._apply_changed_colors()
+        self.highlight(self._highlight, force=True)
+        self._apply_changed_colors(force=True)
         self.viewport().update()
 
     # -------------------------------------------------- поиск: показать узел

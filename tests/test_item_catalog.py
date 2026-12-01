@@ -9,6 +9,8 @@ from tests.helpers import touch_after, write_text
 from tests.support import SRC  # noqa: F401
 
 from app.features.items.catalog import DEFAULT_ICON_TEXTURE, ItemCatalogService
+from app.processes import ProcessExecutor
+from core.api.parallel import can_spawn_processes
 from core.cache.service import CacheService
 
 
@@ -170,6 +172,24 @@ class ItemCatalogTest(unittest.TestCase):
             reuse_snapshot_cache=True,
         )
         self.assertTrue(catalog.items)
+        self.assertEqual(
+            [item.section for item in catalog.items],
+            ["alpha_item", "base_item", "beta_item"],
+        )
+
+    def test_large_catalog_can_be_built_in_process(self):
+        if not can_spawn_processes():
+            self.skipTest("spawn недоступен в этом окружении")
+        forest = self._forest()
+        text = ITEMS_TEXT + ("\n" * 400_000)
+        executor = ProcessExecutor(workers=2)
+        self.addCleanup(executor.shutdown)
+
+        catalog = _service(
+            _FakeResolver(ITEMS_TEXT),
+            process_executor=executor,
+        ).build(forest, resolved_text=text)
+
         self.assertEqual(
             [item.section for item in catalog.items],
             ["alpha_item", "base_item", "beta_item"],

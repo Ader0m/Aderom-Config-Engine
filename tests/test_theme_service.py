@@ -11,6 +11,7 @@ from ui.platform.theme import (
     DEFAULT_PALETTE,
     ThemeService,
     apply_theme,
+    build_stylesheet,
     theme_service,
 )
 
@@ -51,6 +52,11 @@ class ThemeServiceTest(unittest.TestCase):
         with self.assertLogs("ui.platform.theme", level="ERROR"):
             service.apply(self.app)
         self.assertTrue(seen)
+
+    def test_stylesheet_defines_primary_button_role(self):
+        sheet = build_stylesheet(DEFAULT_PALETTE)
+        self.assertIn('QPushButton[role="primary"]', sheet)
+        self.assertIn('QPushButton[role="primary"]:disabled', sheet)
 
     def test_apply_theme_wrapper(self):
         palette = apply_theme(self.app)

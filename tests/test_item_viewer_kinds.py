@@ -10,7 +10,7 @@ from tests.support import SRC  # noqa: F401
 
 from tests.qt_support import qapp
 from sdk.features.items import ItemCatalog, ItemEntry, ItemField
-from modules.item_browser.item_viewer import ItemViewerWindow
+from modules.item_browser.item_viewer import ItemViewerFeature, ItemViewerWindow
 
 _app = qapp()
 
@@ -124,6 +124,56 @@ class ItemKindFilterTest(unittest.TestCase):
             for i in range(self.window.proxy.rowCount())
         ]
         self.assertEqual(sections, ["a", "b"])
+
+    def test_selection_uses_catalog_entry_without_sync_request(self):
+        calls = []
+        window = ItemViewerWindow(
+            defer_entry_refresh=True,
+            on_request_entry=calls.append,
+        )
+        window.set_catalog(
+            ItemCatalog(items=(
+                _item("a", "i_food"),
+                _item("b", "i_med"),
+            )),
+            {},
+        )
+
+        window.list_view.setCurrentIndex(window.proxy.index(1, 0))
+        _app.processEvents()
+
+        self.assertIsNotNone(window.card.entry())
+        self.assertEqual(window.card.entry().section, "b")
+        self.assertEqual(calls, [])
+        window.close()
+
+    def test_refresh_button_is_blue_when_pending(self):
+        self.window.set_refresh_pending(True)
+        self.assertEqual(self.window.refresh_btn.text(), "Обновить*")
+        self.assertEqual(
+            self.window.refresh_btn.property("role"),
+            "attention",
+        )
+
+        self.window.set_refresh_pending(False)
+        self.assertEqual(self.window.refresh_btn.text(), "Обновить")
+        self.assertFalse(self.window.refresh_btn.property("role"))
+
+    def test_section_block_finds_last_declaration_case_insensitive(self):
+        text = (
+            "[item]\n"
+            "kind = a\n"
+            "!![item]\n"
+            "kind = b\n"
+            "[next]\n"
+            "kind = c\n"
+        )
+        block, offset = ItemViewerFeature._section_block(text, "ITEM")
+
+        self.assertTrue(block.startswith("!![item]"))
+        self.assertIn("kind = b", block)
+        self.assertNotIn("[next]", block)
+        self.assertEqual(offset, 2)
 
 
 if __name__ == "__main__":

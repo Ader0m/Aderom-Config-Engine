@@ -79,6 +79,25 @@ class _Documents:
             return False
         return self.document.apply_line_edit(action, line_number, text)
 
+    def apply_resolved_line_edit_async(
+        self,
+        tab_id,
+        action,
+        line_number,
+        text="",
+        section="",
+        on_done=None,
+    ):
+        ok = self.apply_resolved_line_edit(
+            tab_id,
+            action,
+            line_number,
+            text,
+        )
+        if on_done is not None:
+            on_done(ok, None if ok else "edit failed")
+        return True
+
     def undo_resolved_document(self, tab_id):
         return self.document.undo()
 
@@ -110,6 +129,22 @@ class _Items:
         return self.item_entry(self._documents.document.tab_id, section)
 
 
+class _Tasks:
+    def run(self, work, on_done=None, on_log=None, **kwargs):
+        try:
+            result = work(lambda _message: None)
+        except Exception as exc:
+            if on_done is not None:
+                on_done(None, exc)
+            return None
+        if on_done is not None:
+            on_done(result, None)
+        return None
+
+    def operation_active(self, operation_key):
+        return False
+
+
 class _Ctx:
     def __init__(self, events, ui, documents, items):
         self.events = events
@@ -118,6 +153,7 @@ class _Ctx:
         self.documents = documents
         self.items = items
         self.projects = ui
+        self.tasks = _Tasks()
 
 
 class ItemCardTabTest(unittest.TestCase):

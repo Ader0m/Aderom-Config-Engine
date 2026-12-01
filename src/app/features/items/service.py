@@ -34,6 +34,7 @@ class ItemFeatureService:
         localization,
         localization_index,
         resolver,
+        process_executor=None,
     ):
         cache_dir = Path(generated_dir) / "cache-v2" / "items"
         # Локализация — общий сервис композиционного корня: подсказки и
@@ -46,11 +47,13 @@ class ItemFeatureService:
             localization_service=self.localization,
             max_disk_bytes=256_000_000,
             cache_service=cache_service,
+            process_executor=process_executor,
         )
         self.icons = ItemIconService(
             cache_dir=cache_dir,
             max_disk_bytes=256_000_000,
             cache_service=cache_service,
+            process_executor=process_executor,
         )
 
     # -------------------------------------------------- каталог

@@ -74,6 +74,22 @@ class _Services:
         )
 
 
+class _Tasks:
+    def run(self, work, on_done=None, on_log=None, **kwargs):
+        try:
+            result = work(lambda _message: None)
+        except Exception as exc:
+            if on_done is not None:
+                on_done(None, exc)
+            return None
+        if on_done is not None:
+            on_done(result, None)
+        return None
+
+    def operation_active(self, operation_key):
+        return False
+
+
 class _Ctx:
     def __init__(self, events, ui):
         self.events = events
@@ -82,6 +98,7 @@ class _Ctx:
         self.documents = ui
         self.items = ItemCatalogApiAdapter(self.services, ui)
         self.projects = ui
+        self.tasks = _Tasks()
 
 
 class ResolvedItemFlowTest(unittest.TestCase):

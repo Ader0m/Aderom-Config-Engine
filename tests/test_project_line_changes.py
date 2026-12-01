@@ -225,6 +225,52 @@ class ProjectChangeMapPersistenceTest(unittest.TestCase):
             )
             service.close()
 
+    def test_large_resolved_map_falls_back_to_semantic_diff(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            service = ProjectService(root / "projects")
+            service.create("Demo")
+            root_path = root / "gamedata" / "configs" / "system.ltx"
+            service.update_resolved_draft(
+                "resolved:system",
+                root_path,
+                "[Res]system.ltx",
+                "one\ntwo\nthree\n",
+                "one\nchanged\nthree\n",
+            )
+            service.save_resolved_draft(
+                "resolved:system",
+                "one\nchanged\nthree\n",
+                defer_change_map=True,
+            )
+            draft = service.get_resolved_draft("resolved:system")
+
+            with mock.patch(
+                "app.projects.service.changed_line_ranges",
+                return_value=None,
+            ), mock.patch(
+                "app.projects.service.analyze_multiline_edit",
+                return_value=mock.Mock(
+                    changes=(
+                        mock.Mock(line_after=2, line_before=0),
+                    ),
+                ),
+            ):
+                self.assertTrue(
+                    service.refresh_resolved_change_map(
+                        "resolved:system",
+                        int(draft.revision),
+                    )
+                )
+
+            self.assertEqual(
+                service.get_resolved_draft(
+                    "resolved:system"
+                ).change_ranges,
+                ((1, 2),),
+            )
+            service.close()
+
     def test_deferred_resolved_save_computes_map_in_refresh(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)

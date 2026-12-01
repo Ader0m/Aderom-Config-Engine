@@ -36,8 +36,10 @@ from app.projects import (
     ProjectService,
     ProjectSettingsRegistry,
 )
+from app.settings import AppSettings
 from app.workspace import SnapshotService, WorkspaceSession
 
+from .app_settings import AppSettingsDialog
 from .file_open_router import FileOpenRouter
 from .input_bindings import MouseBindingManager, ShortcutManager
 from .module_windows import ModuleWindowManager
@@ -112,6 +114,8 @@ class PlatformApi(
         operations=None,
         window_service=None,
         items=None,
+        app_settings=None,
+        process_executor=None,
     ):
         self.events = events
         self.commands = commands
@@ -121,6 +125,8 @@ class PlatformApi(
         self.paths = _coerce_paths(paths)
         self.hints = hints
         self.window_service = window_service
+        self.app_settings = app_settings or AppSettings()
+        self.process_executor = process_executor
         if operations is None:
             operations = getattr(tasks, "operations", None)
         self.operations = operations or OperationRegistry()
@@ -153,6 +159,7 @@ class PlatformApi(
             projects_dir,
             asset_registry=self.asset_types,
             file_readers=self.file_readers,
+            process_executor=process_executor,
         )
         self.workspace = WorkspaceSession(
             getattr(services, "tree", services) if services is not None else None,
@@ -223,6 +230,7 @@ class PlatformApi(
         # время уже выполняющейся записи.
         self._text_save_jobs = {}
         self._text_save_pending = {}
+        self._text_batch_active = set()
 
         self._file_opened_sub = events.subscribe(
             Events.FILE_OPENED,
@@ -558,6 +566,22 @@ class PlatformApi(
 
     def has_forest(self):
         return self._forest is not None
+
+    # -------------------------------------------------- настройки
+    def show_app_settings(self):
+        """Открыть общие настройки приложения."""
+        if self.window is None:
+            return
+        dialog = AppSettingsDialog(self.app_settings, self.window)
+        if not dialog.exec_():
+            return
+        value = self.app_settings.set_process_workers(dialog.workers())
+        if self.process_executor is not None:
+            self.process_executor.reconfigure()
+        self.log(
+            "Настройки: процессов %d из %d"
+            % (value, self.app_settings.cpu_count())
+        )
 
     # -------------------------------------------------- операции
     def operation_snapshot(self, key):

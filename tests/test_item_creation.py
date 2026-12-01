@@ -71,10 +71,24 @@ class _Documents:
         self.files[Path(path)] = str(text)
         return True
 
-    def write_project_texts(self, files):
+    def write_project_texts_async(self, files, on_done=None):
         for path, text in files:
             self.files[Path(path)] = str(text)
+        if on_done is not None:
+            on_done(True, None)
         return True
+
+    def write_project_text_async(
+        self,
+        path,
+        text,
+        on_done=None,
+        original_text=None,
+    ):
+        ok = self.write_project_text(path, text)
+        if on_done is not None:
+            on_done(ok, None if ok else "write failed")
+        return ok
 
 
 class _Items:

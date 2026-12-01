@@ -5,6 +5,7 @@ import logging
 from pathlib import Path
 
 from sdk.ui import FileOpenHandler
+from sdk.contracts.events import PLATFORM_OWNER
 from sdk.kernel.registrations import RegistrationHandle, remove_identity
 
 from .platform.file_open_preferences import FileOpenPreferences
@@ -37,16 +38,23 @@ class TextEditorHandler(FileOpenHandler):
 
     def open(self, path, api):
         api.log("Открытие файла: %s" % Path(path).name)
-        text = api.document_text(path)
+        path = Path(path)
 
-        if not api.can_edit_documents():
-            api.set_status(
-                "Проект не создан: файл открыт только для чтения",
-                5000,
-            )
+        def work(_log):
+            return api.document_text(path)
 
-        request_id = int(api.current_file_request_id() or 0)
-        return bool(
+        def done(text, error):
+            if error is not None:
+                api.show_error(
+                    "Не удалось прочитать %s: %s" % (path.name, error)
+                )
+                return
+            if not api.can_edit_documents():
+                api.set_status(
+                    "Проект не создан: файл открыт только для чтения",
+                    5000,
+                )
+            request_id = int(api.current_file_request_id() or 0)
             self.editor.open_file(
                 str(path),
                 text=text,
@@ -54,7 +62,35 @@ class TextEditorHandler(FileOpenHandler):
                 baseline_text=api.document_original_text(path),
                 change_ranges=api.document_change_ranges(path),
             )
-        )
+
+        tasks = getattr(api, "tasks", None)
+        run = getattr(tasks, "run", None) if tasks is not None else None
+        if not callable(run):
+            try:
+                text = work(None)
+            except Exception as exc:
+                api.show_error(
+                    "Не удалось прочитать %s: %s" % (path.name, exc)
+                )
+                return False
+            done(text, None)
+            return True
+
+        try:
+            run(
+                work,
+                on_done=done,
+                operation_key="ui.open_text:%s" % str(path).lower(),
+                title="Открытие файла: %s" % path.name,
+                owner=PLATFORM_OWNER,
+            )
+        except Exception as exc:
+            api.show_error(
+                "Не удалось запустить открытие %s: %s"
+                % (path.name, exc)
+            )
+            return False
+        return True
 
 
 class _HandlerEntry:

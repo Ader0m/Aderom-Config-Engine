@@ -39,6 +39,7 @@ class DiagnosticsLog(QTextEdit):
         self._base = QColor(palette.text)
         self._highlights = []  # [{"block": int, "start": monotonic}]
         self._status_blocks = {}  # key -> block number
+        self._refresh_pending = False
 
         self._timer = QTimer(self)
         self._timer.setInterval(self.TICK_MS)
@@ -53,13 +54,20 @@ class DiagnosticsLog(QTextEdit):
 
     def append_message(self, message):
         lines = self._split_lines(message)
+        had_highlights = bool(self._highlights)
+        scroll = self.verticalScrollBar()
+        at_bottom = scroll.value() >= scroll.maximum() - 2
         blocks = self._insert_lines(lines)
-        self._start_highlights(blocks)
-        self.ensureCursorVisible()
+        # При серии сообщений не перестраиваем extra selections на
+        # каждую строку: один отложенный проход на всю пачку.
+        self._start_highlights(blocks, refresh=not had_highlights)
+        if at_bottom:
+            self.ensureCursorVisible()
 
     def set_lines(self, lines):
         """Заменить содержимое пачкой строк без анимации затухания."""
         self._timer.stop()
+        self._refresh_pending = False
         self._highlights = []
         self._status_blocks = {}
         self.setExtraSelections([])
@@ -134,18 +142,21 @@ class DiagnosticsLog(QTextEdit):
         cursor = self.textCursor()
         cursor.movePosition(QTextCursor.End)
 
-        for line in lines:
-            if not document.isEmpty():
-                cursor.insertBlock()
+        # Один insertText на всю пачку: insertBlock на каждую строку
+        # (особенно в stack trace) перестраивает документ и даёт
+        # сотни миллисекунд в UI-потоке.
+        if not document.isEmpty():
+            cursor.insertBlock()
 
-            fmt = QTextCharFormat()
-            fmt.setForeground(self._base)
-            cursor.insertText(line, fmt)
-            blocks.append(cursor.block().blockNumber())
+        fmt = QTextCharFormat()
+        fmt.setForeground(self._base)
+        cursor.insertText("\n".join(str(line) for line in lines), fmt)
 
         after = document.blockCount()
         inserted = len(lines) - 1 if before == 0 else len(lines)
         trimmed = max(0, before + inserted - after)
+        first_new = max(0, after - len(lines))
+        blocks = list(range(first_new, after))
         for item in old_highlights:
             block_number = item["block"] - trimmed
             if block_number >= 0:
@@ -162,7 +173,7 @@ class DiagnosticsLog(QTextEdit):
         return blocks
 
     # -------------------------------------------------- подсветка
-    def _start_highlights(self, blocks):
+    def _start_highlights(self, blocks, refresh=True):
         wanted = {int(block) for block in blocks or ()}
         self._highlights = [
             item for item in self._highlights
@@ -176,9 +187,17 @@ class DiagnosticsLog(QTextEdit):
             })
         if len(self._highlights) > self.MAX_HIGHLIGHTS:
             self._highlights = self._highlights[-self.MAX_HIGHLIGHTS:]
-        self._refresh_highlights()
+        if refresh:
+            self._refresh_highlights()
+        elif not self._refresh_pending:
+            self._refresh_pending = True
+            QTimer.singleShot(0, self._refresh_after_batch)
         if self._highlights and not self._timer.isActive():
             self._timer.start()
+
+    def _refresh_after_batch(self):
+        self._refresh_pending = False
+        self._refresh_highlights()
 
     def _on_tick(self):
         self._refresh_highlights()

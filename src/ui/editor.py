@@ -1038,9 +1038,17 @@ class CodeEditor(QWidget):
         self._refresh_change_markers()
 
     def set_change_ranges(self, ranges):
-        """Применить готовые диапазоны изменённых строк из app."""
+        """Применить готовую карту, не копируя весь текст в UI-потоке."""
         self._change_ranges_hint = ranges
-        self._refresh_change_markers()
+        tracker = self._change_margin
+        if ranges is None:
+            return
+        tracker.set_lines(
+            expand_change_ranges(
+                ranges,
+                self.editor.lines(),
+            )
+        )
 
     def _refresh_change_markers(self, text=None):
         """Перекрасить маркеры по готовым диапазонам из app.
@@ -1721,21 +1729,30 @@ class ResolvedView(QWidget):
         self.refresh_hints()
 
     def set_change_ranges(self, ranges):
+        """Применить готовую карту, не копируя весь текст в UI-потоке."""
         self._change_ranges_hint = ranges
-        self._refresh_change_markers()
+        tracker = self._change_margin
+        if ranges is None:
+            return
+        tracker.set_lines(
+            expand_change_ranges(
+                ranges,
+                self.editor.lines(),
+            )
+        )
 
     def mark_clean(self, text=None):
         self.flush_pending()
         if self._document is not None:
-            self._document.mark_saved(
-                self.text() if text is None else text
-            )
+            saved = self.text() if text is None else str(text)
+            self._document.mark_saved(saved)
             self._set_dirty(self._document.is_dirty)
-            self._refresh_change_markers()
+            self._refresh_change_markers(saved)
             return
-        self._baseline_text = self.text() if text is None else str(text)
+        saved = self.text() if text is None else str(text)
+        self._baseline_text = saved
         self._set_dirty(self.text() != self._baseline_text)
-        self._refresh_change_markers()
+        self._refresh_change_markers(saved)
 
     def set_dirty_state(self, dirty):
         """Установить признак изменений без пересчёта всего текста."""

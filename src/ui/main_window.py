@@ -30,7 +30,6 @@ from .editor_tabs import EditorTabs
 from .file_open_router import TextEditorHandler
 from .file_tree import FileTreeWidget
 from .operation_center import OperationCenter
-from .platform.feature_flags import PATCH_WRITE_EXPERIMENTAL
 from .platform.ui_watchdog import UiStallWatchdog
 from .search_bar import SearchBar
 from .platform.theme import theme_service
@@ -191,6 +190,12 @@ class MainWindow(QMainWindow):
         # статических пунктов не зависит от момента регистрации модуля.
         self._file_menu_anchor = file_menu.addSeparator()
 
+        self.app_settings_action = QAction("Настройки приложения...", self)
+        self.app_settings_action.triggered.connect(
+            self.api.show_app_settings
+        )
+        file_menu.insertAction(self._file_menu_anchor, self.app_settings_action)
+
         exit_action = QAction("Выход", self)
         exit_action.setShortcut("Ctrl+Q")
         exit_action.triggered.connect(self.close)
@@ -307,20 +312,6 @@ class MainWindow(QMainWindow):
         )
         self.statusBar().addPermanentWidget(self.operation_center)
 
-        self.patch_write_label = QLabel()
-        if PATCH_WRITE_EXPERIMENTAL:
-            self.patch_write_label.setText("Запись патчей: экспериментальная")
-            self.patch_write_label.setToolTip(
-                "Запись включена в экспериментальном режиме. "
-                "Паритет 19023/19024 не подтверждён."
-            )
-        else:
-            self.patch_write_label.setText("Запись патчей: выключена")
-            self.patch_write_label.setToolTip(
-                "До Этапа 5 доступен только предпросмотр патча."
-            )
-        self.statusBar().addPermanentWidget(self.patch_write_label)
-
         self._prebuild_timer = QTimer(self)
         # Статус операций обновляется только при изменении снимка;
         # 500 мс достаточно для прогресса и вдвое меньше будит UI.
@@ -347,12 +338,10 @@ class MainWindow(QMainWindow):
         active = bool(self.api.is_project_active())
         self.project_settings_action.setVisible(active)
         self.project_settings_action.setEnabled(active)
+        # Несохранённые правки не блокируют пункт: контроллер сам
+        # ставит сохранение в очередь и собирает патч после него.
         self.project_patch_action.setEnabled(
-            active
-            and self.api.project_has_changes()
-            and not self.api.project_has_dirty()
-            and not self.api.project_is_saving()
-            and not self.api.project_has_pending_edits()
+            active and self.api.project_has_changes()
         )
 
     # Публичное имя для PlatformApi: окно не обязано вызывать private.

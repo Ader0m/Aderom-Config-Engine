@@ -148,6 +148,41 @@ class ResolvedAsyncEditTest(unittest.TestCase):
         self.assertEqual(result, [(True, None)])
         self.assertIsNotNone(self.document.parsed_document())
 
+    def test_async_line_edit_updates_document_and_callback(self):
+        result = []
+        self.assertTrue(
+            self.api.apply_resolved_line_edit_async(
+                self.tab_id,
+                "replace",
+                2,
+                "kind = i_med",
+                on_done=lambda ok, error: result.append((ok, error)),
+            )
+        )
+
+        self.assertIn("kind = i_med", self.document.current_text)
+        self.assertEqual(result, [(True, None)])
+        # Индекс не строится только ради правки: он будет собран
+        # следующей операцией, которой действительно нужен разбор.
+        self.assertIsNone(self.document.parsed_document())
+
+    def test_line_edit_with_known_section_does_not_parse_ltx(self):
+        with patch(
+            "app.documents.parse_ltx_document",
+            side_effect=AssertionError("полный разбор не нужен"),
+        ):
+            self.assertTrue(
+                self.api.apply_resolved_line_edit_async(
+                    self.tab_id,
+                    "replace",
+                    2,
+                    "kind = i_med",
+                    section="item",
+                )
+            )
+
+        self.assertIn("kind = i_med", self.document.current_text)
+
     def test_second_edit_reuses_parsed_document(self):
         with patch(
             "app.documents.parse_ltx_document",

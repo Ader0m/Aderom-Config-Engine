@@ -162,6 +162,274 @@ class ItemCatalog:
     parent_names: Tuple[str, ...] = ()
 
 
+_CATALOG_PROCESS_MIN_CHARS = 300_000
+
+
+def _is_service_section(name: str) -> bool:
+    lowered = str(name).lower()
+    if lowered.startswith("tch_") or lowered.startswith("mp_"):
+        return True
+    return "_base" in lowered
+
+
+def _looks_like_item(lower_fields) -> bool:
+    if "icons_texture" in lower_fields:
+        return True
+    if any(key in lower_fields for key in GRID_KEYS):
+        return True
+    # Предмет без сетки/иконки всё равно остаётся предметом: окно
+    # покажет для него заглушку 50×50.
+    return bool(lower_fields.get("inv_name"))
+
+
+def _clean(value) -> str:
+    return str(value or "").strip().strip('"').strip()
+
+
+def _to_int(value, default: int) -> int:
+    text = str(value if value is not None else "").strip().strip('"')
+    if not text:
+        return default
+    try:
+        return int(round(float(text)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _set_field(fields: list, key: str, value: str) -> None:
+    """Записать эффективное значение, сохранив исходный регистр ключа."""
+    for index, field in enumerate(fields):
+        if field.key.lower() == key:
+            fields[index] = ItemField(
+                key=field.key,
+                value=value,
+                line_number=field.line_number,
+            )
+            return
+    fields.append(ItemField(key=key, value=value, line_number=0))
+
+
+def _localization_entry(localization, key):
+    if localization is None or not key:
+        return None
+    getter = getattr(localization, "entry", None)
+    if not callable(getter):
+        return None
+    try:
+        return getter(key)
+    except Exception:
+        return None
+
+
+def _record_for_section(
+    name,
+    section,
+    scan_dir,
+    localization=None,
+) -> Optional[ItemRecord]:
+    """Собрать запись об одном предмете из секции resolved-текста."""
+    view = section.view()
+    values = view.present
+    lower = {str(key).lower(): value for key, value in values.items()}
+
+    if not _looks_like_item(lower):
+        return None
+
+    icon_texture = _clean(
+        lower.get("icons_texture") or DEFAULT_ICON_TEXTURE
+    )
+    if not icon_texture:
+        icon_texture = DEFAULT_ICON_TEXTURE
+
+    grid_x = _to_int(lower.get("inv_grid_x"), 0)
+    grid_y = _to_int(lower.get("inv_grid_y"), 0)
+    grid_w = _to_int(lower.get("inv_grid_width"), 1)
+    grid_h = _to_int(lower.get("inv_grid_height"), 1)
+
+    if grid_w <= 0:
+        grid_w = 1
+    if grid_h <= 0:
+        grid_h = 1
+
+    line_by_key = {}
+    for entry in section.entries:
+        key_lower = entry.key.lower()
+        if entry.operation == "delete":
+            line_by_key.pop(key_lower, None)
+        else:
+            line_by_key[key_lower] = entry.line_number
+
+    fields = [
+        ItemField(
+            key=str(key),
+            value="" if value is None else str(value),
+            line_number=line_by_key.get(str(key).lower(), 0),
+        )
+        for key, value in values.items()
+    ]
+
+    # Показываем эффективные значения даже там, где ключ не задан
+    # явно: именно их использует игра (значения по умолчанию).
+    _set_field(fields, "icons_texture", icon_texture)
+    _set_field(fields, "inv_grid_x", str(grid_x))
+    _set_field(fields, "inv_grid_y", str(grid_y))
+    _set_field(fields, "inv_grid_width", str(grid_w))
+    _set_field(fields, "inv_grid_height", str(grid_h))
+
+    icon_path = resolve_asset_path(
+        scan_dir,
+        "texture",
+        icon_texture,
+    )
+
+    name_key = _clean(lower.get("inv_name") or "")
+    description_key = _clean(lower.get("description") or "")
+    text_keys = {
+        "inv_name": name_key,
+        "inv_name_short": _clean(
+            lower.get("inv_name_short") or ""
+        ),
+        "description": description_key,
+    }
+    text_sources = {}
+    for text_key, loc_key in text_keys.items():
+        source = _localization_entry(localization, loc_key)
+        if source is not None:
+            text_sources[text_key] = source
+
+    if localization is not None:
+        name_text = localization.translate(name_key)
+        description_text = localization.translate(description_key)
+    else:
+        name_text = name_key
+        description_text = description_key
+
+    return ItemRecord(
+        section=name,
+        fields=tuple(fields),
+        icon_texture=icon_texture,
+        icon_path=icon_path,
+        icon_x=grid_x,
+        icon_y=grid_y,
+        icon_width=grid_w,
+        icon_height=grid_h,
+        line_number=int(getattr(section, "line_number", 0) or 0),
+        name_text=name_text,
+        description_text=description_text,
+        name_key=name_key,
+        description_key=description_key,
+        name_source=_localization_entry(localization, name_key),
+        description_source=_localization_entry(
+            localization,
+            description_key,
+        ),
+        text_sources=text_sources,
+    )
+
+
+def _collect(document, scan_dir, localization=None):
+    items = []
+    sections = []
+
+    for name, section in document.sections.items():
+        view = section.view()
+        sections.append(
+            ItemSection(
+                name=name,
+                fields=tuple(str(key) for key in view.present),
+                parents=tuple(section.effective_parents()),
+            )
+        )
+
+        if _is_service_section(name):
+            continue
+
+        record = _record_for_section(
+            name,
+            section,
+            scan_dir,
+            localization,
+        )
+        if record is not None:
+            items.append(record)
+
+    items.sort(key=lambda item: item.section.lower())
+    sections.sort(key=lambda item: item.name.lower())
+    return items, sections
+
+
+def _collect_parent_names_from_files(files) -> Tuple[str, ...]:
+    """Собрать имена родителей из исходных LTX-файлов.
+
+    Resolver4 разворачивает наследование, поэтому в resolved-тексте
+    заголовков ``[child]:parent`` уже нет. Для выбора родителя нужен
+    исходный VFS до резолва.
+    """
+    names = set()
+
+    for raw_path in files or ():
+        path = Path(raw_path)
+        try:
+            text = read_text_safe(path)
+        except OSError:
+            continue
+
+        if ":" not in text or "]" not in text:
+            continue
+
+        for line in text.splitlines():
+            if ":" not in line or "]" not in line:
+                continue
+            header = parse_section_header(strip_comments(line).strip())
+            if header is None:
+                continue
+
+            _kind, _name, parents, _rest = header
+            for token in parents:
+                token = str(token or "").strip().lower()
+                if not token or token.startswith("!"):
+                    continue
+                names.add(token)
+
+    return tuple(sorted(names))
+
+
+def _build_catalog_result(
+    text,
+    root_path,
+    scan_dir,
+    localization,
+    catalog_key,
+    parent_files,
+):
+    """Чистая сборка каталога: без сервисов, кэша и UI."""
+    source_path = Path(root_path) if root_path else None
+    document = parse_ltx_document(text, source_path=source_path)
+    items, sections = _collect(document, scan_dir, localization)
+    parent_names = _collect_parent_names_from_files(parent_files)
+
+    warnings = []
+    if not items:
+        warnings.append(
+            "В %s не найдено секций с иконками или сеткой инвентаря."
+            % (source_path.name if source_path is not None else "тексте")
+        )
+
+    return ItemCatalog(
+        source_path=source_path,
+        items=tuple(items),
+        warnings=tuple(warnings),
+        cache_key=catalog_key,
+        sections=tuple(sections),
+        parent_names=parent_names,
+    )
+
+
+def _worker_build_catalog(payload):
+    """Top-level worker для spawn-процесса."""
+    return _build_catalog_result(*payload)
+
+
 class ItemCatalogService:
     """Строит каталог предметов через сервис резолвера."""
 
@@ -173,9 +441,11 @@ class ItemCatalogService:
         localization_service=None,
         max_disk_bytes=None,
         cache_service=None,
+        process_executor=None,
     ):
         self._resolver = resolver_service
         self._localization = localization_service
+        self._process_executor = process_executor
         if cache_service is None:
             raise ValueError(
                 "ItemCatalogService требует общий CacheService"
@@ -484,182 +754,40 @@ class ItemCatalogService:
                 if log:
                     log("Предметы: локализация недоступна: %s" % exc)
 
-        document = parse_ltx_document(text, source_path=root)
-        items, sections = self._collect(document, forest, localization)
-        parent_names = self._collect_parent_names(forest)
+        parent_files = tuple(
+            str(path) for path in (getattr(forest, "files", ()) or ())
+        )
+        payload = (
+            text,
+            str(root) if root is not None else None,
+            str(cfg) if cfg is not None else None,
+            localization,
+            catalog_key,
+            parent_files,
+        )
+
+        if (
+            self._process_executor is not None
+            and len(text) >= _CATALOG_PROCESS_MIN_CHARS
+        ):
+            if log:
+                log("Предметы: разбор каталога в отдельном процессе…")
+            result = self._process_executor.map(
+                _worker_build_catalog,
+                [payload],
+                chunksize=1,
+                label="Каталог предметов",
+            )
+            catalog = result[0]
+        else:
+            catalog = _build_catalog_result(*payload)
 
         if log:
             log(
                 "Предметы: секций %d, в каталог попало %d"
-                % (len(document.sections), len(items))
+                % (len(catalog.sections), len(catalog.items))
             )
-
-        warnings = []
-        if not items:
-            warnings.append(
-                "В %s не найдено секций с иконками или сеткой инвентаря."
-                % (root.name if root is not None else "тексте")
-            )
-
-        return ItemCatalog(
-            source_path=root,
-            items=tuple(items),
-            warnings=tuple(warnings),
-            cache_key=catalog_key,
-            sections=tuple(sections),
-            parent_names=parent_names,
-        )
-
-    # -------------------------------------------------- предметы
-
-    def _collect(self, document, forest, localization=None) -> tuple:
-        scan_dir = getattr(forest, "scan_dir", None)
-        items = []
-        sections = []
-
-        for name, section in document.sections.items():
-            view = section.view()
-            sections.append(
-                ItemSection(
-                    name=name,
-                    fields=tuple(str(key) for key in view.present),
-                    parents=tuple(section.effective_parents()),
-                )
-            )
-
-            if self._is_service_section(name):
-                continue
-
-            record = self._record_for_section(
-                name,
-                section,
-                scan_dir,
-                localization,
-            )
-            if record is not None:
-                items.append(record)
-
-        items.sort(key=lambda item: item.section.lower())
-        sections.sort(key=lambda item: item.name.lower())
-        return items, sections
-
-    def _record_for_section(
-        self,
-        name,
-        section,
-        scan_dir,
-        localization=None,
-    ) -> Optional[ItemRecord]:
-        """Собрать запись об одном предмете из секции resolved-текста."""
-        view = section.view()
-        values = view.present
-        lower = {str(key).lower(): value for key, value in values.items()}
-
-        if not self._looks_like_item(lower):
-            return None
-
-        icon_texture = self._clean(
-            lower.get("icons_texture") or DEFAULT_ICON_TEXTURE
-        )
-        if not icon_texture:
-            icon_texture = DEFAULT_ICON_TEXTURE
-
-        grid_x = self._to_int(lower.get("inv_grid_x"), 0)
-        grid_y = self._to_int(lower.get("inv_grid_y"), 0)
-        grid_w = self._to_int(lower.get("inv_grid_width"), 1)
-        grid_h = self._to_int(lower.get("inv_grid_height"), 1)
-
-        if grid_w <= 0:
-            grid_w = 1
-        if grid_h <= 0:
-            grid_h = 1
-
-        line_by_key = {}
-        for entry in section.entries:
-            key_lower = entry.key.lower()
-            if entry.operation == "delete":
-                line_by_key.pop(key_lower, None)
-            else:
-                line_by_key[key_lower] = entry.line_number
-
-        fields = [
-            ItemField(
-                key=str(key),
-                value="" if value is None else str(value),
-                line_number=line_by_key.get(str(key).lower(), 0),
-            )
-            for key, value in values.items()
-        ]
-
-        # Показываем эффективные значения даже там, где ключ не задан
-        # явно: именно их использует игра (значения по умолчанию).
-        self._set_field(fields, "icons_texture", icon_texture)
-        self._set_field(fields, "inv_grid_x", str(grid_x))
-        self._set_field(fields, "inv_grid_y", str(grid_y))
-        self._set_field(fields, "inv_grid_width", str(grid_w))
-        self._set_field(fields, "inv_grid_height", str(grid_h))
-
-        icon_path = resolve_asset_path(
-            scan_dir,
-            "texture",
-            icon_texture,
-        )
-
-        name_key = self._clean(lower.get("inv_name") or "")
-        description_key = self._clean(lower.get("description") or "")
-        text_keys = {
-            "inv_name": name_key,
-            "inv_name_short": self._clean(
-                lower.get("inv_name_short") or ""
-            ),
-            "description": description_key,
-        }
-        text_sources = {}
-        for text_key, loc_key in text_keys.items():
-            source = self._localization_entry(localization, loc_key)
-            if source is not None:
-                text_sources[text_key] = source
-
-        if localization is not None:
-            name_text = localization.translate(name_key)
-            description_text = localization.translate(description_key)
-        else:
-            name_text = name_key
-            description_text = description_key
-
-        return ItemRecord(
-            section=name,
-            fields=tuple(fields),
-            icon_texture=icon_texture,
-            icon_path=icon_path,
-            icon_x=grid_x,
-            icon_y=grid_y,
-            icon_width=grid_w,
-            icon_height=grid_h,
-            line_number=int(getattr(section, "line_number", 0) or 0),
-            name_text=name_text,
-            description_text=description_text,
-            name_key=name_key,
-            description_key=description_key,
-            name_source=self._localization_entry(localization, name_key),
-            description_source=self._localization_entry(
-                localization,
-                description_key,
-            ),
-            text_sources=text_sources,
-        )
-
-    @staticmethod
-    def _localization_entry(localization, key):
-        if localization is None or not key:
-            return None
-        getter = getattr(localization, "entry", None)
-        if not callable(getter):
-            return None
-        try:
-            return getter(key)
-        except Exception:
-            return None
+        return catalog
 
     # -------------------------------------------------- один предмет
 
@@ -706,7 +834,7 @@ class ItemCatalogService:
         model = document.section(section)
         if model is None:
             return None
-        if self._is_service_section(model.name):
+        if _is_service_section(model.name):
             return None
 
         scan_dir = getattr(forest, "scan_dir", None)
@@ -716,7 +844,7 @@ class ItemCatalogService:
             log,
             overlay,
         )
-        record = self._record_for_section(
+        record = _record_for_section(
             model.name,
             model,
             scan_dir,
@@ -804,82 +932,3 @@ class ItemCatalogService:
             if log:
                 log("Предметы: локализация недоступна: %s" % exc)
             return None
-
-    @staticmethod
-    def _collect_parent_names(forest) -> Tuple[str, ...]:
-        """Собрать имена родителей из исходных LTX-файлов.
-
-        Resolver4 разворачивает наследование, поэтому в resolved-тексте
-        заголовков ``[child]:parent`` уже нет. Для выбора родителя нужен
-        исходный VFS до резолва.
-        """
-        names = set()
-
-        for path in getattr(forest, "files", ()) or ():
-            try:
-                text = read_text_safe(path)
-            except OSError:
-                continue
-
-            if ":" not in text or "]" not in text:
-                continue
-
-            for line in text.splitlines():
-                if ":" not in line or "]" not in line:
-                    continue
-                header = parse_section_header(strip_comments(line).strip())
-                if header is None:
-                    continue
-
-                _kind, _name, parents, _rest = header
-                for token in parents:
-                    token = str(token or "").strip().lower()
-                    if not token or token.startswith("!"):
-                        continue
-                    names.add(token)
-
-        return tuple(sorted(names))
-
-    @staticmethod
-    def _is_service_section(name: str) -> bool:
-        lowered = str(name).lower()
-        if lowered.startswith("tch_") or lowered.startswith("mp_"):
-            return True
-        return "_base" in lowered
-
-    @staticmethod
-    def _looks_like_item(lower_fields) -> bool:
-        if "icons_texture" in lower_fields:
-            return True
-        if any(key in lower_fields for key in GRID_KEYS):
-            return True
-        # Предмет без сетки/иконки всё равно остаётся предметом: окно
-        # покажет для него заглушку 50×50.
-        return bool(lower_fields.get("inv_name"))
-
-    @staticmethod
-    def _clean(value) -> str:
-        return str(value or "").strip().strip('"').strip()
-
-    @staticmethod
-    def _to_int(value, default: int) -> int:
-        text = str(value if value is not None else "").strip().strip('"')
-        if not text:
-            return default
-        try:
-            return int(round(float(text)))
-        except (TypeError, ValueError):
-            return default
-
-    @staticmethod
-    def _set_field(fields: list, key: str, value: str) -> None:
-        """Записать эффективное значение, сохранив исходный регистр ключа."""
-        for index, field in enumerate(fields):
-            if field.key.lower() == key:
-                fields[index] = ItemField(
-                    key=field.key,
-                    value=value,
-                    line_number=field.line_number,
-                )
-                return
-        fields.append(ItemField(key=key, value=value, line_number=0))

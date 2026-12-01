@@ -12,8 +12,19 @@ from core.resolver.prebuild import PrebuildService
 class PrebuildServices:
     """Состояние и запуск фоновой предсборки."""
 
-    def __init__(self, resolver, xml, cache_service=None, service=None):
-        self.prebuild = service or PrebuildService(resolver, xml)
+    def __init__(
+        self,
+        resolver,
+        xml,
+        cache_service=None,
+        service=None,
+        budget=None,
+    ):
+        self.prebuild = service or PrebuildService(
+            resolver,
+            xml,
+            budget=budget,
+        )
         self.cache_service = cache_service
         self._lock = threading.RLock()
         self._forest = None

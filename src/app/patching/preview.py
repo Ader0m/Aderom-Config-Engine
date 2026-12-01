@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import threading
 from collections import OrderedDict
@@ -53,7 +54,36 @@ from app.patching.models import (
     PreviewItem,
     ProjectPatchPreview,
 )
+from core.api.patch_jobs import (
+    plan_ltx_patch_job,
+    plan_xml_patch_job,
+    verify_patch_job,
+)
+
 from app.projects.readers import FileReaderError
+from app.processes import ProcessCancelled
+
+log = logging.getLogger(__name__)
+
+# Ниже этих размеров процессный путь не окупает spawn/pickle.
+_PREVIEW_PROCESS_MIN_CHARS = 300_000
+_PATCH_PROCESS_MIN_CHARS = 300_000
+
+
+def _analyze_multiline_job(payload):
+    """Top-level worker: семантический diff одного resolved-черновика."""
+    index, original, current, line_sources = payload
+    return index, analyze_multiline_edit(
+        original,
+        current,
+        line_sources,
+    )
+
+
+def _verify_roundtrip_job(payload):
+    """Top-level worker: полный round-trip одного LTX-патча."""
+    index, generated, resolver_script = payload
+    return index, verify_patch_job((generated, resolver_script))
 
 
 def _is_mod_ltx(path) -> bool:
@@ -257,9 +287,10 @@ class ProjectPreviewBuilder:
     # полные тексты файлов, а не только план.
     PREVIEW_CACHE_MAX_CHARS = 32_000_000
 
-    def __init__(self, asset_registry, file_readers):
+    def __init__(self, asset_registry, file_readers, process_executor=None):
         self.asset_registry = asset_registry
         self.file_readers = file_readers
+        self._process_executor = process_executor
         # Предпросмотр asset/new-file не требует CoreComposition: движки
         # собирают план и патч из уже разрешённых данных проекта.
         self._file_patch_orchestrator = PatchOrchestrator(
@@ -463,6 +494,125 @@ class ProjectPreviewBuilder:
         output = []
         add_item(*args, output=output, **kwargs)
         return tuple(output)
+
+    def _plan_ltx(
+        self,
+        patch,
+        source_path,
+        before_text,
+        after_text,
+        *,
+        mode,
+        line_sources=(),
+        forest=None,
+        options=None,
+        resolved=False,
+        analysis=None,
+        verify_resolver=True,
+    ):
+        """Построить LTX-план в процессе, с fallback в текущий поток."""
+        if self._process_executor is not None and (
+            mode == "override"
+            or len(before_text) + len(after_text) >= _PATCH_PROCESS_MIN_CHARS
+        ):
+            payload = (
+                source_path,
+                before_text,
+                after_text,
+                mode,
+                tuple(line_sources or ()),
+                forest,
+                options,
+                resolved,
+                analysis,
+                verify_resolver,
+                getattr(forest, "scan_dir", None),
+            )
+            try:
+                return self._process_executor.map(
+                    plan_ltx_patch_job,
+                    [payload],
+                    chunksize=1,
+                    label="Патч: %s" % Path(source_path).name,
+                )[0]
+            except ProcessCancelled:
+                raise
+            except Exception:
+                log.exception(
+                    "Патч: процессный LTX-план недоступен, "
+                    "считаю в текущем потоке: %s",
+                    source_path,
+                )
+        return patch.plan_ltx_patch(
+            source_path,
+            before_text,
+            after_text,
+            mode=mode,
+            line_sources=line_sources,
+            forest=forest,
+            options=options,
+            resolved=resolved,
+            analysis=analysis,
+            verify_resolver=verify_resolver,
+        )
+
+    def _plan_xml(
+        self,
+        patch,
+        source_path,
+        before_text,
+        after_text,
+        *,
+        mode,
+        line_sources=(),
+        forest=None,
+        options=None,
+        project_mode=None,
+        overlay=None,
+    ):
+        """Построить XML-план в процессе, с fallback в текущий поток."""
+        if self._process_executor is not None and (
+            project_mode == "override"
+            or len(before_text) + len(after_text) >= _PATCH_PROCESS_MIN_CHARS
+        ):
+            payload = (
+                source_path,
+                before_text,
+                after_text,
+                mode,
+                tuple(line_sources or ()),
+                forest,
+                options,
+                project_mode,
+                overlay,
+                getattr(forest, "scan_dir", None),
+            )
+            try:
+                return self._process_executor.map(
+                    plan_xml_patch_job,
+                    [payload],
+                    chunksize=1,
+                    label="Патч: %s" % Path(source_path).name,
+                )[0]
+            except ProcessCancelled:
+                raise
+            except Exception:
+                log.exception(
+                    "Патч: процессный XML-план недоступен, "
+                    "считаю в текущем потоке: %s",
+                    source_path,
+                )
+        return patch.plan_xml_patch(
+            source_path,
+            before_text,
+            after_text,
+            mode=mode,
+            line_sources=line_sources,
+            forest=forest,
+            options=options,
+            project_mode=project_mode,
+            overlay=overlay,
+        )
 
     @staticmethod
     def _patch_relative_path(forest, path):
@@ -725,6 +875,48 @@ class ProjectPreviewBuilder:
         asset_drafts = list(snapshot.assets)
         resolved_drafts = list(snapshot.resolved_drafts)
 
+        resolved_analyses = {}
+        if self._process_executor is not None and mode != "override":
+            jobs = []
+            index_offset = len(raw_drafts) + len(asset_drafts)
+            for offset, draft in enumerate(resolved_drafts, 1):
+                index = index_offset + offset
+                if Path(draft.root_path).suffix.lower() == ".xml":
+                    continue
+                original = str(draft.original_text or "")
+                current = str(draft.current_text or "")
+                if (
+                    len(original) + len(current)
+                    < _PREVIEW_PROCESS_MIN_CHARS
+                ):
+                    continue
+                jobs.append((
+                    index,
+                    original,
+                    current,
+                    tuple(draft.line_sources or ()),
+                ))
+            if jobs:
+                try:
+                    results = self._process_executor.map(
+                        _analyze_multiline_job,
+                        jobs,
+                        chunksize=1,
+                        label="Анализ resolved",
+                    )
+                    resolved_analyses = {
+                        index: analysis
+                        for index, analysis in results
+                    }
+                except ProcessCancelled:
+                    raise
+                except Exception as exc:
+                    if log:
+                        log(
+                            "Проект: анализ resolved в процессе недоступен "
+                            "(%s)" % exc
+                        )
+
         # Снимок для XML-целей патча: индекс include должен строиться
         # по тем же черновикам, что и сами патчи, а не по диску.
         overlay = ProjectOverlay(
@@ -819,11 +1011,13 @@ class ProjectPreviewBuilder:
                 and not is_xml
                 and not override_mode
             ):
-                resolved_analysis = analyze_multiline_edit(
-                    original_text,
-                    current_text,
-                    resolved.line_sources,
-                )
+                resolved_analysis = resolved_analyses.get(index)
+                if resolved_analysis is None:
+                    resolved_analysis = analyze_multiline_edit(
+                        original_text,
+                        current_text,
+                        resolved.line_sources,
+                    )
                 notes = resolved_analysis.notes
 
                 if resolved_analysis.has_errors:
@@ -894,7 +1088,8 @@ class ProjectPreviewBuilder:
                 # превращать в дельту: правка записывается полной
                 # заменой самого файла.
                 try:
-                    result = patch.plan_ltx_patch(
+                    result = self._plan_ltx(
+                        patch,
                         source_path,
                         original_text,
                         current_text,
@@ -962,7 +1157,8 @@ class ProjectPreviewBuilder:
                         options,
                         xml_patch_mode=xml_mode,
                     )
-                    result = patch.plan_xml_patch(
+                    result = self._plan_xml(
+                        patch,
                         source_path,
                         original_text,
                         current_text,
@@ -974,7 +1170,8 @@ class ProjectPreviewBuilder:
                         overlay=overlay,
                     )
                 else:
-                    result = patch.plan_ltx_patch(
+                    result = self._plan_ltx(
+                        patch,
                         source_path,
                         original_text,
                         current_text,
@@ -1332,19 +1529,64 @@ class ProjectPreviewBuilder:
     # -------------------------------------------------- служебное
 
 
-def verify_preview_roundtrip(preview, verifier, log=None):
+def verify_preview_roundtrip(
+    preview,
+    verifier,
+    log=None,
+    process_executor=None,
+    resolver_script=None,
+):
     """Полный round-trip по элементам предпросмотра.
 
     Возвращает список ``(item, report)``: UI передаёт его обратно в
     :func:`apply_roundtrip_reports`, не читая ``generated``/``roundtrip``.
+    LTX-проверки могут выполняться в дочернем процессе; provenance-токен
+    отчёта всё равно создаёт родительский verifier.
     """
+    verified = {}
+    if process_executor is not None and resolver_script:
+        jobs = []
+        for index, item in enumerate(preview.items):
+            if (
+                item.is_patch
+                and item.generated is not None
+                and item.plan is not None
+                and not item.plan.is_xml
+            ):
+                jobs.append((index, item.generated, resolver_script))
+        if jobs:
+            try:
+                results = process_executor.map(
+                    _verify_roundtrip_job,
+                    jobs,
+                    chunksize=1,
+                    label="Проверка патча",
+                )
+                verified = {
+                    index: verification
+                    for index, verification in results
+                }
+            except ProcessCancelled:
+                raise
+            except Exception:
+                logging.getLogger(__name__).exception(
+                    "Патч: процессный round-trip недоступен, "
+                    "проверяю в текущем потоке"
+                )
+
     reports = []
-    for item in preview.items:
+    for index, item in enumerate(preview.items):
         report = None
         if item.is_patch and item.generated is not None:
             if log:
                 log("Патч: полная проверка — %s" % item.title)
-            report = verifier.verify_report(item.generated)
+            if index in verified:
+                report = verifier.report_for(
+                    item.generated,
+                    verified[index],
+                )
+            else:
+                report = verifier.verify_report(item.generated)
         reports.append((item, report))
     return reports
 

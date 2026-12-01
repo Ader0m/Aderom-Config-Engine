@@ -66,7 +66,8 @@ class OggEditorTab(QWidget):
         self.path = Path(path)
 
         self._loading = False
-        self._readonly = not bool(ctx.ui.is_project_active())
+        self._readonly = True
+        self._loaded = False
         self._data = b""
         self._saved_data = b""
         self._comments = None
@@ -75,16 +76,17 @@ class OggEditorTab(QWidget):
         self._saved_text = ""
         self._crc_ok = True
         self._crc_error = ""
+        self._load_error = "Загрузка…"
         self._syncing_type = False
         self._play_temp_dir: Optional[str] = None
         self._player = None
         self._disposed = False
 
-        self._load()
         self._build_ui()
         self._init_player()
         self._init_shortcuts()
         self._apply_editable()
+        self._start_load()
 
         sub = ctx.events.subscribe(
             Events.PROJECT_SAVED,
@@ -93,7 +95,8 @@ class OggEditorTab(QWidget):
         self._project_saved_sub = sub
 
     # ------------------------------------------------------------ данные
-    def _load(self):
+    def _read_payload(self, _log=None):
+        """Прочитать и разобрать .ogg в рабочем потоке."""
         data = None
         try:
             data = self.ctx.projects.read_project_asset(self.path)
@@ -104,39 +107,124 @@ class OggEditorTab(QWidget):
             try:
                 data = self.path.read_bytes()
             except OSError as exc:
-                self._load_error = "Не удалось прочитать файл: %s" % exc
-                self._data = b""
-                return
+                return {
+                    "data": b"",
+                    "load_error": "Не удалось прочитать файл: %s" % exc,
+                    "crc_ok": True,
+                    "crc_error": "",
+                    "comments": None,
+                    "stream_info": None,
+                    "binary_mode": True,
+                }
 
-        self._data = bytes(data)
-        self._saved_data = self._data
-
-        self._crc_ok = True
-        self._crc_error = ""
+        data = bytes(data)
+        crc_ok = True
+        crc_error = ""
         try:
-            validate_crc(self._data)
+            validate_crc(data)
         except OggCrcError as exc:
-            self._crc_ok = False
-            self._crc_error = str(exc)
+            crc_ok = False
+            crc_error = str(exc)
         except OggError:
             # Структурную ошибку покажет read_comments ниже.
             pass
 
+        comments = None
+        load_error = ""
+        binary_mode = True
         try:
-            self._comments = read_comments(self._data)
-            self._load_error = ""
-            self._binary_mode = (
-                not self._comments.engine_comment
-                or parse_xray_comment(self._comments.engine_comment) is not None
+            comments = read_comments(data)
+            binary_mode = (
+                not comments.engine_comment
+                or parse_xray_comment(comments.engine_comment) is not None
             )
         except (OggError, Exception) as exc:
-            self._comments = None
-            self._load_error = "Ошибка Ogg/Vorbis: %s" % exc
+            comments = None
+            load_error = "Ошибка Ogg/Vorbis: %s" % exc
 
+        stream_info = None
         try:
-            self._stream_info = read_stream_info(self._data)
+            stream_info = read_stream_info(data)
         except (OggError, Exception):
-            self._stream_info = None
+            stream_info = None
+
+        return {
+            "data": data,
+            "load_error": load_error,
+            "crc_ok": crc_ok,
+            "crc_error": crc_error,
+            "comments": comments,
+            "stream_info": stream_info,
+            "binary_mode": binary_mode,
+        }
+
+    def _start_load(self):
+        try:
+            run = self.ctx.tasks.run
+        except AttributeError:
+            self._apply_loaded(self._read_payload())
+            return
+        try:
+            run(
+                self._read_payload,
+                on_done=self._on_loaded,
+                operation_key="ogg.load:%s" % self.ctx.paths.key(self.path),
+                title="Загрузка .ogg: %s" % self.path.name,
+            )
+        except Exception as exc:
+            self._apply_loaded(
+                {
+                    "data": b"",
+                    "load_error": "Не удалось запустить загрузку: %s" % exc,
+                    "crc_ok": True,
+                    "crc_error": "",
+                    "comments": None,
+                    "stream_info": None,
+                    "binary_mode": True,
+                }
+            )
+
+    def _on_loaded(self, payload, error):
+        if self._disposed:
+            return
+        if error is not None:
+            self._apply_loaded(
+                {
+                    "data": b"",
+                    "load_error": "Ошибка загрузки: %s" % error,
+                    "crc_ok": True,
+                    "crc_error": "",
+                    "comments": None,
+                    "stream_info": None,
+                    "binary_mode": True,
+                }
+            )
+            return
+        self._apply_loaded(payload or {})
+
+    def _apply_loaded(self, payload):
+        if self._disposed:
+            return
+        self._data = bytes(payload.get("data") or b"")
+        self._saved_data = self._data
+        self._load_error = str(payload.get("load_error") or "")
+        self._crc_ok = bool(payload.get("crc_ok", True))
+        self._crc_error = str(payload.get("crc_error") or "")
+        self._comments = payload.get("comments")
+        self._stream_info = payload.get("stream_info")
+        self._binary_mode = bool(payload.get("binary_mode", True))
+        self._loaded = True
+        self._readonly = not bool(self.ctx.ui.is_project_active())
+
+        self._loading = True
+        try:
+            self.editor.setPlainText(self._initial_text())
+        finally:
+            self._loading = False
+        self._saved_text = self.editor.toPlainText()
+        self._refresh_summary()
+        self._sync_game_type_from_text()
+        self._apply_editable()
 
     def _initial_text(self) -> str:
         if self._comments is not None:
@@ -368,12 +456,9 @@ class OggEditorTab(QWidget):
         if decoded is not None:
             return decoded
 
-        try:
-            current = self.path.read_bytes()
-        except OSError:
-            current = None
-
-        if current is not None and current == self._data:
+        # Если данных не меняли, играем исходный файл: читать его
+        # повторно в UI-потоке не нужно.
+        if self._data == self._saved_data:
             return self.path
 
         if self._play_temp_dir is None:
@@ -603,9 +688,8 @@ class OggEditorTab(QWidget):
         self._update_status("Сохранено в проекте")
 
     def _refresh_summary(self):
-        try:
-            comments = read_comments(self._data)
-        except Exception:
+        comments = self._comments
+        if comments is None:
             return
         text = describe_comment(comments)
         extra = max(0, len(comments.comments) - 1)
@@ -617,12 +701,9 @@ class OggEditorTab(QWidget):
     def _refresh_metadata(self):
         info = self._stream_info
         if info is None:
-            try:
-                info = read_stream_info(self._data)
-                self._stream_info = info
-            except Exception as exc:
-                self.metadata_label.setText("Метаданные: %s" % exc)
-                return
+            self.metadata_label.setText("Метаданные: недоступны")
+            self._apply_metadata_theme()
+            return
 
         bitrate = (
             "%.0f kbps" % info.bitrate_kbps
@@ -683,28 +764,73 @@ class OggEditorTab(QWidget):
         cursor.setPosition(min(position, len(updated)))
         self.editor.setTextCursor(cursor)
 
+    @staticmethod
+    def _parse_external_data(data):
+        comments = None
+        load_error = ""
+        binary_mode = True
+        try:
+            comments = read_comments(data)
+            binary_mode = (
+                not comments.engine_comment
+                or parse_xray_comment(comments.engine_comment) is not None
+            )
+        except (OggError, Exception) as exc:
+            comments = None
+            load_error = "Ошибка Ogg/Vorbis: %s" % exc
+
+        stream_info = None
+        try:
+            stream_info = read_stream_info(data)
+        except (OggError, Exception):
+            stream_info = None
+        return comments, stream_info, binary_mode, load_error
+
     def apply_external_data(self, data):
         """Обновить вкладку после правки параметров из дерева."""
+        data = bytes(data)
+
+        def work(_log):
+            return self._parse_external_data(data)
+
+        def done(parsed, error):
+            if self._disposed or error is not None or not parsed:
+                return
+            self._apply_external_payload(data, *parsed)
+
+        try:
+            run = self.ctx.tasks.run
+        except AttributeError:
+            self._apply_external_payload(
+                data,
+                *self._parse_external_data(data),
+            )
+            return
+        run(
+            work,
+            on_done=done,
+            operation_key="ogg.parse:%s" % self.ctx.paths.key(self.path),
+            title="Разбор .ogg: %s" % self.path.name,
+        )
+
+    def _apply_external_payload(
+        self,
+        data,
+        comments,
+        stream_info,
+        binary_mode,
+        load_error,
+    ):
         self._data = bytes(data)
         self._saved_data = self._data
         self._crc_ok = True
         self._crc_error = ""
-
-        try:
-            self._comments = read_comments(self._data)
-            self._load_error = ""
-            self._binary_mode = (
-                not self._comments.engine_comment
-                or parse_xray_comment(self._comments.engine_comment) is not None
-            )
-        except (OggError, Exception) as exc:
-            self._comments = None
-            self._load_error = "Ошибка Ogg/Vorbis: %s" % exc
-
-        try:
-            self._stream_info = read_stream_info(self._data)
-        except (OggError, Exception):
-            self._stream_info = None
+        self._comments = comments
+        self._stream_info = stream_info
+        self._binary_mode = bool(binary_mode)
+        self._load_error = str(load_error or "")
+        self._loaded = True
+        self._readonly = not bool(self.ctx.ui.is_project_active())
 
         self._loading = True
         try:
@@ -715,6 +841,7 @@ class OggEditorTab(QWidget):
 
         self._refresh_summary()
         self._sync_game_type_from_text()
+        self._apply_editable()
         self.ctx.ui.set_editor_tab_dirty(self.tab_id, False)
         self._update_status("Обновлено из дерева")
 
@@ -728,6 +855,12 @@ class OggEditorTab(QWidget):
         self._apply_editable()
 
     def _apply_editable(self):
+        if not self._loaded:
+            self.editor.setReadOnly(True)
+            self.save_button.setEnabled(False)
+            self.sound_type_combo.setEnabled(False)
+            self._update_status("Загрузка .ogg…")
+            return
         if not self._crc_ok:
             self._readonly = True
         self.editor.setReadOnly(self._readonly)

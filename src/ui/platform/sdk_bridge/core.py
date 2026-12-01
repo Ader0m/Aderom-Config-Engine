@@ -32,10 +32,18 @@ class CoreApiAdapter:
 
     _sdk_api_kind = "core"
 
-    def __init__(self, provider, contributors=None):
+    def __init__(
+        self,
+        provider,
+        contributors=None,
+        process_executor=None,
+        graph_worker=None,
+    ):
         self._provider = provider
         self._owner = ""
         self._scope = None
+        self._process_executor = process_executor
+        self._graph_worker = graph_worker
         self._section_graph_contributors = (
             contributors
             if contributors is not None
@@ -74,10 +82,25 @@ class CoreApiAdapter:
                 return item[1]
 
     @classmethod
-    def wrap(cls, provider, contributors=None):
+    def wrap(
+        cls,
+        provider,
+        contributors=None,
+        process_executor=None,
+        graph_worker=None,
+    ):
         if getattr(provider, _SDK_API_MARKER, None) == cls._sdk_api_kind:
+            if process_executor is not None:
+                provider._process_executor = process_executor
+            if graph_worker is not None:
+                provider._graph_worker = graph_worker
             return provider
-        return cls(provider, contributors=contributors)
+        return cls(
+            provider,
+            contributors=contributors,
+            process_executor=process_executor,
+            graph_worker=graph_worker,
+        )
 
     def detect_config_dir(self, candidates):
         return self._provider.resolve.detect_config_dir(candidates)
@@ -266,13 +289,39 @@ class CoreApiAdapter:
 
     def build_section_graph(self, forest, section_name, vfs_mode=False,
                             log=None, overlay=None):
-        graph = self._provider.graph.build_section_graph(
-            unwrap_forest(forest),
-            section_name,
-            vfs_mode=vfs_mode,
-            log=log,
-            overlay=overlay,
-        )
+        forest = unwrap_forest(forest)
+        graph = None
+        if (
+            self._process_executor is not None
+            and self._graph_worker is not None
+        ):
+            try:
+                graph = self._process_executor.map(
+                    self._graph_worker,
+                    [(
+                        forest,
+                        section_name,
+                        bool(vfs_mode),
+                        overlay,
+                        getattr(forest, "scan_dir", None),
+                    )],
+                    chunksize=1,
+                    label="Граф связей: %s" % section_name,
+                )[0]
+            except Exception as exc:
+                if log is not None:
+                    log(
+                        "Граф: процессный путь недоступен (%s), "
+                        "строю в текущем потоке" % exc
+                    )
+        if graph is None:
+            graph = self._provider.graph.build_section_graph(
+                forest,
+                section_name,
+                vfs_mode=vfs_mode,
+                log=log,
+                overlay=overlay,
+            )
         return _to_section_graph_view(graph)
 
     def register_section_graph_contributor(self, contributor):

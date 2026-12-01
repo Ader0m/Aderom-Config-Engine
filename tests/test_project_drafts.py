@@ -5,15 +5,19 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from tests.support import SRC  # noqa: F401
 
 from core.api.documents import LineSource
 
+from app.documents import apply_line_edit
 from app.projects.drafts import (
     LINE_SOURCE_IDS_VERSION,
     RESOLVED_DRAFT_VERSION,
     DraftStore,
+    _deserialize_line_sources,
+    update_line_sources_payload,
 )
 from app.projects.models import (
     ProjectAssetDraft,
@@ -190,6 +194,125 @@ class ResolvedDraftStorageTest(unittest.TestCase):
             self.assertEqual(len(draft.line_sources), 2)
             self.assertEqual(draft.line_sources[0].kind, "key")
             self.assertIsNone(draft.line_sources[1])
+
+    def test_replace_value_keeps_line_sources_for_autosave(self):
+        source = LineSource(kind="key", display="system.ltx:1")
+        sources = (source, None, None)
+        text = "[a]\nx = 1\n"
+
+        updated, new_sources = apply_line_edit(
+            text,
+            sources,
+            "replace",
+            2,
+            "x = 2",
+        )
+
+        self.assertEqual(updated, "[a]\nx = 2\n")
+        self.assertIs(new_sources, sources)
+
+    def test_cached_sources_payload_skips_reserialization(self):
+        draft = _resolved_draft(
+            Path("configs"),
+            "[a]\nx = 1\n",
+            [LineSource(kind="key", display="system.ltx:1"), None],
+        )
+        payload = DraftStore.build_resolved_payload(draft)
+
+        with patch(
+            "app.projects.drafts._serialize_line_sources",
+            side_effect=AssertionError("line_sources пересобраны"),
+        ):
+            cached = DraftStore.build_resolved_payload(
+                draft,
+                line_sources_payload=payload["line_sources"],
+            )
+
+        self.assertIs(
+            cached["line_sources"],
+            payload["line_sources"],
+        )
+
+    def test_line_sources_payload_updates_on_insert_and_delete(self):
+        old = (
+            LineSource(kind="key", display="system.ltx:1"),
+            None,
+            LineSource(kind="key", display="system.ltx:3"),
+        )
+        draft = _resolved_draft(
+            Path("configs"),
+            "[a]\nx = 1\n",
+            old,
+        )
+        base = DraftStore.build_resolved_payload(draft)["line_sources"]
+
+        inserted = old[:2] + (None,) + old[2:]
+        updated = update_line_sources_payload(
+            base,
+            old,
+            inserted,
+            "insert",
+            2,
+        )
+        full = DraftStore.build_resolved_payload(
+            _resolved_draft(
+                Path("configs"),
+                "[a]\nx = 1\n",
+                inserted,
+            )
+        )["line_sources"]
+        self.assertEqual(
+            _deserialize_line_sources(updated),
+            _deserialize_line_sources(full),
+        )
+        self.assertEqual(updated["sources"], full["sources"])
+
+        deleted = old[:1] + old[2:]
+        updated = update_line_sources_payload(
+            base,
+            old,
+            deleted,
+            "delete",
+            1,
+        )
+        full = DraftStore.build_resolved_payload(
+            _resolved_draft(
+                Path("configs"),
+                "[a]\nx = 1\n",
+                deleted,
+            )
+        )["line_sources"]
+        self.assertEqual(
+            _deserialize_line_sources(updated),
+            _deserialize_line_sources(full),
+        )
+
+    def test_loaded_consistent_sources_are_reusable(self):
+        with tempfile.TemporaryDirectory() as d:
+            store = DraftStore()
+            root = Path(d) / "configs"
+            source = LineSource(kind="key", display="system.ltx:1")
+            draft = _resolved_draft(
+                root,
+                "[a]\nx = 1\n",
+                [source, None, None],
+            )
+            payload = store.build_resolved_payload(draft)
+            store.write_payload(
+                store.resolved_target(Path(d), draft),
+                payload,
+            )
+
+            _, loaded = store.read_resolved_drafts(Path(d))[0]
+
+            self.assertEqual(
+                loaded._line_sources_payload["version"],
+                LINE_SOURCE_IDS_VERSION,
+            )
+            self.assertEqual(
+                loaded._line_sources_payload["ids"],
+                payload["line_sources"]["ids"],
+            )
 
     def test_doubled_saved_text_is_collapsed(self):
         with tempfile.TemporaryDirectory() as d:

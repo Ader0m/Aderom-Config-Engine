@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 """UI-сценарий поиска по содержимому собранного VFS.
 
-Поиск выполняется в фоновой задаче и показывается в собственном окне.
-Окно не читает файлы и не знает о ядре: сценарий передаёт ему готовые
-совпадения и открывает выбранный файл через штатный маршрутизатор.
+Поиск выполняется в фоновой задаче; файлы проверяет процессный
+``VfsSearchService``. Окно не читает файлы и не знает о ядре: сценарий
+передаёт ему готовые совпадения и открывает выбранный файл через
+штатный маршрутизатор.
 """
 
 from __future__ import annotations
@@ -25,10 +26,11 @@ class VfsSearchAction:
     COMMAND = "platform.vfs_search"
     WINDOW_KEY = "platform.vfs_search.window"
 
-    def __init__(self, api, services, tasks):
+    def __init__(self, api, services, tasks, search_service=None):
         self.api = api
         self.services = services
         self.tasks = tasks
+        self.search_service = search_service
         self._dialog = None
         self._request_seq = 0
         self._active_key = ""
@@ -163,6 +165,18 @@ class VfsSearchAction:
             snapshot_id = str(
                 getattr(current_forest, "cache_id", "") or ""
             )
+            if self.search_service is not None:
+                return self.search_service.search(
+                    current_forest,
+                    query,
+                    source_files=source_files,
+                    case_sensitive=case_sensitive,
+                    log=log,
+                    progress=self._progress,
+                    should_stop=self._cancelled,
+                    snapshot_id=snapshot_id,
+                    overlay_revision=overlay_revision,
+                )
             return self.services.tree.search_text(
                 current_forest,
                 query,

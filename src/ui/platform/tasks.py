@@ -609,7 +609,7 @@ class TaskService:
         ]
         if active:
             return "ожидает: %s" % ", ".join(active)
-        return "в очереди"
+        return "ожидает запуска"
 
     # -------------------------------------------------- отмена / ожидание
     def cancel_operation(self, key):

@@ -397,14 +397,29 @@ class OggEditorModule(ModuleBase):
         if not source:
             return
 
-        try:
+        def read_work(_log):
             data = Path(source).read_bytes()
             validate_crc(data)
             read_comments(data)
-        except (OSError, OggError) as exc:
-            self.ctx.ui.show_error("Не удалось прочитать .ogg: %s" % exc)
-            return
+            return data
 
+        def read_done(data, error):
+            if error is not None:
+                self.ctx.ui.show_error(
+                    "Не удалось прочитать .ogg: %s" % error
+                )
+                return
+            self._add_loaded_file(source, game_root, data)
+
+        self._run_task(
+            read_work,
+            read_done,
+            operation_key="ogg_editor.add:%s"
+            % self.ctx.paths.key(source),
+            title="OGG: добавление %s" % Path(source).name,
+        )
+
+    def _add_loaded_file(self, source, game_root, data):
         default = ASSET_TYPE.vfs_root + "/" + Path(source).name
         relative_text, ok = QInputDialog.getText(
             self._window,
@@ -589,6 +604,37 @@ class OggEditorModule(ModuleBase):
         )
 
     # ------------------------------------------------------------ мультиредактирование
+    def _run_task(self, work, on_done, operation_key, title):
+        try:
+            run = self.ctx.tasks.run
+        except AttributeError:
+            run = None
+        if run is None:
+            try:
+                result = work(lambda _message: None)
+            except Exception as exc:
+                on_done(None, exc)
+                return False
+            on_done(result, None)
+            return True
+        try:
+            run(
+                work,
+                on_done=on_done,
+                operation_key=operation_key,
+                title=title,
+            )
+        except Exception as exc:
+            on_done(None, exc)
+            return False
+        return True
+
+    def _background_available(self):
+        try:
+            return self.ctx.tasks.run is not None
+        except AttributeError:
+            return False
+
     def _read_current_bytes(self, path):
         data = self.ctx.projects.read_project_asset(path)
         if data is None:
@@ -657,30 +703,67 @@ class OggEditorModule(ModuleBase):
         if not self.ctx.ui.is_project_active():
             return False, "Создайте или загрузите проект."
 
-        try:
+        outcome = {"ok": True, "error": ""}
+
+        def work(_log):
             data = self._read_current_bytes(path)
             validate_crc(data)
-            rewritten = rewrite_engine_comment(
+            return rewrite_engine_comment(
                 data,
                 build_xray_comment(params),
             )
-        except Exception as exc:
-            return False, str(exc)
 
-        self._suspend_refresh = True
-        try:
-            if not self.ctx.projects.update_project_asset(path, rewritten):
-                return False, "Не удалось обновить черновик проекта."
-            if not self.ctx.projects.save_project_asset(path, rewritten):
-                return False, "Не удалось сохранить черновик проекта."
-        finally:
-            self._suspend_refresh = False
+        def done(rewritten, error):
+            if error is not None:
+                outcome["ok"] = False
+                outcome["error"] = str(error)
+                self.ctx.ui.show_error(
+                    "Не удалось изменить параметры: %s" % error
+                )
+                return
 
-        self._refresh_open_tab(path, rewritten)
-        self.ctx.ui.set_status(
-            "Параметры сохранены в проекте: %s" % Path(path).name,
-            5000,
+            self._suspend_refresh = True
+            try:
+                if not self.ctx.projects.update_project_asset(
+                    path,
+                    rewritten,
+                ):
+                    outcome["ok"] = False
+                    outcome["error"] = (
+                        "Не удалось обновить черновик проекта."
+                    )
+                    return
+                if not self.ctx.projects.save_project_asset(
+                    path,
+                    rewritten,
+                ):
+                    outcome["ok"] = False
+                    outcome["error"] = (
+                        "Не удалось сохранить черновик проекта."
+                    )
+                    return
+            finally:
+                self._suspend_refresh = False
+
+            self._refresh_open_tab(path, rewritten)
+            self.ctx.ui.set_status(
+                "Параметры сохранены в проекте: %s" % Path(path).name,
+                5000,
+            )
+
+        started = self._run_task(
+            work,
+            done,
+            operation_key="ogg_editor.edit:%s"
+            % self.ctx.paths.key(path),
+            title="OGG: правка %s" % Path(path).name,
         )
+        if not started:
+            outcome["ok"] = False
+            if not outcome["error"]:
+                outcome["error"] = "Не удалось запустить правку."
+        if not self._background_available():
+            return bool(outcome["ok"]), outcome["error"]
         return True, ""
 
     def multi_edit(self, paths):
@@ -690,122 +773,148 @@ class OggEditorModule(ModuleBase):
             )
             return
 
-        entries = []
-        errors = []
-        params_list = []
+        path_list = [Path(item) for item in paths]
 
-        for path in [Path(item) for item in paths]:
-            try:
-                data = self._read_current_bytes(path)
-                validate_crc(data)
-                comments = read_comments(data)
-                params = parse_xray_comment(comments.engine_comment)
-            except Exception as exc:
-                errors.append("%s: %s" % (path.name, exc))
-                continue
-            entries.append((path, data, params))
-            params_list.append(params)
-
-        if not entries:
-            self.ctx.ui.show_error(
-                "Нечего редактировать:\n%s" % "\n".join(errors[:20])
-            )
-            return
-
-        dialog = MultiEditDialog(
-            self._window,
-            count=len(entries),
-            initial=common_values(params_list),
-            theme_color=self.ctx.ui.theme_color,
-            open_window=self.ctx.ui.open_window,
-        )
-        if not self.ctx.ui.open_window(
-            WindowSpec(
-                key="ogg_editor.multi_edit",
-                title="Массовое редактирование .ogg",
-                kind="dialog",
-                state_key="ogg_editor.multi_edit",
-            ),
-            dialog,
-        ):
-            return
-
-        patch = dialog.values()
-        if not patch.has_any():
-            self.ctx.ui.show_error(
-                "Не задано ни одного значения для мультиредактирования."
-            )
-            return
-
-        def work(log):
-            results = []
-            for path, data, base in entries:
+        def load_work(_log):
+            entries = []
+            errors = []
+            params_list = []
+            for path in path_list:
                 try:
-                    params = self._merge_multi_values(base, patch)
-                    comment = build_xray_comment(params)
-                    rewritten = rewrite_engine_comment(data, comment)
+                    data = self._read_current_bytes(path)
+                    validate_crc(data)
+                    comments = read_comments(data)
+                    params = parse_xray_comment(comments.engine_comment)
                 except Exception as exc:
-                    results.append((path, None, str(exc)))
-                    log("ogg_editor: %s: %s" % (path.name, exc))
-                else:
-                    results.append((path, rewritten, ""))
-            return results
+                    errors.append("%s: %s" % (path.name, exc))
+                    continue
+                entries.append((path, data, params))
+                params_list.append(params)
+            return entries, errors, params_list
 
-        def done(results, error):
+        def load_done(result, error):
             if error is not None:
                 self.ctx.ui.show_error(
-                    "Мультиредактирование не выполнено: %s" % error
+                    "Не удалось прочитать файлы: %s" % error
+                )
+                return
+            entries, errors, params_list = result or ([], [], [])
+
+            if not entries:
+                self.ctx.ui.show_error(
+                    "Нечего редактировать:\n%s"
+                    % "\n".join(errors[:20])
                 )
                 return
 
-            failed = list(errors)
-            applied = 0
+            dialog = MultiEditDialog(
+                self._window,
+                count=len(entries),
+                initial=common_values(params_list),
+                theme_color=self.ctx.ui.theme_color,
+                open_window=self.ctx.ui.open_window,
+            )
+            if not self.ctx.ui.open_window(
+                WindowSpec(
+                    key="ogg_editor.multi_edit",
+                    title="Массовое редактирование .ogg",
+                    kind="dialog",
+                    state_key="ogg_editor.multi_edit",
+                ),
+                dialog,
+            ):
+                return
 
-            self._suspend_refresh = True
-            try:
-                for path, rewritten, reason in results:
-                    if rewritten is None:
-                        failed.append("%s: %s" % (path.name, reason))
-                        continue
-                    if self.ctx.projects.update_project_asset(path, rewritten):
-                        applied += 1
+            patch = dialog.values()
+            if not patch.has_any():
+                self.ctx.ui.show_error(
+                    "Не задано ни одного значения для "
+                    "мультиредактирования."
+                )
+                return
+
+            def work(log):
+                results = []
+                for path, data, base in entries:
+                    try:
+                        params = self._merge_multi_values(base, patch)
+                        comment = build_xray_comment(params)
+                        rewritten = rewrite_engine_comment(data, comment)
+                    except Exception as exc:
+                        results.append((path, None, str(exc)))
+                        log("ogg_editor: %s: %s" % (path.name, exc))
                     else:
-                        failed.append(
-                            "%s: не удалось обновить черновик" % path.name
-                        )
+                        results.append((path, rewritten, ""))
+                return results
 
-                if applied:
-                    self.ctx.ui.save_project_now()
-            finally:
-                self._suspend_refresh = False
+            def done(results, error):
+                if error is not None:
+                    self.ctx.ui.show_error(
+                        "Мультиредактирование не выполнено: %s" % error
+                    )
+                    return
 
-            if self._window is not None:
-                self._window.exit_selection_mode()
-                self._window.reload()
+                failed = list(errors)
+                applied = 0
 
-            self.ctx.ui.set_status(
-                "Мультиредактирование: изменено файлов %d" % applied,
-                7000,
-            )
-            self.ctx.log(
-                "ogg_editor: мультиредактирование применило %d файл(ов)"
-                % applied
-            )
+                self._suspend_refresh = True
+                try:
+                    for path, rewritten, reason in results:
+                        if rewritten is None:
+                            failed.append(
+                                "%s: %s" % (path.name, reason)
+                            )
+                            continue
+                        if self.ctx.projects.update_project_asset(
+                            path,
+                            rewritten,
+                        ):
+                            applied += 1
+                        else:
+                            failed.append(
+                                "%s: не удалось обновить черновик"
+                                % path.name
+                            )
 
-            if failed:
-                QMessageBox.warning(
-                    self._window,
-                    "Мультиредактирование",
-                    "Обработаны не все файлы:\n%s"
-                    % "\n".join(failed[:20]),
+                    if applied:
+                        self.ctx.ui.save_project_now()
+                finally:
+                    self._suspend_refresh = False
+
+                if self._window is not None:
+                    self._window.exit_selection_mode()
+                    self._window.reload()
+
+                self.ctx.ui.set_status(
+                    "Мультиредактирование: изменено файлов %d" % applied,
+                    7000,
+                )
+                self.ctx.log(
+                    "ogg_editor: мультиредактирование применило %d файл(ов)"
+                    % applied
                 )
 
-        self.ctx.tasks.run(
-            work,
-            on_done=done,
-            on_log=self.ctx.log,
-            operation_key="ogg_editor.multi_edit",
-            title="OGG: мультиредактирование",
+                if failed:
+                    QMessageBox.warning(
+                        self._window,
+                        "Мультиредактирование",
+                        "Обработаны не все файлы:\n%s"
+                        % "\n".join(failed[:20]),
+                    )
+
+            self.ctx.tasks.run(
+                work,
+                on_done=done,
+                on_log=self.ctx.log,
+                operation_key="ogg_editor.multi_edit",
+                title="OGG: мультиредактирование",
+            )
+
+        self._run_task(
+            load_work,
+            load_done,
+            operation_key="ogg_editor.multi_edit:load",
+            title="OGG: подготовка мультиредактирования",
         )
 
     # ------------------------------------------------------------ события

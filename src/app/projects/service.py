@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
@@ -25,6 +26,8 @@ from functools import wraps
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional
 
+from core.api.documents import analyze_multiline_edit
+from core.api.parallel import can_spawn_processes
 from core.api.vfs import read_text_safe, read_xml_text
 
 from sdk.contracts import ProjectOverlay
@@ -33,8 +36,9 @@ from sdk.features.projects import SavedDraft
 from app.documents import collapse_duplicated_text
 
 from .assets import ProjectAssetRegistry
+from .change_ranges import line_numbers_to_ranges
 from .readers import ProjectFileReaderRegistry
-from .drafts import DraftStore
+from .drafts import DraftStore, update_line_sources_payload
 from .line_changes import changed_line_ranges
 from .overlay import OverlayBuilder
 from .session import ProjectSession
@@ -66,6 +70,14 @@ log = logging.getLogger(__name__)
 # Отличает отсутствующий ключ настройки от сохранённого значения None.
 _MISSING_SETTING = object()
 
+# Короткие подписи режимов XML-патча для строки состояния. Значения
+# режимов остаются машинными ("xml", "dxml_lua", "xml_override").
+_XML_MODE_LABELS = {
+    "dxml_lua": "DXML-Lua",
+    "xml": "подмена",
+    "xml_override": "override",
+}
+
 
 def _serialized_lifecycle(method):
     """Сериализовать создание/загрузку/закрытие/удаление проекта."""
@@ -75,6 +87,71 @@ def _serialized_lifecycle(method):
             return method(self, *args, **kwargs)
 
     return wrapper
+
+
+_SEMANTIC_PROCESS_THRESHOLD = 2 * 1024 * 1024
+
+
+def _semantic_ranges_impl(original, current, line_sources=()):
+    """Семантический diff в текущем потоке/процессе."""
+    analysis = analyze_multiline_edit(original, current, line_sources)
+    current_lines = max(1, len(str(current or "").splitlines()))
+    lines = []
+    for change in analysis.changes:
+        line = int(change.line_after or 0)
+        if line <= 0:
+            line = int(change.line_before or 0)
+        if line > 0:
+            lines.append(min(line, current_lines) - 1)
+    return line_numbers_to_ranges(lines)
+
+
+def _semantic_worker(payload):
+    """Точка входа spawn-процесса: только тексты, без UI и сервисов."""
+    original, current = payload
+    return _semantic_ranges_impl(original, current, ())
+
+
+def _semantic_resolved_change_ranges(
+    original,
+    current,
+    line_sources=(),
+    process_executor=None,
+):
+    """Карта строк resolved-текста по семантическому diff.
+
+    Линейный diff на огромных resolved-файлах с перестановками блоков
+    может не сойтись (``changed_line_ranges`` возвращает ``None``).
+    Семантический разбор секций/ключей даёт именно те строки, которые
+    пользователь изменил, и не зависит от порядка блоков.
+
+    На больших текстах разбор уходит в spawn-процесс: CPU-bound Python
+    в фоновом потоке всё равно держит GIL и блокирует UI.
+    """
+    large = len(original) + len(current) > _SEMANTIC_PROCESS_THRESHOLD
+    if not large:
+        return _semantic_ranges_impl(original, current, line_sources)
+    if (
+        process_executor is not None
+        and process_executor.workers() > 1
+        and can_spawn_processes()
+    ):
+        try:
+            result = process_executor.map(
+                _semantic_worker,
+                [(original, current)],
+                chunksize=1,
+                label="Карта resolved",
+            )
+            return result[0]
+        except Exception:
+            log.exception("Карта resolved: процессный diff не удался")
+            return ()
+    log.warning(
+        "Карта resolved: большой текст без процессного исполнителя — "
+        "пропускаю семантический diff"
+    )
+    return ()
 
 
 class ProjectService:
@@ -94,9 +171,11 @@ class ProjectService:
         base_dir,
         asset_registry=None,
         file_readers=None,
+        process_executor=None,
     ):
         self.base_dir = Path(base_dir).resolve()
         self.base_dir.mkdir(parents=True, exist_ok=True)
+        self._process_executor = process_executor
         self.repository = ProjectRepository()
         self.session = ProjectSession()
         self._roots_lock = threading.RLock()
@@ -1190,16 +1269,28 @@ class ProjectService:
         with self._state_lock:
             project = self._require_active()
             draft = self.get_resolved_draft(tab_id)
-            if (
-                draft is None
-                or int(draft.revision) != int(revision)
-                or draft.change_ranges is not None
-            ):
+            if draft is None or int(draft.revision) != int(revision):
+                return False
+            if draft.change_ranges:
                 return False
             original = str(draft.original_text or "")
             current = str(draft.current_text or "")
+            if original == current:
+                return False
+            line_sources = tuple(draft.line_sources or ())
 
-        change_ranges = changed_line_ranges(original, current) or ()
+        ranges = changed_line_ranges(original, current)
+        if (
+            ranges is None
+            and Path(draft.root_path).suffix.lower() != ".xml"
+        ):
+            ranges = _semantic_resolved_change_ranges(
+                original,
+                current,
+                line_sources,
+                process_executor=self._process_executor,
+            )
+        change_ranges = ranges or ()
 
         with self._write_lock:
             with self._state_lock:
@@ -1214,13 +1305,41 @@ class ProjectService:
                     draft,
                     existing=self._resolved_draft_files.get(key),
                 )
+                cached_sources = getattr(
+                    draft,
+                    "_line_sources_payload",
+                    None,
+                )
+                cached_ref = getattr(
+                    draft,
+                    "_line_sources_ref",
+                    None,
+                )
+                line_sources_payload = (
+                    cached_sources
+                    if cached_sources is not None
+                    and cached_ref is draft.line_sources
+                    else None
+                )
                 payload = self.draft_store.build_resolved_payload(
                     draft,
                     saved_text=draft.saved_text,
                     saved_at=draft.saved_at,
                     change_ranges=change_ranges,
                     revision=revision,
+                    line_sources_payload=line_sources_payload,
                 )
+                if line_sources_payload is None:
+                    setattr(
+                        draft,
+                        "_line_sources_payload",
+                        payload.get("line_sources"),
+                    )
+                    setattr(
+                        draft,
+                        "_line_sources_ref",
+                        draft.line_sources,
+                    )
                 draft.change_ranges = change_ranges
                 self._resolved_draft_files[key] = target
             self.draft_store.write_payload(target, payload)
@@ -1740,6 +1859,7 @@ class ProjectService:
         original_text,
         current_text,
         line_sources=None,
+        sources_edit=None,
     ) -> ProjectResolvedDraft:
         project = self._require_active()
         key = self.resolved_key(tab_id, root_path)
@@ -1784,9 +1904,53 @@ class ProjectService:
                 content_changed = draft.current_text != current_text
                 if line_sources is not None:
                     normalized_sources = tuple(line_sources)
-                    if normalized_sources != tuple(draft.line_sources or ()):
+                    if normalized_sources is not draft.line_sources:
+                        # Не сравниваем миллион источников в UI-потоке:
+                        # новая последовательность считается изменением.
+                        # Одиночную вставку/удаление можно применить к
+                        # уже сжатой карте без полной пересборки.
+                        payload = None
+                        if sources_edit is not None:
+                            cached = getattr(
+                                draft,
+                                "_line_sources_payload",
+                                None,
+                            )
+                            if cached is not None:
+                                payload = update_line_sources_payload(
+                                    cached,
+                                    draft.line_sources,
+                                    normalized_sources,
+                                    sources_edit[0],
+                                    sources_edit[1],
+                                )
+                        if payload is not None:
+                            setattr(
+                                draft,
+                                "_line_sources_payload",
+                                payload,
+                            )
+                            setattr(
+                                draft,
+                                "_line_sources_ref",
+                                normalized_sources,
+                            )
+                        else:
+                            # Неизвестное изменение: карта будет
+                            # пересобрана при автосохранении.
+                            try:
+                                delattr(
+                                    draft,
+                                    "_line_sources_payload",
+                                )
+                            except AttributeError:
+                                pass
+                            try:
+                                delattr(draft, "_line_sources_ref")
+                            except AttributeError:
+                                pass
                         content_changed = True
-                    draft.line_sources = normalized_sources
+                        draft.line_sources = normalized_sources
                 if content_changed:
                     draft.change_ranges = None
                     self._bump_content_revision()
@@ -1935,13 +2099,15 @@ class ProjectService:
             + len(self.dirty_asset_drafts())
         )
         mode = normalize_save_mode(state.save_mode or "root")
+        xml_mode = str(state.xml_patch_mode or "xml")
+        xml_mode = _XML_MODE_LABELS.get(xml_mode, xml_mode)
         return (
-            "Проект: %s | режим: %s | XML: %s | изменённых файлов: %d | "
+            "Проект: %s | LTX: %s | XML: %s | изменённых файлов: %d | "
             "несохранённых: %d"
             % (
                 state.name,
                 mode,
-                state.xml_patch_mode,
+                xml_mode,
                 changed,
                 dirty,
             )
@@ -1955,6 +2121,7 @@ class ProjectService:
         return ProjectPreviewBuilder(
             self.asset_registry,
             self.file_readers,
+            process_executor=self._process_executor,
         )
 
     def invalidate_preview_cache(self):
@@ -2102,19 +2269,60 @@ class ProjectService:
                 draft,
                 existing=self._resolved_draft_files.get(key),
             )
-            payload = self.draft_store.build_resolved_payload(
+            sources_ref = draft.line_sources
+            cached_sources = getattr(
                 draft,
-                saved_text=saved,
-                saved_at=saved_at,
-                change_ranges=change_ranges,
-                revision=revision,
+                "_line_sources_payload",
+                None,
             )
+            cached_ref = getattr(draft, "_line_sources_ref", None)
+            line_sources_payload = (
+                cached_sources
+                if cached_sources is not None
+                and cached_ref is sources_ref
+                else None
+            )
+            # Снимок для сериализации: тяжёлое сжатие 40 МБ не должно
+            # держать state-lock, за которым ждёт UI.
+            snapshot = copy.copy(draft)
+
+        payload = self.draft_store.build_resolved_payload(
+            snapshot,
+            saved_text=saved,
+            saved_at=saved_at,
+            change_ranges=change_ranges,
+            revision=revision,
+            line_sources_payload=line_sources_payload,
+        )
+
+        with self._state_lock:
+            if (
+                self.active is not project
+                or project.resolved_drafts.get(key) is not draft
+                or int(draft.revision) != revision
+            ):
+                # Пока шла сериализация, черновик или проект изменился:
+                # запись устаревшего снимка запрещена.
+                return
+            if line_sources_payload is None:
+                setattr(
+                    draft,
+                    "_line_sources_payload",
+                    payload.get("line_sources"),
+                )
+                setattr(draft, "_line_sources_ref", sources_ref)
+            packed_original = getattr(snapshot, "_packed_original", None)
+            if packed_original is not None:
+                setattr(draft, "_packed_original", packed_original)
+                setattr(
+                    draft,
+                    "_packed_original_ref",
+                    getattr(snapshot, "_packed_original_ref", None),
+                )
+            draft.change_ranges = change_ranges
+            self._resolved_draft_files[key] = target
 
         self.draft_store.write_payload(target, payload)
-        with self._state_lock:
-            if int(draft.revision) == revision:
-                draft.change_ranges = change_ranges
-            self._resolved_draft_files[key] = target
 
     def _make_project_id(self, name: str) -> str:
         slug = re.sub(r"[^\w.-]+", "_", name.strip().lower(), flags=re.UNICODE)

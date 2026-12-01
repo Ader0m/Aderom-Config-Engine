@@ -17,7 +17,8 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import multiprocessing as mp
+
+from app.processes import ProcessCancelled
 
 from core.api.graphics import TextureRegion, read_dds_region
 from core.api.cache import ObjectCache, file_stamp
@@ -72,8 +73,10 @@ class ItemIconService:
         workers=None,
         max_disk_bytes=None,
         cache_service=None,
+        process_executor=None,
     ):
         self._workers = workers
+        self._process_executor = process_executor
         if cache_service is None:
             raise ValueError(
                 "ItemIconService требует общий CacheService"
@@ -227,7 +230,11 @@ class ItemIconService:
 
     def _decode_missing(self, jobs, log, progress=None):
         if log:
-            workers = self._workers or _default_workers()
+            workers = self._workers or (
+                self._process_executor.workers()
+                if self._process_executor is not None
+                else _default_workers()
+            )
             if not can_spawn_processes():
                 workers = 1
             log(
@@ -245,20 +252,30 @@ class ItemIconService:
     # -------------------------------------------------- декодирование
     def _decode(self, jobs, log, progress=None):
         total = len(jobs)
-        workers = self._workers or _default_workers()
+        workers = self._workers or (
+            self._process_executor.workers()
+            if self._process_executor is not None
+            else _default_workers()
+        )
 
-        if workers > 1 and total >= 4 and can_spawn_processes():
+        if (
+            self._process_executor is not None
+            and workers > 1
+            and total >= 4
+            and can_spawn_processes()
+        ):
             try:
-                decoded, errors = self._decode_parallel(
+                results = self._process_executor.map(
+                    _worker_decode_icon,
                     jobs,
-                    workers,
-                    total,
-                    log,
-                    progress,
+                    chunksize=8,
+                    progress=lambda done, count, message: (
+                        self._log_progress(log, progress, done, count)
+                    ),
+                    label="Иконки предметов",
                 )
+                decoded, errors = self._decode_results(results)
                 if errors and not decoded:
-                    # Например, дочерний процесс не видит VFS MO2.
-                    # В родительском процессе путь должен читаться.
                     if log:
                         log(
                             "Предметы: пул не прочитал иконки, "
@@ -266,6 +283,8 @@ class ItemIconService:
                         )
                     return self._decode_sequential(jobs, log, progress)
                 return decoded, errors
+            except ProcessCancelled:
+                raise
             except Exception as exc:
                 if log:
                     log(
@@ -275,53 +294,21 @@ class ItemIconService:
 
         return self._decode_sequential(jobs, log, progress)
 
-    def _decode_parallel(self, jobs, workers, total, log, progress=None):
-        ctx = mp.get_context("spawn")
-        pool = ctx.Pool(processes=min(workers, max(1, len(jobs))))
+    @staticmethod
+    def _decode_results(results):
         decoded = []
         errors = 0
-        done = 0
-        failed = False
-
-        try:
-            # Как в PrebuildService: обычный for по imap_unordered.
-            # Никаких iterator.next() — в разных окружениях возвращается
-            # либо IMapIterator, либо generator.
-            for result in pool.imap_unordered(
-                _worker_decode_icon,
-                jobs,
-                chunksize=8,
-            ):
-                section, key, width, height, rgba, error = result
-                done += 1
-
-                if error is None and width > 0 and height > 0:
-                    decoded.append((
-                        section,
-                        key,
-                        _make_region(width, height, rgba),
-                    ))
-                else:
-                    errors += 1
-                    logger.debug("Иконка %s: %s", section, error)
-
-                self._log_progress(log, progress, done, total)
-        except BaseException:
-            failed = True
-            raise
-        finally:
-            try:
-                if failed:
-                    pool.terminate()
-                else:
-                    pool.close()
-                pool.join()
-            except Exception:
-                try:
-                    pool.terminate()
-                except Exception:
-                    pass
-
+        for result in results:
+            section, key, width, height, rgba, error = result
+            if error is None and width > 0 and height > 0:
+                decoded.append((
+                    section,
+                    key,
+                    _make_region(width, height, rgba),
+                ))
+            else:
+                errors += 1
+                logger.debug("Иконка %s: %s", section, error)
         return decoded, errors
 
     def _decode_sequential(self, jobs, log, progress=None):

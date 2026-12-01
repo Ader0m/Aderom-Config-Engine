@@ -148,6 +148,40 @@ class LocalizationTest(unittest.TestCase):
             service.signature(config_dir=self.configs, overlay=edited),
         )
 
+    def test_overlay_revision_reuses_unchanged_chunks(self):
+        from unittest.mock import patch
+
+        import core.localization as localization_module
+        from sdk.contracts import ProjectOverlay
+
+        service = LocalizationService()
+        path = self.configs / "text" / "rus" / "ru.xml"
+        first = ProjectOverlay(source_files={path: RUSSIAN})
+        service.load(config_dir=self.configs, overlay=first)
+
+        calls = []
+        original = localization_module._iter_string_entries
+
+        def counted(text):
+            calls.append(text)
+            return original(text)
+
+        second = ProjectOverlay(
+            source_files={
+                path: RUSSIAN.replace("Русское имя", "Новое имя")
+            }
+        )
+        with patch.object(
+            localization_module,
+            "_iter_string_entries",
+            side_effect=counted,
+        ):
+            table = service.load(config_dir=self.configs, overlay=second)
+
+        self.assertEqual(table.translate("st_shared"), "Новое имя")
+        # Перепарсен только изменённый overlay-файл, а не вся таблица.
+        self.assertEqual(len(calls), 1)
+
     def test_injected_cache_service_is_used(self):
         cache = CacheService()
         service = LocalizationService(cache_service=cache)

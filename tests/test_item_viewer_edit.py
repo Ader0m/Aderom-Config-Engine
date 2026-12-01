@@ -61,6 +61,25 @@ class _Documents:
         self.calls.append((action, line_number, text))
         return self.document.apply_line_edit(action, line_number, text)
 
+    def apply_resolved_line_edit_async(
+        self,
+        tab_id,
+        action,
+        line_number,
+        text="",
+        section="",
+        on_done=None,
+    ):
+        ok = self.apply_resolved_line_edit(
+            tab_id,
+            action,
+            line_number,
+            text,
+        )
+        if on_done is not None:
+            on_done(ok, None if ok else "edit failed")
+        return True
+
     def has_resolved_document(self, tab_id):
         return self.document is not None and tab_id == self.document.tab_id
 

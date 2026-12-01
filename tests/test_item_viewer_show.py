@@ -4,6 +4,7 @@
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+import time
 
 from tests.support import SRC  # noqa: F401
 
@@ -40,6 +41,8 @@ class _Events:
 class _Ui:
     def __init__(self):
         self.ensured = []
+        self.prebuild_ensures = []
+        self.prebuild_waits = []
         self.retained = []
         self.released = []
         self.window = None
@@ -48,6 +51,14 @@ class _Ui:
         self.errors = []
         self.active = True
         self.document = None
+
+    def ensure_prebuild(self, forest, config_dir, overlay=None):
+        self.prebuild_ensures.append((forest, config_dir, overlay))
+        return False
+
+    def wait_prebuild(self, log=None, timeout=None):
+        self.prebuild_waits.append((log, timeout))
+        return None
 
     def item_catalog_root(self, forest):
         return Path("system.ltx")
@@ -216,6 +227,32 @@ class ItemViewerShowTest(unittest.TestCase):
                 kwargs.get("operation_key"),
                 "items.catalog",
             )
+        finally:
+            feature.close()
+
+    def test_catalog_work_waits_for_prebuild(self):
+        ctx = _Ctx()
+        feature = ItemViewerFeature(ctx, _Session())
+        try:
+            feature.show()
+
+            self.assertEqual(len(ctx.ui.prebuild_ensures), 1)
+            self.assertEqual(len(ctx.ui.prebuild_waits), 1)
+            self.assertEqual(ctx.ui.prebuild_waits[0][1], 300)
+        finally:
+            feature.close()
+
+    def test_depends_on_active_prebuild(self):
+        ctx = _Ctx()
+        ctx.tasks = _WaitingTasks(("vfs.prebuild",))
+        feature = ItemViewerFeature(ctx, _Session())
+        try:
+            feature.show()
+
+            depends_on = ctx.tasks.calls[0][2].get("depends_on")
+            if callable(depends_on):
+                depends_on = depends_on()
+            self.assertEqual(depends_on, ("vfs.prebuild",))
         finally:
             feature.close()
 
@@ -436,6 +473,30 @@ class ItemViewerReopenTest(unittest.TestCase):
                 feature._window.refresh_btn.text(),
                 "Обновить*",
             )
+        finally:
+            feature.close()
+
+    def test_own_xml_save_does_not_mark_catalog_stale(self):
+        ctx, feature = self._feature()
+        try:
+            feature.show()
+            own_path = Path("text/rus/ru.xml")
+            feature._own_text_paths[
+                feature._path_key(own_path)
+            ] = time.monotonic()
+
+            ctx.events.publish(
+                Events.PROJECT_SAVED,
+                SimpleNamespace(path=own_path),
+            )
+            self.assertFalse(feature._catalog_stale)
+
+            # Чужой XML меняет отображаемый текст: каталог устарел.
+            ctx.events.publish(
+                Events.PROJECT_SAVED,
+                SimpleNamespace(path=Path("text/rus/other.xml")),
+            )
+            self.assertTrue(feature._catalog_stale)
         finally:
             feature.close()
 

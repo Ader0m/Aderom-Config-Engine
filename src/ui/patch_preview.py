@@ -163,6 +163,9 @@ class ProjectPreviewDialog(QMainWindow):
         status_bar.showMessage("Предпросмотр патча")
 
         self.write_button = QPushButton("Записать в патч-мод...")
+        # Синий фон — базовое отображение основного действия, а не
+        # индикатор фокуса/кнопки по умолчанию.
+        self.write_button.setProperty("role", "primary")
         self.write_button.setAutoDefault(True)
         self.write_button.setDefault(True)
         self.write_button.clicked.connect(self._write)

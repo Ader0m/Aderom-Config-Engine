@@ -42,6 +42,7 @@ from core.tools.paths import path_key
 LOCALIZATION_VERSION = 4
 LOCALIZATION_NAMESPACE = "localization"
 LOCALIZATION_OVERLAY_NAMESPACE = "localization.overlay"
+LOCALIZATION_CHUNK_NAMESPACE = "localization.chunk"
 
 # Предпочтительный язык интерфейса: русский, с fallback на английский.
 PREFERRED_LANGUAGE = "rus"
@@ -65,6 +66,8 @@ _TAG_RE = re.compile(r"<[^>]+>", re.DOTALL)
 _CDATA_RE = re.compile(r"^\s*<!\[CDATA\[(.*?)\]\]>\s*$", re.DOTALL)
 _DECL_RE = re.compile(r"^\s*<\?xml[^>]*\?>", re.IGNORECASE)
 _COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+# Управляющие символы в XML — форматирование файла, а не текст движка.
+_CONTROL_TRANSLATION = {code: None for code in range(0x20)}
 
 
 @dataclass(frozen=True)
@@ -151,6 +154,9 @@ class LocalizationService:
         # Черновик проекта меняется после каждой правки: такие снимки
         # держим только в памяти, иначе получим поток 40-МБ файлов.
         self._overlay_cache = ObjectCache(max_entries=8)
+        # Разобранные фрагменты XML. Ключ — путь + хеш текста, поэтому
+        # правка одного overlay-файла не перепарсивает всю таблицу.
+        self._chunk_cache = ObjectCache(max_entries=1024)
         self._cache_service.register_backend(
             LOCALIZATION_NAMESPACE,
             self._cache,
@@ -158,6 +164,10 @@ class LocalizationService:
         self._cache_service.register_backend(
             LOCALIZATION_OVERLAY_NAMESPACE,
             self._overlay_cache,
+        )
+        self._cache_service.register_backend(
+            LOCALIZATION_CHUNK_NAMESPACE,
+            self._chunk_cache,
         )
 
     # -------------------------------------------------- план загрузки
@@ -169,12 +179,19 @@ class LocalizationService:
             value = getattr(forest, "scan_dir", None)
         return Path(value) if value else None
 
-    def _plan(self, forest=None, config_dir=None, overlay=None) -> _Plan:
+    def _plan(
+        self,
+        forest=None,
+        config_dir=None,
+        overlay=None,
+        overlay_files=None,
+    ) -> _Plan:
         cfg = self.config_dir(forest, config_dir)
         if cfg is None:
             return _Plan(self._preferred, "", ())
 
-        overlay_files = _overlay_source_files(overlay)
+        if overlay_files is None:
+            overlay_files = _overlay_source_files(overlay)
         configured = _read_configured_language(cfg)
         available = _available_languages(cfg, overlay_files)
 
@@ -205,8 +222,28 @@ class LocalizationService:
 
     def signature(self, forest=None, config_dir=None, overlay=None) -> str:
         """Подпись снимка: язык + файлы + mtime/size + черновик проекта."""
-        plan = self._plan(forest, config_dir, overlay)
         overlay_files = _overlay_source_files(overlay)
+        plan = self._plan(
+            forest,
+            config_dir,
+            overlay_files=overlay_files,
+        )
+        return self._signature(
+            plan,
+            forest=forest,
+            config_dir=config_dir,
+            overlay_files=overlay_files,
+        )
+
+    def _signature(
+        self,
+        plan,
+        forest=None,
+        config_dir=None,
+        overlay_files=None,
+    ) -> str:
+        """Подпись уже построенного плана без повторного сканирования."""
+        overlay_files = overlay_files or {}
         digest = hashlib.sha1()
         digest.update(
             ("%s|%s|%s" % (
@@ -271,15 +308,24 @@ class LocalizationService:
         log=None,
         overlay=None,
     ) -> LocalizationTable:
-        plan = self._plan(forest, config_dir, overlay)
-        signature = self.signature(forest, config_dir, overlay)
+        overlay_files = _overlay_source_files(overlay)
+        plan = self._plan(
+            forest,
+            config_dir,
+            overlay_files=overlay_files,
+        )
+        signature = self._signature(
+            plan,
+            forest=forest,
+            config_dir=config_dir,
+            overlay_files=overlay_files,
+        )
         cache_key = ("localization", signature)
         namespace = (
             LOCALIZATION_OVERLAY_NAMESPACE
             if overlay is not None
             else LOCALIZATION_NAMESPACE
         )
-        overlay_files = _overlay_source_files(overlay)
 
         def compute():
             return self._build_table(
@@ -313,7 +359,7 @@ class LocalizationService:
                     for chunk_path, chunk_text, offset in chunks:
                         loaded_files.append(chunk_path)
                         for string_id, value, raw, line in (
-                            _iter_string_entries(chunk_text)
+                            self._chunk_entries(chunk_path, chunk_text)
                         ):
                             strings[string_id] = value
                             entries[string_id] = LocalizationEntry(
@@ -347,10 +393,35 @@ class LocalizationService:
 
         return table
 
+    def _chunk_entries(self, path, text):
+        """Разобрать фрагмент XML ровно один раз на его содержимое.
+
+        Кэш фрагментов, а не готовой таблицы: при правке одного
+        overlay-файла перепарсивается только он, остальные 275 файлов
+        берутся из памяти.
+        """
+        digest = hashlib.sha1(
+            str(text).encode("utf-8", "replace")
+        ).hexdigest()
+        key = (path_key(path), digest)
+
+        def compute():
+            return tuple(_iter_string_entries(text))
+
+        return self._cache_service.get_or_compute(
+            LOCALIZATION_CHUNK_NAMESPACE,
+            key,
+            compute,
+            snapshot_id=digest,
+        )
+
     def clear_memory(self):
         self._cache_service.clear_namespace(LOCALIZATION_NAMESPACE)
         self._cache_service.clear_namespace(
             LOCALIZATION_OVERLAY_NAMESPACE
+        )
+        self._cache_service.clear_namespace(
+            LOCALIZATION_CHUNK_NAMESPACE
         )
 
 
@@ -557,7 +628,14 @@ def _iter_string_entries(text: str):
     text = _DECL_RE.sub("", text, count=1)
     text = _COMMENT_RE.sub("", text)
 
+    line = 1
+    previous = 0
     for match in _STRING_RE.finditer(text):
+        # Считаем переводы строк только по новому участку: старый
+        # вариант пересчитывал файл от начала для каждого <string>.
+        line += text.count("\n", previous, match.start())
+        previous = match.start()
+
         string_id = html.unescape(match.group(1)).strip()
         if not string_id:
             continue
@@ -571,7 +649,7 @@ def _iter_string_entries(text: str):
             string_id,
             clean_text(content),
             raw_xml_text(content),
-            text.count("\n", 0, match.start()) + 1,
+            line,
         )
 
 
@@ -732,25 +810,36 @@ def raw_xml_text(value) -> str:
     if cdata:
         text = cdata.group(1)
 
+    if "&" not in text:
+        return text
     return html.unescape(text)
 
 
 def clean_text(value) -> str:
     """Текст для Qt-карточки: без XML-тегов и ``%c[...]``-окраски."""
     text = str(value or "")
+    if not text:
+        return ""
 
     cdata = _CDATA_RE.match(text)
     if cdata:
         text = cdata.group(1)
 
-    text = html.unescape(text)
-    text = _BR_RE.sub(lambda _match: "\\n", text)
-    text = _TAG_RE.sub("", text)
-    text = _COLOR_TAG_RE.sub("", text)
+    if "&" in text:
+        text = html.unescape(text)
+    if "<" in text:
+        text = _BR_RE.sub(lambda _match: "\\n", text)
+        text = _TAG_RE.sub("", text)
+    if "%c[" in text or "%C[" in text:
+        text = _COLOR_TAG_RE.sub("", text)
     # Реальные CR/LF/TAB — форматирование XML; движок их не рисует.
-    text = "".join(ch for ch in text if ord(ch) >= 0x20)
-    text = text.replace("\\n", "\n")
-    text = text.replace("\\t", "\t")
+    text = text.translate(_CONTROL_TRANSLATION)
+    if "\\n" in text:
+        text = text.replace("\\n", "\n")
+    if "\\t" in text:
+        text = text.replace("\\t", "\t")
 
+    if "\n" not in text:
+        return text.strip()
     lines = [line.strip() for line in text.split("\n")]
     return "\n".join(lines).strip()

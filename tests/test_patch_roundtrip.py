@@ -94,6 +94,17 @@ def _generated(change=None, patch_text="[w]\ncost = 150\n", format="ltx"):
 
 
 class PatchRoundTripVerifierTest(unittest.TestCase):
+    def test_report_for_keeps_parent_token(self):
+        verifier = PatchRoundTripVerifier()
+        generated = _generated()
+        verification = VerificationResult(ok=True)
+
+        report = verifier.report_for(generated, verification)
+
+        self.assertIs(report.verification, verification)
+        self.assertIs(report._token, verifier._token)
+        self.assertEqual(report.snapshot_id, "SNAP")
+
     def _change(self):
         return _Change(
             kind="set_key",

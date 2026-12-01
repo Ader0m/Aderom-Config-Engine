@@ -117,11 +117,20 @@ def _dpi():
 
 
 def main():
+    import multiprocessing as mp
+
+    mp.freeze_support()
+
     from PyQt5.QtWidgets import QApplication
 
     from app.patching.audit import PatchAuditLog
     from app.paths import PathsAdapter
+    from app.processes import ProcessExecutor
+    from app.search import VfsSearchService
+    from app.settings import AppSettings
     from app.workspace import SnapshotService
+    from core.api.graph_jobs import build_section_graph_job
+    from core.api.parallel import ProcessBudget
     from core.composition import CoreComposition
     from core.cache.service import CacheService
     from core.tools.cache import (
@@ -173,6 +182,12 @@ def main():
     app_root = _application_root(app_dir)
     generated_dir = app_root / "generated"
     projects_dir = app_root / "projects"
+    settings = AppSettings(app_root / "config" / "app.json")
+    process_budget = ProcessBudget(settings.process_workers())
+    process_executor = ProcessExecutor(
+        settings=settings,
+        budget=process_budget,
+    )
     _migrate_generated_dir(app_dir / "generated", generated_dir)
     generated_dir.mkdir(parents=True, exist_ok=True)
     removed_caches = _remove_legacy_caches(generated_dir)
@@ -239,6 +254,7 @@ def main():
         xml_resolve_service=xml_resolve_service,
         cache_service=cache_service,
         snapshot_service=snapshot_service,
+        process_budget=process_budget,
     )
     services.patch.patch_commit.audit = PatchAuditLog.for_session(
         generated_dir,
@@ -249,6 +265,7 @@ def main():
         localization=services.data.localization,
         localization_index=services.data.localization_index,
         resolver=services.resolve.resolver,
+        process_executor=process_executor,
     )
 
     # 2) Сервисы платформы.
@@ -274,6 +291,8 @@ def main():
         operations=operations,
         window_service=window_service,
         items=item_features,
+        app_settings=settings,
+        process_executor=process_executor,
     )
     if removed_caches:
         api.log(
@@ -323,7 +342,12 @@ def main():
         )
 
     common_actions = CommonActions(api, services, tasks)
-    vfs_search = VfsSearchAction(api, services, tasks)
+    vfs_search = VfsSearchAction(
+        api,
+        services,
+        tasks,
+        search_service=VfsSearchService(process_executor),
+    )
     api.register_menu(
         "Файл", "Открыть папку...",
         workspace_actions.choose_directory, "Ctrl+O",
@@ -394,6 +418,8 @@ def main():
             services=services,
             paths=paths,
             items=item_features,
+            process_executor=process_executor,
+            graph_worker=build_section_graph_job,
         )
 
     loader = ModuleLoader(
@@ -437,6 +463,7 @@ def main():
         api.log(
             "Не все фоновые задачи завершились за отведённое время"
         )
+    process_executor.shutdown()
     sys.exit(code)
 
 

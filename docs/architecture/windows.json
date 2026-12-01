@@ -43,6 +43,14 @@
       "state_key": null
     },
     {
+      "module": "src/ui/app_settings.py",
+      "class": "AppSettingsDialog",
+      "owner": "platform",
+      "kind": "dialog",
+      "spec_key": null,
+      "state_key": null
+    },
+    {
       "module": "src/ui/section_card.py",
       "class": "SectionCardDialog",
       "owner": "project",

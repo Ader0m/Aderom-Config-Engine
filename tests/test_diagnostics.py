@@ -67,6 +67,14 @@ class DiagnosticsTest(unittest.TestCase):
         self.assertEqual(log._highlights, [])
         self.assertEqual(log.extraSelections(), [])
 
+    def test_multi_line_message_highlights_all_blocks(self):
+        log = DiagnosticsLog()
+        log.append_message("first\nsecond\nthird")
+
+        self.assertEqual(log.document().blockCount(), 3)
+        for index in range(3):
+            self.assertIsNotNone(self._highlight_color(log, index))
+
     def test_highlight_animation_is_bounded(self):
         log = DiagnosticsLog()
         log.MAX_HIGHLIGHTS = 3

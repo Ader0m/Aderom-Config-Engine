@@ -10,7 +10,7 @@
       "src/modules/base/section_graph.py": 3,
       "src/modules/base/session.py": 1,
       "src/modules/base/xml_open.py": 3,
-      "src/modules/item_browser/item_viewer.py": 8,
+      "src/modules/item_browser/item_viewer.py": 6,
       "src/modules/item_browser/session.py": 1,
       "src/modules/ogg_editor/explorer.py": 5,
       "src/modules/ogg_editor/module.py": 3,
@@ -20,7 +20,7 @@
       "src/ui/platform/workspace_actions.py": 1
     },
     "API-002": {
-      "src/modules/item_browser/item_viewer.py": 5
+      "src/modules/item_browser/item_viewer.py": 4
     }
   }
 }

@@ -9,6 +9,7 @@ from ui.platform.operations import (
     CANCELLED,
     DONE,
     FAILED,
+    QUEUED,
     RUNNING,
     OperationRegistry,
     OperationSnapshot,
@@ -25,6 +26,10 @@ class OperationRegistryTest(unittest.TestCase):
             state=state,
             **kwargs,
         )
+
+    def test_queued_state_is_shown_as_waiting(self):
+        snapshot = OperationSnapshot(key="a", state=QUEUED)
+        self.assertEqual(snapshot.state_label, "ожидает")
 
     def test_register_update_and_finish(self):
         registry = OperationRegistry()

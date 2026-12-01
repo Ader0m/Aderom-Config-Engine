@@ -129,6 +129,9 @@ class LtxFileOpener:
         шапка сырого файла. Патч можно править в проекте: он всегда
         сохраняется полной заменой файла. Обычный сырой файл остаётся
         доступен только для чтения.
+
+        Чтение файла и шапка патча выполняются в задаче; UI получает
+        готовый текст.
         """
         path = Path(path)
         if not self.session.has_tree:
@@ -143,30 +146,81 @@ class LtxFileOpener:
         self.ctx.ui.set_status("%s: %s…" % (label, path.name))
         self.ctx.ui.log("%s: %s" % (label, path.name))
 
-        raw_content = self._read_raw(path)
-        if raw_content is None:
-            return False
-
         forest = self.session.forest
         rel = self.ctx.services.relative_path(forest, path)
-        header, title = self._raw_header(
-            path,
-            rel,
-            is_patch,
+        line = int(line_number) if line_number is not None else None
+
+        def work(_log):
+            raw_content = self._read_raw(path)
+            header, title = self._raw_header(
+                path,
+                rel,
+                is_patch,
+            )
+            return raw_content, header, title
+
+        def done(result, error):
+            if error is not None:
+                self._open_failed(path)
+                self.ctx.ui.show_error(
+                    "Не удалось прочитать: %s" % error
+                )
+                return
+            if not result:
+                return
+            raw_content, header, title = result
+            self.ctx.ui.show_text(
+                raw_content,
+                title,
+                readonly=not is_patch,
+                source_path=path,
+                line_number=line,
+                syntax=True,
+                notice="\n".join(header).strip(),
+                tab_id=raw_tab_id(rel),
+            )
+            self.ctx.ui.set_status(
+                "Открыт %s: %s" % (label.lower(), rel),
+                5000,
+            )
+
+        return self._run_task(
+            work,
+            done,
+            operation_key="base.ltx.raw:%s" % self._path_key(path),
+            title="LTX сырой просмотр: %s" % path.name,
         )
-        self.ctx.ui.show_text(
-            raw_content,
-            title,
-            readonly=not is_patch,
-            source_path=path,
-            line_number=(
-                int(line_number) if line_number is not None else None
-            ),
-            syntax=True,
-            notice="\n".join(header).strip(),
-            tab_id=raw_tab_id(rel),
-        )
-        self.ctx.ui.set_status("Открыт %s: %s" % (label.lower(), rel), 5000)
+
+    def _path_key(self, path):
+        try:
+            return self.ctx.paths.key(path)
+        except Exception:
+            return str(Path(path)).lower()
+
+    def _run_task(self, work, on_done, operation_key, title):
+        """Выполнить чтение в фоне; тестовый контекст без tasks — сразу."""
+        try:
+            run = self.ctx.tasks.run
+        except AttributeError:
+            run = None
+        if run is None:
+            try:
+                result = work(lambda _message: None)
+            except Exception as exc:
+                on_done(None, exc)
+                return False
+            on_done(result, None)
+            return True
+        try:
+            run(
+                work,
+                on_done=on_done,
+                operation_key=operation_key,
+                title=title,
+            )
+        except Exception as exc:
+            on_done(None, exc)
+            return False
         return True
 
     def _raw_header(self, path: Path, rel: str, is_patch: bool):
@@ -217,17 +271,12 @@ class LtxFileOpener:
         return header, title
 
     def _read_raw(self, path: Path):
-        try:
-            # Виртуальный черновик проекта может ещё не существовать
-            # на диске, поэтому сначала спрашиваем текст у платформы.
-            raw_content = self.ctx.documents.read_project_text(path)
-            if not raw_content and Path(path).is_file():
-                raw_content = self.ctx.services.read_text(path)
-            return raw_content or ""
-        except Exception as exc:
-            self._open_failed(path)
-            self.ctx.ui.show_error("Не удалось прочитать: %s" % exc)
-            return None
+        # Виртуальный черновик проекта может ещё не существовать на
+        # диске, поэтому сначала спрашиваем текст у платформы.
+        raw_content = self.ctx.documents.read_project_text(path)
+        if not raw_content and Path(path).is_file():
+            raw_content = self.ctx.services.read_text(path)
+        return raw_content or ""
 
     # -------------------------------------------------- резолв
     def open_resolved_at_line(self, path, line_number) -> bool:
