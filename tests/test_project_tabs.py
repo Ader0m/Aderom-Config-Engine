@@ -14,10 +14,13 @@ from PyQt5.QtCore import QEventLoop, Qt, QTimer
 from PyQt5.QtWidgets import QDialog, QMainWindow, QWidget
 
 from app.projects import ProjectService
+from sdk import FileOpenHandler
 from sdk.ui import DockSpec, TabSpec, WindowSpec
 from tests.qt_support import qapp
 from ui.bus import EventBus
+from ui.editor import _CHANGE_MARKER
 from ui.editor_tabs import EditorTabs, MissingOwnerTab
+from ui.file_open_router import TextEditorHandler
 from ui.platform.window_service import WindowService
 from ui.platform_api import PlatformApi
 from ui.platform.tasks import TaskService
@@ -186,6 +189,7 @@ class RestoreProjectTabsTest(unittest.TestCase):
         )
         window = _Window(events)
         api.window = window
+        api.router.set_default(TextEditorHandler(window.editor))
         project = api.project.create("restore", save_mode="root")
         _ALIVE.append((api, window))
         return api, window, project
@@ -225,13 +229,91 @@ class RestoreProjectTabsTest(unittest.TestCase):
                 "ogg_editor.abc",
             )
 
-    def test_named_raw_tab_is_restored_in_its_own_tab(self):
+    @staticmethod
+    def _has_change_marker(editor, line):
+        return bool(
+            editor.markersAtLine(line) & (1 << _CHANGE_MARKER)
+        )
+
+    def test_restored_file_tab_keeps_change_markers(self):
+        with tempfile.TemporaryDirectory() as d:
+            source = Path(d) / "a.ltx"
+            source.write_text("[a]\nx = 1\n", encoding="windows-1251")
+
+            api, window, project = self._api(d)
+            api.project.save_draft(source, "[a]\nx = 2\n")
+            window.editor.open_file(source, text="[a]\nx = 2\n")
+            self.assertTrue(api._save_open_tabs())
+
+            project_id = project.id
+            api._begin_project_activation()
+            try:
+                loaded = api.project.load(project_id)
+                api._activate_project_state(loaded, "Проект загружен")
+            finally:
+                api._end_project_activation()
+
+            file_tab = window.editor.get_tab("ui.editor")
+            self.assertIsNotNone(file_tab)
+            self.assertIn("x = 2", file_tab.text())
+            self.assertTrue(self._has_change_marker(file_tab.editor, 1))
+            self.assertFalse(self._has_change_marker(file_tab.editor, 0))
+            self.assertIn(
+                1,
+                file_tab._change_margin._scroll_markers._lines,
+            )
+
+    def test_module_show_text_uses_project_change_map(self):
+        with tempfile.TemporaryDirectory() as d:
+            source = Path(d) / "mod_a.ltx"
+            source.write_text("[a]\nx = 1\n", encoding="windows-1251")
+
+            api, window, _project = self._api(d)
+            api.project.save_draft(source, "[a]\nx = 2\n")
+            tab_id = "base.raw:mod_a.ltx"
+            self.assertTrue(
+                api.show_text(
+                    "[a]\nx = 2\n",
+                    "[Raw]mod_a.ltx",
+                    readonly=False,
+                    source_path=source,
+                    tab_id=tab_id,
+                    owner="base",
+                )
+            )
+
+            tab = window.editor.get_tab(tab_id)
+            self.assertIsNotNone(tab)
+            self.assertTrue(self._has_change_marker(tab.editor, 1))
+            self.assertFalse(self._has_change_marker(tab.editor, 0))
+
+    def test_named_raw_tab_is_restored_by_owner_pipeline(self):
         with tempfile.TemporaryDirectory() as d:
             source = Path(d) / "mod_items_patch.ltx"
             source.write_text("[a]\nx = 1\n", encoding="windows-1251")
 
             api, window, _project = self._api(d)
             tab_id = "base.raw:mod_items_patch.ltx"
+
+            class _RawHandler(FileOpenHandler):
+                priority = 200
+
+                def can_open(self, path):
+                    return Path(path).suffix.lower() == ".ltx"
+
+                def open(self, path, ctx):
+                    ctx.show_text(
+                        "[a]\nx = 1\n",
+                        "DLTX PATCH: mod_items_patch.ltx",
+                        readonly=False,
+                        source_path=path,
+                        notice="DLTX-ПАТЧ",
+                        tab_id=tab_id,
+                        owner="base",
+                    )
+                    return True
+
+            api.register_open_handler(_RawHandler(), owner="base")
             window.editor.show_text(
                 "[a]\nx = 1\n",
                 "DLTX PATCH: mod_items_patch.ltx",
@@ -239,6 +321,7 @@ class RestoreProjectTabsTest(unittest.TestCase):
                 source_path=source,
                 notice="DLTX-ПАТЧ",
                 tab_id=tab_id,
+                owner="base",
             )
 
             self.assertTrue(api._save_open_tabs())

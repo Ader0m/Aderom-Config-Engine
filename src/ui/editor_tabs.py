@@ -809,7 +809,8 @@ class EditorTabs(QTabWidget):
 
     def show_text(self, text, label, readonly=True, source_path=None,
                   line_number=None, syntax=True, notice=None, request_id=0,
-                  tab_id=None, owner=None):
+                  tab_id=None, owner=None, baseline_text=None,
+                  change_ranges=None):
         """Показать текст в базовой или в отдельной именованной вкладке.
 
         ``tab_id=None`` — прежнее поведение: зарезервированная вкладка
@@ -817,6 +818,9 @@ class EditorTabs(QTabWidget):
         переиспользуется; это позволяет держать открытыми несколько
         сырых файлов (например, DLTX-патчей) одновременно.
         ``owner`` — модуль-владелец именованной вкладки.
+        ``baseline_text`` и ``change_ranges`` передают готовую карту
+        изменений из app: без них восстановленная вкладка теряет
+        «насечки» изменённых строк.
         """
         title = str(label)
         tab_text = _short_title(title)
@@ -841,6 +845,8 @@ class EditorTabs(QTabWidget):
                 line_number=line_number,
                 syntax=syntax,
                 notice=notice,
+                baseline_text=baseline_text,
+                change_ranges=change_ranges,
             )
             self._present_default_tab(
                 tab_text,
@@ -863,6 +869,8 @@ class EditorTabs(QTabWidget):
             line_number=line_number,
             syntax=syntax,
             notice=notice,
+            baseline_text=baseline_text,
+            change_ranges=change_ranges,
         )
         self._present_tab(
             tab_id,

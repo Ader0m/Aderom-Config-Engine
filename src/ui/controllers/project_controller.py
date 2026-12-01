@@ -1436,7 +1436,13 @@ class ProjectControllerMixin:
                 marker(tab_id, False)
 
     def _restore_editor_tabs(self):
-        """Восстановить вкладки, сохранённые в активном проекте."""
+        """Восстановить вкладки, сохранённые в активном проекте.
+
+        Файловые вкладки восстанавливаются штатным маршрутом открытия
+        (``request_open_file`` → ``FileOpenRouter``): обработчик сам решает,
+        raw это или resolved, запускает фоновые задачи и передаёт карту
+        изменений. Прямой показ текста здесь был бы вторым путём открытия.
+        """
         editor = self._editor_widget()
         if editor is None:
             return
@@ -1448,19 +1454,53 @@ class ProjectControllerMixin:
             logger.exception("Не удалось прочитать вкладки проекта")
             records = []
 
-        if not records:
-            ensure = getattr(editor, "ensure_default_tab", None)
-            if callable(ensure):
-                ensure()
-            return
-
-        active_id = None
+        prepared = []
         for record in records:
             if not isinstance(record, dict):
                 continue
             tab_id = str(record.get("tab_id") or "")
             if not tab_id:
                 continue
+            prepared.append(record)
+
+        if not prepared:
+            ensure = getattr(editor, "ensure_default_tab", None)
+            if callable(ensure):
+                ensure()
+            return
+
+        # Активную вкладку восстанавливаем последней: при асинхронном
+        # открытии текущей её делает событие FILE_OPENED.
+        ordered = sorted(
+            prepared,
+            key=lambda record: 1 if record.get("active") else 0,
+        )
+
+        self._restore_active_path = None
+        self._restore_active_tab = ""
+        self._restore_pending = {}
+        for record in prepared:
+            if str(record.get("kind") or "module").lower() != "editor":
+                continue
+            source_path = record.get("source_path")
+            if not source_path:
+                continue
+            key = self._path_key(source_path)
+            self._restore_pending[key] = (
+                self._restore_pending.get(key, 0) + 1
+            )
+        self._restore_counting = False
+        for record in ordered:
+            tab_id = str(record.get("tab_id") or "")
+            is_active = bool(record.get("active"))
+            kind = str(record.get("kind") or "module").lower()
+            source_path = record.get("source_path")
+            if is_active:
+                self._restore_active_tab = tab_id
+                if kind == "editor" and source_path:
+                    self._restore_active_path = self._path_key(source_path)
+            if kind == "editor":
+                self._restore_counting = True
 
             try:
                 self._restore_editor_tab(record)
@@ -1475,13 +1515,66 @@ class ProjectControllerMixin:
                     record.get("owner"),
                 )
 
-            if record.get("active"):
-                active_id = tab_id
+        self._restore_counting = False
+        if not self._restore_pending:
+            self._select_restored_active()
+        else:
+            # Часть обработчиков может не прислать FILE_OPENED (нет
+            # обработчика): не оставляем восстановление без активной
+            # вкладки навсегда.
+            QTimer.singleShot(5000, self._finish_restored_tabs)
 
-        if active_id:
-            select = getattr(editor, "set_current_tab", None)
-            if callable(select):
-                select(active_id)
+    def _select_restored_active(self):
+        """Сделать текущей сохранённую активную вкладку, если она есть."""
+        tab_id = str(getattr(self, "_restore_active_tab", "") or "")
+        self._restore_active_path = None
+        self._restore_active_tab = ""
+        if not tab_id:
+            return
+        editor = self._editor_widget()
+        if editor is None:
+            return
+        has_tab = getattr(editor, "has_tab", None)
+        select = getattr(editor, "set_current_tab", None)
+        if callable(has_tab) and callable(select) and has_tab(tab_id):
+            select(tab_id)
+
+    def _finish_restored_tabs(self):
+        """Завершить восстановление, если события открытия не пришли."""
+        self._restore_pending = {}
+        self._restore_counting = False
+        self._select_restored_active()
+
+    def _complete_restored_tab(self, path, new_tab_id=""):
+        """Учесть завершение открытия вкладки при восстановлении.
+
+        Вызывается платформой из ``FILE_OPENED``/``FILE_OPEN_FAILED``:
+        восстановление идёт через маршрут открытия и может завершиться
+        асинхронно, уже после возврата из ``_restore_editor_tabs``.
+        """
+        active_key = getattr(self, "_restore_active_path", None)
+        if (
+            active_key
+            and new_tab_id
+            and self._path_key(path) == active_key
+        ):
+            self._restore_active_tab = str(new_tab_id)
+        if not getattr(self, "_restore_counting", False):
+            return
+        pending = getattr(self, "_restore_pending", None)
+        if not pending:
+            return
+        key = self._path_key(path)
+        count = int(pending.get(key, 0))
+        if count <= 0:
+            return
+        if count == 1:
+            pending.pop(key, None)
+        else:
+            pending[key] = count - 1
+        if not pending:
+            self._restore_counting = False
+            self._select_restored_active()
 
     def _restore_editor_tab(self, record):
         kind = str(record.get("kind") or "module").lower()
@@ -1498,44 +1591,25 @@ class ProjectControllerMixin:
             return
 
         source_path = record.get("source_path")
-        tab_id = str(record.get("tab_id") or "")
-        title = str(record.get("title") or "")
-        owner = record.get("owner") or None
-        if tab_id == "ui.editor":
-            # Старые проекты писали сюда owner "ui"; default-вкладка
-            # всегда принадлежит платформе.
-            owner = None
-        state = record.get("state")
-        if not isinstance(state, dict):
-            state = {}
-
-        if source_path:
-            text = self.document_text(source_path)
-            label = str(state.get("label") or title or source_path)
-            shower = getattr(editor, "show_text", None)
-            if callable(shower):
-                shower(
-                    text,
-                    label,
-                    readonly=bool(state.get("readonly", False)),
-                    source_path=source_path,
-                    notice=state.get("notice") or None,
-                    tab_id=tab_id or None,
-                    owner=owner,
-                )
-            else:
-                opener = getattr(editor, "open_file", None)
-                if callable(opener):
-                    opener(source_path, text=text)
-        else:
+        if not source_path:
             ensure = getattr(editor, "ensure_default_tab", None)
             if callable(ensure):
                 ensure()
+            return
 
-        if title:
-            setter = getattr(editor, "set_tab_title", None)
-            if callable(setter):
-                setter(record.get("tab_id"), title)
+        try:
+            opened = bool(self.request_open_file(source_path, quiet=True))
+        except Exception:
+            logger.exception(
+                "Не удалось восстановить вкладку через маршрут открытия: %s",
+                source_path,
+            )
+            opened = False
+        if not opened:
+            self.log(
+                "Проект: вкладка не восстановлена маршрутом открытия: %s"
+                % (record.get("title") or source_path)
+            )
 
     def _restore_resolved_tab(self, record):
         editor = self._editor_widget()

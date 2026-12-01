@@ -211,11 +211,6 @@ class FileTreeWidget(QTreeWidget):
         self._drive_item.addChild(SortableTreeWidgetItem())
         self._drive_item.setExpanded(True)  # ленивая группировка корней
 
-        if forest.system_root:
-            item = self._path_to_item.get(str(Path(forest.system_root)))
-            if item is not None:
-                item.setExpanded(True)
-
     def load_projection(self, projection):
         """Загрузить лёгкую проекцию путей без построения ``LtxForest``."""
         self.forest = None

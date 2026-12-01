@@ -830,7 +830,7 @@ class PlatformApi(
             return False
 
     # -------------------------------------------------- команды платформы
-    def request_open_file(self, path, context="view"):
+    def request_open_file(self, path, context="view", quiet=False):
         # Явное открытие без навигации отменяет ожидавшие её запросы.
         self._discard_file_requests_for_path(path)
         try:
@@ -841,7 +841,7 @@ class PlatformApi(
         except ValueError as exc:
             self.log("request_open_file: %s" % exc)
             return False
-        if not ok:
+        if not ok and not quiet:
             self.notify_file_open_failed(
                 path,
                 "Не найден обработчик для открытия файла",
@@ -1264,6 +1264,14 @@ class PlatformApi(
                 request_id,
                 claim=source_path is not None,
             )
+            # Карту изменений даёт app, а не тот, кто показывает текст:
+            # raw-вью модуля и восстановленная вкладка получают одни и те
+            # же «насечки» без отдельной ветки. UI diff не считает.
+            baseline_text = None
+            change_ranges = None
+            if source_path is not None:
+                baseline_text = self.document_original_text(source_path)
+                change_ranges = self.document_change_ranges(source_path)
             return bool(editor.show_text(
                 text,
                 label,
@@ -1275,6 +1283,8 @@ class PlatformApi(
                 request_id=resolved_id,
                 tab_id=tab_id,
                 owner=owner,
+                baseline_text=baseline_text,
+                change_ranges=change_ranges,
             ))
         self._log_buffer.append("[show_text до окна] %s" % label)
         return False
@@ -1428,6 +1438,7 @@ class PlatformApi(
             return
 
         self._complete_reassigned_tabs(path, tab_id)
+        self._complete_restored_tab(path, tab_id)
         key = self._path_key(path)
         request_id = int(opened.request_id or 0)
         pending = None
@@ -1486,6 +1497,7 @@ class PlatformApi(
             )
             return
         self._complete_reassigned_tabs(failed.path)
+        self._complete_restored_tab(failed.path)
         request_id = int(failed.request_id or 0)
         if request_id:
             record = self._pending_file_actions.get(request_id)
