@@ -543,6 +543,7 @@ class ResolverService:
         Возвращает ``None``, если предсборка ещё не положила значение.
         Используется графом: он не должен запускать Resolver4 по корням.
         """
+        overlay = self.overlay_for_root(forest, root_path, overlay)
         key = self.resolved_key(
             root_path,
             forest,

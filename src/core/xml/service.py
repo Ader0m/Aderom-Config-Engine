@@ -91,9 +91,28 @@ class XmlResolveService:
         elif self._resolved_cache is not None:
             self._resolved_cache.clear()
 
+    @staticmethod
+    def overlay_for_xml(overlay):
+        """Оставить в overlay только XML-черновики, как в prebuild."""
+        if overlay is None:
+            return None
+        source_files = getattr(overlay, "source_files", None)
+        if source_files is None:
+            source_files = overlay if isinstance(overlay, dict) else {}
+        filtered = {
+            Path(path): str(text or "")
+            for path, text in source_files.items()
+            if Path(path).suffix.lower() == ".xml"
+        }
+        return filtered or None
+
     def cache_key(self, path, config_dir, dxml=True, overlay=None):
         resolver = self._resolver(config_dir, dxml)
-        return resolver.cache_key(path, dxml=dxml, overlay=overlay)
+        return resolver.cache_key(
+            path,
+            dxml=dxml,
+            overlay=self.overlay_for_xml(overlay),
+        )
 
     def has_resolved(self, path, config_dir, dxml=True, overlay=None):
         key = self.cache_key(path, config_dir, dxml, overlay=overlay)
