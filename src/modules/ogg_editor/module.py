@@ -139,23 +139,17 @@ class OggEditorModule(ModuleBase):
         try:
             configure_sound_type_theme(self.ctx.ui.theme_color)
         except Exception:
-            ctx_log = getattr(self.ctx, "log", None)
-            if callable(ctx_log):
-                ctx_log("ogg_editor: не удалось обновить тему звуковых типов")
+            self.ctx.log("ogg_editor: не удалось обновить тему звуковых типов")
         if self._window is not None:
             try:
                 self._window.refresh_theme()
             except Exception:
-                ctx_log = getattr(self.ctx, "log", None)
-                if callable(ctx_log):
-                    ctx_log("ogg_editor: не удалось обновить тему окна")
+                self.ctx.log("ogg_editor: не удалось обновить тему окна")
         for tab in list(self._tabs.values()):
             try:
                 tab.refresh_theme()
             except Exception:
-                ctx_log = getattr(self.ctx, "log", None)
-                if callable(ctx_log):
-                    ctx_log("ogg_editor: не удалось обновить тему вкладки")
+                self.ctx.log("ogg_editor: не удалось обновить тему вкладки")
 
     def register(self, ctx):
         ctx.capabilities.provide(
@@ -606,19 +600,7 @@ class OggEditorModule(ModuleBase):
     # ------------------------------------------------------------ мультиредактирование
     def _run_task(self, work, on_done, operation_key, title):
         try:
-            run = self.ctx.tasks.run
-        except AttributeError:
-            run = None
-        if run is None:
-            try:
-                result = work(lambda _message: None)
-            except Exception as exc:
-                on_done(None, exc)
-                return False
-            on_done(result, None)
-            return True
-        try:
-            run(
+            self.ctx.tasks.run(
                 work,
                 on_done=on_done,
                 operation_key=operation_key,
@@ -630,10 +612,7 @@ class OggEditorModule(ModuleBase):
         return True
 
     def _background_available(self):
-        try:
-            return self.ctx.tasks.run is not None
-        except AttributeError:
-            return False
+        return self.ctx.tasks is not None
 
     def _read_current_bytes(self, path):
         data = self.ctx.projects.read_project_asset(path)
@@ -762,9 +741,7 @@ class OggEditorModule(ModuleBase):
             outcome["ok"] = False
             if not outcome["error"]:
                 outcome["error"] = "Не удалось запустить правку."
-        if not self._background_available():
-            return bool(outcome["ok"]), outcome["error"]
-        return True, ""
+        return bool(outcome["ok"]), outcome["error"]
 
     def multi_edit(self, paths):
         if not self.ctx.ui.is_project_active():

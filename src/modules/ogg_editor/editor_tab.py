@@ -160,12 +160,7 @@ class OggEditorTab(QWidget):
 
     def _start_load(self):
         try:
-            run = self.ctx.tasks.run
-        except AttributeError:
-            self._apply_loaded(self._read_payload())
-            return
-        try:
-            run(
+            self.ctx.tasks.run(
                 self._read_payload,
                 on_done=self._on_loaded,
                 operation_key="ogg.load:%s" % self.ctx.paths.key(self.path),
@@ -798,15 +793,7 @@ class OggEditorTab(QWidget):
                 return
             self._apply_external_payload(data, *parsed)
 
-        try:
-            run = self.ctx.tasks.run
-        except AttributeError:
-            self._apply_external_payload(
-                data,
-                *self._parse_external_data(data),
-            )
-            return
-        run(
+        self.ctx.tasks.run(
             work,
             on_done=done,
             operation_key="ogg.parse:%s" % self.ctx.paths.key(self.path),

@@ -20,13 +20,7 @@ class XmlFileOpener:
 
     def _current_request_id(self):
         """id запроса открытия для асинхронного продолжения."""
-        getter = getattr(self.ctx.ui, "current_file_request_id", None)
-        if not callable(getter):
-            return 0
-        try:
-            return int(getter() or 0)
-        except Exception:
-            return 0
+        return int(self.ctx.ui.current_file_request_id() or 0)
 
     def _open_failed(self, path, reason="", request_id=0):
         self.ctx.ui.notify_file_open_failed(
@@ -38,21 +32,15 @@ class XmlFileOpener:
     def _focus_open_tab(self, tab_id, line_number=None) -> bool:
         """Активировать уже открытую resolved-вкладку без повторного резолва."""
         ui = self.ctx.ui
-        request_tab = getattr(ui, "request_tab", None)
-        if not callable(request_tab):
-            return False
         try:
-            if not request_tab(tab_id):
+            if not ui.request_tab(tab_id):
                 return False
         except Exception as exc:
             ui.log("Не удалось переключиться на вкладку %s: %s" % (tab_id, exc))
             return False
 
-        opener = getattr(ui, "open_resolved_document", None)
-        if not callable(opener):
-            return True
         try:
-            activated = bool(opener(tab_id, line_number))
+            activated = bool(ui.open_resolved_document(tab_id, line_number))
         except Exception as exc:
             ui.log("Не удалось активировать вкладку %s: %s" % (tab_id, exc))
             return False
@@ -73,8 +61,8 @@ class XmlFileOpener:
         """Открытие по умолчанию: резолв, если дерево/конфиги доступны."""
         if (
             self.session is not None
-            and getattr(self.session, "has_tree", False)
-            and getattr(self.session, "config_dir", None) is not None
+            and self.session.has_tree
+            and self.session.config_dir is not None
         ):
             if self.open_resolved(path):
                 return True
@@ -109,8 +97,7 @@ class XmlFileOpener:
         self.ctx.ui.log("XML-резолв: %s" % path.name)
 
         config_dir = self.session.config_dir
-        overlay_fn = getattr(self.ctx.ui, "project_overlay", None)
-        overlay = overlay_fn() if callable(overlay_fn) else None
+        overlay = self.ctx.ui.project_overlay()
 
         def work(log):
             return self.ctx.services.resolve_xml(
@@ -156,8 +143,7 @@ class XmlFileOpener:
         self.ctx.ui.set_status("XML-резолв: %s…" % path.name)
         self.ctx.ui.log("XML-резолв: %s" % path.name)
         config_dir = self.session.config_dir
-        overlay_fn = getattr(self.ctx.ui, "project_overlay", None)
-        overlay = overlay_fn() if callable(overlay_fn) else None
+        overlay = self.ctx.ui.project_overlay()
 
         def work(log):
             out = self.ctx.services.resolve_xml_to_file(
@@ -198,7 +184,7 @@ class XmlFileOpener:
 
     # -------------------------------------------------- служебное
     def _check_session(self, path, request_id=0):
-        if self.session is None or not getattr(self.session, "has_tree", False):
+        if self.session is None or not self.session.has_tree:
             self._open_failed(
                 path,
                 "Дерево не построено",
@@ -209,7 +195,7 @@ class XmlFileOpener:
             )
             return False
 
-        if getattr(self.session, "config_dir", None) is None:
+        if self.session.config_dir is None:
             self._open_failed(
                 path,
                 "Не определён каталог configs",
@@ -222,7 +208,7 @@ class XmlFileOpener:
         return True
 
     def _relative(self, path) -> str:
-        if self.session is not None and getattr(self.session, "forest", None):
+        if self.session is not None and self.session.forest:
             try:
                 return self.ctx.services.relative_path(
                     self.session.forest,

@@ -1468,44 +1468,20 @@ class XmlForkService:
 
             try:
                 if dltx_mode == "override":
-                    planner = getattr(
-                        self.services, "plan_ltx_override", None
+                    result = self.services.plan_ltx_override(
+                        path,
+                        baseline,
+                        edited,
+                        forest=forest,
+                        options=options,
+                        resolved=False,
                     )
-                    if planner is None:
-                        from core.patching.ltx.override import LtxOverrideService
-
-                        result = LtxOverrideService().plan(
-                            path,
-                            baseline,
-                            edited,
-                            forest=forest,
-                            options=options,
-                            resolved=False,
-                        )
-                    else:
-                        result = planner(
-                            path,
-                            baseline,
-                            edited,
-                            forest=forest,
-                            options=options,
-                            resolved=False,
-                        )
                     generated.append(result.generated)
                     plan = result.plan
                     all_plans.append(plan)
                 else:
                     # On-file: отдельный патч на этот файл, но привязанный
                     # к его корню загрузки, а не к самому include-файлу.
-                    planner = getattr(self.services, "patch", None)
-                    if planner is None or not hasattr(
-                        planner,
-                        "plan_document_change",
-                    ):
-                        from core.patching.planner import PatchPlanner
-
-                        planner = PatchPlanner()
-
                     # Несколько LTX-ссылок могут принадлежать одному
                     # корню. Чтобы их патч-файлы не совпали по имени,
                     # добавляем к суффиксу короткий хеш исходного файла.
@@ -1522,7 +1498,7 @@ class XmlForkService:
                         )
                         file_options = replace(options, suffix=suffix)
 
-                    plan = planner.plan_document_change(
+                    plan = self.services.patch.plan_document_change(
                         path,
                         baseline,
                         edited,

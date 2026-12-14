@@ -150,6 +150,20 @@ class _ItemCatalogProvider:
     def parent_fields(self, catalog, parent):
         return self._api.parent_fields(catalog, parent)
 
+    def build_weapon_scope_variant(
+        self,
+        base_entry,
+        variant_entry,
+        scope_section,
+        field_keys=(),
+    ):
+        return self._api.build_weapon_scope_variant(
+            base_entry,
+            variant_entry,
+            scope_section,
+            field_keys,
+        )
+
 
 class _ItemSectionDropProvider:
     """Реализация ``ItemSectionDropApi`` для предметных секций."""
@@ -164,7 +178,7 @@ class _ItemSectionDropProvider:
 class ItemBrowserModule(ModuleBase):
     ITEM_VIEWER_COMMAND = "item_browser.item_viewer"
     OPEN_ITEM_CARD_COMMAND = "item_browser.open_item_card"
-    ITEMS_CATALOG_VERSION = "1.1.0"
+    ITEMS_CATALOG_VERSION = "1.2.0"
     ITEM_SECTION_DRAGDROP_VERSION = "1.0.0"
 
     def init(self, ctx):

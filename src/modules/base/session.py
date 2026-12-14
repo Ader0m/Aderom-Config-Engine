@@ -22,11 +22,9 @@ class ModuleSession:
     @property
     def forest(self):
         if self.ctx is not None:
-            getter = getattr(self.ctx.ui, "workspace_forest", None)
-            if callable(getter):
-                value = getter()
-                if value is not None:
-                    return value
+            value = self.ctx.ui.workspace_forest()
+            if value is not None:
+                return value
         return self._forest
 
     @forest.setter

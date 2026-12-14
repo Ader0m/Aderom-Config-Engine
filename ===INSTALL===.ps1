@@ -50,6 +50,14 @@ function Get-NumberedScript {
     return $found[0].FullName
 }
 
+function Test-Mo2Running {
+    # Install modifies ModOrganizer.ini and gamedata, so it must not run
+    # while Mod Organizer 2 keeps those files open.
+    $processes = @(Get-Process -Name 'ModOrganizer' -ErrorAction SilentlyContinue)
+
+    return ($processes.Count -gt 0)
+}
+
 try {
     if (-not $ProjectRoot) {
         if ($PSScriptRoot) {
@@ -103,6 +111,10 @@ try {
 
     foreach ($script in $scripts) {
         Write-Info "  $script"
+    }
+
+    if (Test-Mo2Running) {
+        throw 'Mod Organizer 2 is running. Close it before installing ACE.'
     }
 
     Push-Location $ProjectRoot

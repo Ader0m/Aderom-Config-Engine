@@ -913,7 +913,13 @@ class ResolvedDocumentPlatformTest(unittest.TestCase):
             projects_dir=Path(root) / "projects",
             app_dir=Path(root),
         )
-        api = PlatformApi(events, commands, None, None, paths)
+        api = PlatformApi(
+            events,
+            commands,
+            _InlineTasks(),
+            None,
+            paths,
+        )
         api.window = FakeWindow()
         api.project.create("documents", save_mode="root")
         api.services = _FakeServices()
@@ -1669,9 +1675,20 @@ class ProjectAutosaveTest(unittest.TestCase):
             target.write_text("{}", encoding="utf-8")
             api.project._queue_deferred_delete(target)
 
-            self.assertTrue(api.on_app_close())
+            self.assertFalse(api.on_app_close())
+            self.assertTrue(target.exists())
+            self.assertEqual(
+                tasks.last_kwargs.get("operation_key"),
+                "project.close_cleanup",
+            )
+
+            work, on_done = tasks.calls[-1]
+            work(lambda _message: None)
+            on_done(True, None)
+
             self.assertFalse(target.exists())
             self.assertFalse(api.project.has_pending_cleanup())
+            self.assertTrue(api.on_app_close())
 
     def test_app_close_waits_for_platform_project_create(self):
         with tempfile.TemporaryDirectory() as d:

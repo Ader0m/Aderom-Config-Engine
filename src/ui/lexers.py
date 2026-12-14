@@ -117,6 +117,9 @@ class LtxLexer(QsciLexerCustom):
 
     progress = pyqtSignal(int, int)
     CHUNK_BYTES = 64 * 1024
+    # Видимое окно красится до базового прохода. Ограничение защищает
+    # UI от одной гигантской строки, которая целиком попала в экран.
+    PREPAINT_BYTES = 256 * 1024
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -125,8 +128,15 @@ class LtxLexer(QsciLexerCustom):
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self._continue_styling)
         self._next = None
+        self._queue = []
         self._total = 0
         self._full_pass = False
+        # Базовый проход по файлу: пока он идёт, Scintilla может
+        # запрашивать отдельные диапазоны. Их нельзя обрабатывать
+        # отдельно — иначе очередь прохода сбрасывается и прогресс
+        # никогда не доходит до конца файла.
+        self._passing = False
+        self._front = 0
 
         self.setDefaultColor(QColor(_palette().syn_default))
         self.setDefaultPaper(QColor(_palette().bg_main))
@@ -180,6 +190,8 @@ class LtxLexer(QsciLexerCustom):
         """Остановить отложенную покраску (перед сменой текста/лексера)."""
         self._timer.stop()
         self._next = None
+        self._queue = []
+        self._passing = False
 
     def styleText(self, start, end):
         editor = self.editor()
@@ -201,12 +213,94 @@ class LtxLexer(QsciLexerCustom):
         # строки не перекрашивает её начало и соседние токены.
         start, end = self._line_range(editor, start, end, total)
 
+        # Идёт базовый проход: диапазон впереди него уже будет окрашен
+        # его очередью, поэтому не сбрасываем проход повторным вызовом.
+        if self._passing:
+            if start >= self._front:
+                return
+            # Правка в уже пройденной части: красим фрагмент сразу и
+            # не трогаем очередь базового прохода.
+            self._style_chunk(editor, start, end, schedule=False)
+            return
+
         self._timer.stop()
         self._next = None
+        self._queue = []
         self._total = total
         self._full_pass = start <= 0 and end >= total
 
+        # Сначала красим окно пользователя. Это отдельная, не влияющая
+        # на прогресс операция: базовый проход ниже всё равно пройдёт
+        # файл по порядку (иначе счётчик прыгал бы с середины файла).
+        if self._full_pass:
+            visible = self._visible_range(editor, total)
+            if visible is not None and not (
+                visible[0] <= start and visible[1] >= end
+            ):
+                self._paint_visible(editor, visible[0], visible[1])
+            self._passing = True
+            self._front = start
+
         self._style_chunk(editor, start, end)
+
+    def _paint_visible(self, editor, start, end):
+        """Покрасить видимый диапазон сразу, без прогресса и таймера."""
+        position = start
+        limit = min(end, start + self.PREPAINT_BYTES)
+        while position < limit:
+            next_position = self._style_chunk(
+                editor,
+                position,
+                limit,
+                report=False,
+                schedule=False,
+            )
+            if next_position <= position:
+                break
+            position = next_position
+        editor.update()
+
+    @staticmethod
+    def _visible_range(editor, total):
+        """Байтовый диапазон видимых строк редактора."""
+        total = max(0, int(total))
+        if total <= 0:
+            return None
+        first = max(
+            0,
+            int(
+                editor.SendScintilla(
+                    QsciScintilla.SCI_GETFIRSTVISIBLELINE
+                )
+            ),
+        )
+        screen = int(
+            editor.SendScintilla(QsciScintilla.SCI_LINESONSCREEN)
+        )
+        line_count = int(
+            editor.SendScintilla(QsciScintilla.SCI_GETLINECOUNT)
+        )
+        last = min(
+            first + max(1, screen),
+            max(first, line_count - 1),
+        )
+        start = int(
+            editor.SendScintilla(
+                QsciScintilla.SCI_POSITIONFROMLINE,
+                first,
+            )
+        )
+        end = int(
+            editor.SendScintilla(
+                QsciScintilla.SCI_GETLINEENDPOSITION,
+                last,
+            )
+        )
+        start = min(max(0, start), total)
+        end = min(max(start, end), total)
+        if end <= start:
+            return None
+        return start, end
 
     @staticmethod
     def _line_range(editor, start, end, total):
@@ -265,7 +359,24 @@ class LtxLexer(QsciLexerCustom):
         self._next = None
         self._style_chunk(editor, start, end)
 
-    def _style_chunk(self, editor, start, end):
+    def _advance(self):
+        """Взять следующий диапазон из очереди или остановить таймер."""
+        if self._next is None and self._queue:
+            self._next = self._queue.pop(0)
+        if self._next is not None:
+            self._timer.start(0)
+        else:
+            self._timer.stop()
+            self._passing = False
+
+    def _style_chunk(self, editor, start, end, *, report=True,
+                     schedule=True):
+        """Разметить порцию; вернуть фактический конец диапазона.
+
+        ``report=False`` — предпокраска видимого окна: прогресс базового
+        прохода не двигается. ``schedule=False`` — синхронный проход без
+        очереди и таймера.
+        """
         chunk_end = min(end, start + self.CHUNK_BYTES)
         raw = bytes(editor.bytes(start, chunk_end))
 
@@ -302,10 +413,11 @@ class LtxLexer(QsciLexerCustom):
 
         text = raw.decode("utf-8", errors="replace")
         if not text:
-            self._next = None
-            if self._full_pass and self._total:
-                self.progress.emit(self._total, self._total)
-            return
+            if schedule:
+                self._advance()
+                if self._full_pass and self._total:
+                    self.progress.emit(self._total, self._total)
+            return chunk_end
 
         self.startStyling(start)
 
@@ -331,15 +443,20 @@ class LtxLexer(QsciLexerCustom):
             tail = text[cursor:]
             self.setStyling(len(tail.encode("utf-8")), STYLE_DEFAULT)
 
-        if self._total:
+        if report and self._total:
+            # Позиция конца порции, а не сумма байт за вызов: Scintilla
+            # может вызывать styleText несколько раз на разные диапазоны,
+            # и счётчик обязан дойти до конца файла ровно один раз.
             self.progress.emit(min(chunk_end, self._total), self._total)
             editor.update()
 
-        if chunk_end < end:
-            self._next = (chunk_end, end)
-            self._timer.start(0)
-        else:
-            self._next = None
+        if schedule:
+            if self._passing:
+                self._front = max(self._front, chunk_end)
+            if chunk_end < end:
+                self._queue.insert(0, (chunk_end, end))
+            self._advance()
+        return chunk_end
 
     # -------------------------------------------------- служебное
     @staticmethod

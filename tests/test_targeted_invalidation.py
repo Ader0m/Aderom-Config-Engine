@@ -30,6 +30,25 @@ class FakeCommands:
         pass
 
 
+class _InlineTasks:
+    def run(self, fn, on_done=None, on_log=None, owner=None, **kwargs):
+        try:
+            result = fn(lambda _message: None)
+        except Exception as exc:
+            if on_done is not None:
+                on_done(None, exc)
+            return None
+        if on_done is not None:
+            on_done(result, None)
+        return None
+
+    def cancel_owner(self, owner):
+        return 0
+
+    def operation_active(self, operation_key):
+        return False
+
+
 class _Forest:
     """Минимальный лес: корни и связи child -> parents."""
 
@@ -136,7 +155,13 @@ class ProjectEditInvalidationTest(unittest.TestCase):
             app_dir=Path(root),
         )
         services = _Services()
-        api = PlatformApi(FakeEvents(), FakeCommands(), None, services, paths)
+        api = PlatformApi(
+            FakeEvents(),
+            FakeCommands(),
+            _InlineTasks(),
+            services,
+            paths,
+        )
         api.project.create("targeted", save_mode="root")
         api.workspace.set_forest(forest)
         return api, services
@@ -419,7 +444,7 @@ class SectionGraphPrebuildFlowTest(unittest.TestCase):
             api = PlatformApi(
                 FakeEvents(),
                 FakeCommands(),
-                None,
+                _InlineTasks(),
                 services,
                 paths,
             )

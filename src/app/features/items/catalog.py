@@ -43,6 +43,10 @@ from core.api.cache import (
 )
 from core.api.paths import path_key
 
+from sdk.features.items.models import ItemWeaponScopeGroup
+
+from .scope_variants import build_weapon_scope_model
+
 
 # Меняется при изменении правил разбора: старый кэш станет недоступен.
 # 2 — локализованные name_text/description_text.
@@ -50,7 +54,8 @@ from core.api.paths import path_key
 # 4 — список всех секций (поля и родители) для создания предметов.
 # 5 — имена родителей из исходных LTX (resolved-текст уже без наследования).
 # 6 — источник строки локализации для правки XML из карточки.
-ITEM_CATALOG_VERSION = 7
+# 7 — прицельные варианты оружия, сгруппированные по базовой секции.
+ITEM_CATALOG_VERSION = 8
 
 ITEM_CATALOG_NAMESPACE = "item.catalog"
 ITEM_CATALOG_TEXT_NAMESPACE = "item.catalog.text"
@@ -160,6 +165,10 @@ class ItemCatalog:
     sections: Tuple[ItemSection, ...] = ()
     # Родители, объявленные в исходных LTX (``[child]:parent``).
     parent_names: Tuple[str, ...] = ()
+    # Базовые оружия и их прицельные варианты.
+    scope_groups: Tuple[ItemWeaponScopeGroup, ...] = ()
+    # Фиксированная модель ключей карточки прицела.
+    scope_field_keys: Tuple[str, ...] = ()
 
 
 _CATALOG_PROCESS_MIN_CHARS = 300_000
@@ -407,6 +416,7 @@ def _build_catalog_result(
     document = parse_ltx_document(text, source_path=source_path)
     items, sections = _collect(document, scan_dir, localization)
     parent_names = _collect_parent_names_from_files(parent_files)
+    scope_groups, scope_field_keys = build_weapon_scope_model(items)
 
     warnings = []
     if not items:
@@ -422,6 +432,8 @@ def _build_catalog_result(
         cache_key=catalog_key,
         sections=tuple(sections),
         parent_names=parent_names,
+        scope_groups=scope_groups,
+        scope_field_keys=scope_field_keys,
     )
 
 

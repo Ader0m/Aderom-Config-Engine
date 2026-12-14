@@ -18,6 +18,8 @@ from sdk.features.items.models import (
     ItemField,
     ItemIcon,
     ItemSection,
+    ItemWeaponScopeGroup,
+    ItemWeaponScopeVariant,
     LocalizationString,
     TextureRegion,
 )
@@ -115,6 +117,33 @@ def _to_item_entry(item) -> ItemEntry:
             if (source := _to_localization_string(value)) is not None
         },
     )
+
+def _to_weapon_scope_variant(value) -> ItemWeaponScopeVariant:
+    return ItemWeaponScopeVariant(
+        section=str(getattr(value, "section", "") or ""),
+        scope_section=str(getattr(value, "scope_section", "") or ""),
+        fields=tuple(
+            ItemField(
+                key=str(getattr(field, "key", "") or ""),
+                value=str(getattr(field, "value", "") or ""),
+                line_number=int(
+                    getattr(field, "line_number", 0) or 0
+                ),
+            )
+            for field in (getattr(value, "fields", ()) or ())
+        ),
+    )
+
+
+def _to_weapon_scope_group(value) -> ItemWeaponScopeGroup:
+    return ItemWeaponScopeGroup(
+        base_section=str(getattr(value, "base_section", "") or ""),
+        variants=tuple(
+            _to_weapon_scope_variant(variant)
+            for variant in (getattr(value, "variants", ()) or ())
+        ),
+    )
+
 
 def _to_section_graph_view(graph) -> SectionGraph:
     return SectionGraph(

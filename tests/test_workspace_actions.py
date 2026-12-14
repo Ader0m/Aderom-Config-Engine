@@ -34,7 +34,7 @@ class _Api:
         self.statuses = []
         self.errors = []
         self.ready = []
-        self._closing = False
+        self.closing = False
 
     def log(self, message):
         self.logs.append(str(message))
@@ -156,7 +156,7 @@ class WorkspaceActionsTest(unittest.TestCase):
 
     def test_scan_cancelled_during_close_is_not_shown_as_error(self):
         actions, api, events = self._actions(_Tasks())
-        api._closing = True
+        api.closing = True
 
         actions._on_scan_done(None, RuntimeError("Операция отменена"))
 

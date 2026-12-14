@@ -129,3 +129,20 @@ class AppSettings:
             self._values["process_workers"] = value
         self._save()
         return value
+
+    # -------------------------------------------------- патч-мод
+    def last_patch_dir(self) -> str:
+        """Последний каталог, куда записывали патч-мод."""
+        with self._lock:
+            value = self._values.get("last_patch_dir")
+        return str(value or "")
+
+    def set_last_patch_dir(self, directory) -> str:
+        value = str(directory or "").strip()
+        with self._lock:
+            if value:
+                self._values["last_patch_dir"] = value
+            else:
+                self._values.pop("last_patch_dir", None)
+        self._save()
+        return value

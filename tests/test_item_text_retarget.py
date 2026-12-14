@@ -19,6 +19,7 @@ from app.features.items.text_edit import (
 )
 from core.cache.service import CacheService
 from core.localization import LocalizationService, edit_localization_text
+from ui.bus import EventBus
 from ui.platform.sdk_bridge import ItemCatalogApiAdapter
 from modules.item_browser.item_viewer import ItemViewerFeature
 
@@ -54,6 +55,9 @@ class _Ui:
 
     def set_editor_tab_busy(self, tab_id, busy):
         self.busy.append((str(tab_id), bool(busy)))
+
+    def register_action_handler(self, action, handler, priority=0):
+        return SimpleNamespace(unsubscribe=lambda: None)
 
 
 class _Documents:
@@ -139,6 +143,20 @@ class _ItemsProvider:
     def item_entry(self, tab_id, section):
         return self.entry
 
+    def build_item_entry(self, forest, text, section, log=None, overlay=None):
+        return self.entry
+
+    def build_item_entry_from_block(
+        self,
+        forest,
+        block_text,
+        section,
+        offset=0,
+        log=None,
+        overlay=None,
+    ):
+        return self.entry
+
     def plan_item_creation(
         self,
         item_text,
@@ -205,6 +223,9 @@ class _Services:
     def forest_scan_dir(self, forest):
         return self.config_dir
 
+    def color_definitions(self, forest, overlay=None, config_dir=None):
+        return {}
+
 
 class _Forest:
     def __init__(self, config_dir):
@@ -218,11 +239,29 @@ class _Resolver:
         return "", []
 
 
+class _Tasks:
+    def run(self, work, on_done=None, on_log=None, **kwargs):
+        try:
+            result = work(lambda _message: None)
+        except Exception as exc:
+            if on_done is not None:
+                on_done(None, exc)
+            return None
+        if on_done is not None:
+            on_done(result, None)
+        return None
+
+    def operation_active(self, operation_key):
+        return False
+
+
 class _Ctx:
     def __init__(self, ui, documents, entry, config_dir):
         self.ui = ui
+        self.events = EventBus()
         self.documents = documents
         self.services = _Services(config_dir)
+        self.tasks = _Tasks()
         self.items = ItemCatalogApiAdapter(
             _ItemsProvider(entry),
             SimpleNamespace(

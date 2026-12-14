@@ -7,9 +7,13 @@ import subprocess
 from pathlib import Path
 
 
-def open_in_notepad_pp(path):
+def open_in_notepad_pp(path, readonly=False):
     """
     Открывает файл в Notepad++.
+
+    ``readonly=True`` добавляет ключ ``-ro``: без активного проекта
+    правка не должна уходить в файл, который пользователь считает
+    проектным.
 
     Возвращает:
         (True, "")
@@ -29,7 +33,11 @@ def open_in_notepad_pp(path):
     for c in cands:
         try:
             if c and Path(c).is_file():
-                subprocess.Popen([str(c), str(path)])
+                args = [str(c)]
+                if readonly:
+                    args.append("-ro")
+                args.append(str(path))
+                subprocess.Popen(args)
                 return True, ""
         except Exception:
             pass

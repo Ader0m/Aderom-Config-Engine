@@ -14,7 +14,11 @@ from sdk.features.items.models import (
     TextureRegion,
 )
 
-from .common import _to_item_entry
+from .common import (
+    _to_item_entry,
+    _to_weapon_scope_group,
+    _to_weapon_scope_variant,
+)
 
 
 class ItemCatalogApiAdapter:
@@ -76,6 +80,14 @@ class ItemCatalogApiAdapter:
             parent_names=tuple(
                 str(name)
                 for name in (getattr(raw, "parent_names", ()) or ())
+            ),
+            scope_groups=tuple(
+                _to_weapon_scope_group(group)
+                for group in (getattr(raw, "scope_groups", ()) or ())
+            ),
+            scope_field_keys=tuple(
+                str(key)
+                for key in (getattr(raw, "scope_field_keys", ()) or ())
             ),
         )
 
@@ -229,3 +241,20 @@ class ItemCatalogApiAdapter:
 
     def parent_fields(self, catalog, parent):
         return self._provider.parent_fields(catalog, parent)
+
+    def build_weapon_scope_variant(
+        self,
+        base_entry,
+        variant_entry,
+        scope_section,
+        field_keys=(),
+    ):
+        raw = self._provider.build_weapon_scope_variant(
+            base_entry,
+            variant_entry,
+            scope_section,
+            field_keys,
+        )
+        if raw is None:
+            return None
+        return _to_weapon_scope_variant(raw)

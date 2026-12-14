@@ -56,7 +56,7 @@ class MainWindow(QMainWindow):
 
         self.api.bind_window(self)
         self.layout_restored = False
-        service = getattr(self.api, "window_service", None)
+        service = self.api.window_service
         if service is not None:
             self.layout_restored = bool(
                 service.restore_main_window(self)
@@ -84,9 +84,7 @@ class MainWindow(QMainWindow):
         center = getattr(self, "operation_center", None)
         if center is not None:
             center.refresh_theme()
-        events = getattr(self.api, "events", None)
-        if events is not None:
-            events.publish(Events.UI_THEME_CHANGED, _palette)
+        self.api.events.publish(Events.UI_THEME_CHANGED, _palette)
         self.update()
 
     def _choose_open_handler(self, path, context, options):
@@ -142,6 +140,7 @@ class MainWindow(QMainWindow):
             file_actions=lambda: self.api.file_actions,
             hint_attach=self.api.attach_text_hints,
             text_reader=self.api.document_text,
+            lexer_operation=self.api.on_lexer_operation,
         )
         self.api.router.set_default(TextEditorHandler(self.editor))
         self.api.router.set_chooser(self._choose_open_handler)
@@ -234,11 +233,9 @@ class MainWindow(QMainWindow):
 
         self._rebuild_module_menus()
 
-        add_listener = getattr(self.api, "add_registration_listener", None)
-        if callable(add_listener):
-            self._menu_rebuild_sub = add_listener(
-                self._rebuild_module_menus
-            )
+        self._menu_rebuild_sub = self.api.add_registration_listener(
+            self._rebuild_module_menus
+        )
 
     def _rebuild_module_menus(self):
         """Пересобрать пункты меню, принадлежащие модулям.
@@ -351,9 +348,9 @@ class MainWindow(QMainWindow):
 
     def _refresh_changed_paths(self):
         """Перекрасить изменённые файлы проекта в дереве."""
-        getter = getattr(self.api, "project_changed_paths", None)
-        paths = getter() if callable(getter) else ()
-        self.file_tree.set_changed_paths(paths)
+        self.file_tree.set_changed_paths(
+            self.api.project_changed_paths()
+        )
 
     def _update_operations(self):
         self.api.sync_prebuild_operation()
@@ -438,14 +435,12 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):
         # Сначала спрашиваем владельца состояния: если идёт запись
         # патч-мода, окно не разбирается и закрытие откладывается.
-        closers = getattr(self.api, "on_app_close", None)
-        if callable(closers):
-            try:
-                if closers() is False:
-                    event.ignore()
-                    return
-            except Exception:
-                pass
+        try:
+            if self.api.on_app_close() is False:
+                event.ignore()
+                return
+        except Exception:
+            pass
 
         watchdog = getattr(self, "_ui_watchdog", None)
         if watchdog is not None:
@@ -453,18 +448,16 @@ class MainWindow(QMainWindow):
 
         # Сначала сохраняем раскладку, пока доки ещё существуют в окне:
         # saveState() должен увидеть их area/visible.
-        window_service = getattr(self.api, "window_service", None)
+        window_service = self.api.window_service
         if window_service is not None:
             window_service.save_main_window(self)
 
         # Окна модулей теперь самостоятельные top-level окна, поэтому
         # приложение не завершится, пока хотя бы одно из них открыто.
-        close_windows = getattr(self.api, "close_module_windows", None)
-        if callable(close_windows):
-            try:
-                close_windows()
-            except Exception:
-                pass
+        try:
+            self.api.close_module_windows()
+        except Exception:
+            pass
 
         center = getattr(self, "operation_center", None)
         if center is not None:
@@ -475,9 +468,7 @@ class MainWindow(QMainWindow):
             theme_service().unsubscribe(listener)
             self._theme_listener = None
 
-        router = getattr(self.api, "router", None)
-        if router is not None:
-            router.set_chooser(None)
+        self.api.router.set_chooser(None)
 
         self._tree_ready_sub.unsubscribe()
         menu_sub = getattr(self, "_menu_rebuild_sub", None)
@@ -488,11 +479,8 @@ class MainWindow(QMainWindow):
         if hasattr(self, "_autosave_timer"):
             self._autosave_timer.stop()
 
-        services = getattr(self.api, "services", None)
-        stop_fn = getattr(services, "stop_prebuild", None)
-        if callable(stop_fn):
-            try:
-                stop_fn()
-            except Exception:
-                pass
+        try:
+            self.api.cancel_prebuild()
+        except Exception:
+            pass
         super().closeEvent(event)

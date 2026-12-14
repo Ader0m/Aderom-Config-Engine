@@ -2,10 +2,13 @@
 """Карточка предмета как вкладка основного окна."""
 
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 
 from tests.support import SRC  # noqa: F401
 
 from tests.qt_support import qapp
+from sdk.contracts.events import Events
 from sdk.features.items import ItemEntry, ItemField
 from ui.bus import EventBus
 from app.documents import ResolvedDocumentSession
@@ -16,8 +19,9 @@ _app = qapp()
 
 
 class _Ui:
-    def __init__(self, tabs):
+    def __init__(self, tabs, events):
         self.tabs = tabs
+        self.events = events
         self.errors = []
 
     def open_tab(self, spec, widget):
@@ -40,6 +44,12 @@ class _Ui:
 
     def theme_color(self, name, fallback=None):
         return fallback
+
+    def project_overlay(self):
+        return None
+
+    def register_action_handler(self, action, handler, priority=0):
+        return self.events.subscribe(action, handler, priority=priority)
 
 
 class _Documents:
@@ -128,6 +138,17 @@ class _Items:
     def build_item_entry(self, forest, text, section, log=None, overlay=None):
         return self.item_entry(self._documents.document.tab_id, section)
 
+    def build_item_entry_from_block(
+        self,
+        forest,
+        block_text,
+        section,
+        offset=0,
+        log=None,
+        overlay=None,
+    ):
+        return self.item_entry(self._documents.document.tab_id, section)
+
 
 class _Tasks:
     def run(self, work, on_done=None, on_log=None, **kwargs):
@@ -154,6 +175,9 @@ class _Ctx:
         self.items = items
         self.projects = ui
         self.tasks = _Tasks()
+        self.paths = SimpleNamespace(
+            key=lambda value: str(Path(value)).lower(),
+        )
 
 
 class ItemCardTabTest(unittest.TestCase):
@@ -168,7 +192,7 @@ class ItemCardTabTest(unittest.TestCase):
             line_sources=(None, None, None),
             events=self.bus,
         )
-        self.ui = _Ui(self.tabs)
+        self.ui = _Ui(self.tabs, self.bus)
         self.documents = _Documents(self.document)
         self.feature = ItemViewerFeature(
             _Ctx(
@@ -203,6 +227,17 @@ class ItemCardTabTest(unittest.TestCase):
         self.assertEqual(
             self.tabs.get_tab(card_tab).source_label.text(),
             "Документ: system.ltx",
+        )
+
+    def test_tab_request_restores_item_card(self):
+        requested = self.feature._card_tab_id(self.document.tab_id, "item")
+
+        self.assertTrue(self.bus.dispatch(Events.UI_TAB_REQUESTED, requested))
+        self.assertTrue(self.tabs.has_tab(requested))
+        self.assertIsInstance(self.tabs.get_tab(requested), ItemCardView)
+        self.assertEqual(self.document.client_count, 1)
+        self.assertFalse(
+            self.bus.dispatch(Events.UI_TAB_REQUESTED, "ogg_editor.abc")
         )
 
     def test_card_refreshes_after_document_change(self):

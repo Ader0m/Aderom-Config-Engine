@@ -27,6 +27,7 @@ class _Window:
     def __init__(self):
         self.editor = EditorTabs(events=EventBus())
         self.logs = []
+        self.project_status = ""
 
     def log(self, message):
         self.logs.append(str(message))
@@ -40,8 +41,8 @@ class _Window:
     def setWindowTitle(self, *_args):
         pass
 
-    def set_project_status(self, *_args):
-        pass
+    def set_project_status(self, text):
+        self.project_status = str(text)
 
     def _update_project_menu(self):
         pass
@@ -256,6 +257,34 @@ class ResolvedAsyncEditTest(unittest.TestCase):
         self.assertIn("kind = i_med", self.document.current_text)
         self.assertIn("cost = 20", self.document.current_text)
         self.assertEqual(done, [("kind", True), ("cost", True)])
+
+    def test_pending_resolved_edit_counts_as_unsaved(self):
+        tasks = _DeferredTasks()
+        self.api.tasks = tasks
+        self.api._update_project_status()
+        self.assertIn("несохранённых: 0", self.window.project_status)
+
+        self.api.apply_resolved_field_edit_async(
+            self.tab_id,
+            "item",
+            "kind",
+            "i_med",
+        )
+        self.assertIn("несохранённых: 1", self.window.project_status)
+
+        tasks.flush()
+        self.assertIn("несохранённых: 1", self.window.project_status)
+
+        # Повторная правка того же dirty-документа не удваивает счётчик.
+        self.api.apply_resolved_field_edit_async(
+            self.tab_id,
+            "item",
+            "kind",
+            "i_heavy",
+        )
+        self.assertIn("несохранённых: 1", self.window.project_status)
+        tasks.flush()
+        self.assertIn("несохранённых: 1", self.window.project_status)
 
     def _open_owned_document(self):
         tab_id = "base.resolved:owned.ltx"

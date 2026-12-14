@@ -286,15 +286,7 @@ class ResolvedDocumentMixin:
                 set_tab_busy(tab_id, False)
             self.log("Проект: вкладка обновлена из проекта: %s" % title)
 
-        run = getattr(self.tasks, "run", None)
-        if not callable(run):
-            try:
-                done(work(self.log), None)
-            except Exception as exc:
-                done(None, exc)
-            return True
-
-        run(
+        self.tasks.run(
             work,
             on_done=done,
             on_log=self.log,
@@ -793,6 +785,10 @@ class ResolvedDocumentMixin:
         job["owner"] = owner
         self._resolved_edit_queues.setdefault(tab_id, []).append(job)
         self._pump_resolved_edit_queue(tab_id)
+        try:
+            self._update_project_status()
+        except Exception as exc:
+            self.log("Проект: не удалось обновить статус: %s" % exc)
         return True
 
     def _pump_resolved_edit_queue(self, tab_id):
@@ -828,11 +824,6 @@ class ResolvedDocumentMixin:
         sources = tuple(document.line_sources)
         revision = document.revision
         parsed = document.parsed_document()
-
-        run = getattr(self.tasks, "run", None)
-        if not callable(run):
-            self._apply_resolved_edit_sync(document, job)
-            return
 
         if job.get("kind") == "line":
             action = job.get("action", "")
@@ -923,7 +914,7 @@ class ResolvedDocumentMixin:
             )
 
         try:
-            run(
+            self.tasks.run(
                 work,
                 on_done=done,
                 operation_key=operation_key,
@@ -1036,6 +1027,10 @@ class ResolvedDocumentMixin:
             0,
             lambda: self._pump_resolved_edit_queue(tab_id),
         )
+        try:
+            self._update_project_status()
+        except Exception as exc:
+            self.log("Проект: не удалось обновить статус: %s" % exc)
         # «Сформировать патч» мог ждать, пока правка документа доедет
         # до проектного черновика.
         self._resume_patch_preview_after_save(self.project.active, None)
@@ -1336,7 +1331,11 @@ class ResolvedDocumentMixin:
             return
 
         started = time.perf_counter()
-        view = ResolvedView(hint_attach=self.attach_text_hints)
+        view = ResolvedView(
+            hint_attach=self.attach_text_hints,
+            lexer_operation=self.on_lexer_operation,
+        )
+
         view.set_editable(self.can_edit_documents())
         view.set_content(
             document.current_text,
@@ -1537,7 +1536,11 @@ class ResolvedDocumentMixin:
                 existing_widget.goto_line(int(line_number))
             return
 
-        view = ResolvedView(hint_attach=self.attach_text_hints)
+        view = ResolvedView(
+            hint_attach=self.attach_text_hints,
+            lexer_operation=self.on_lexer_operation,
+        )
+
         view.set_editable(self.can_edit_documents())
         view.set_content(
             document.current_text,

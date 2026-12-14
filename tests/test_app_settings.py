@@ -57,6 +57,18 @@ class AppSettingsTest(unittest.TestCase):
             settings = AppSettings(path, cpu_count=8)
             self.assertEqual(settings.process_workers(), 6)
 
+    def test_last_patch_directory_is_persisted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "app.json"
+            settings = AppSettings(path, cpu_count=8)
+            self.assertEqual(settings.last_patch_dir(), "")
+            self.assertEqual(
+                settings.set_last_patch_dir(directory),
+                directory,
+            )
+            reloaded = AppSettings(path, cpu_count=8)
+            self.assertEqual(reloaded.last_patch_dir(), directory)
+
 
 class AppSettingsDialogTest(unittest.TestCase):
     @classmethod

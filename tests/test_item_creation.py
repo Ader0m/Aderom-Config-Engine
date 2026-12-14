@@ -16,6 +16,7 @@ from core.api.documents import (
 )
 from sdk.features.items import ItemCatalog, ItemEntry, ItemField, ItemSection
 from sdk.contracts import ProjectOverlay
+from ui.bus import EventBus
 from modules.item_browser.item_viewer import (
     CreateItemDialog,
     ItemViewerFeature,
@@ -51,6 +52,9 @@ class _Ui:
 
     def theme_color(self, name, fallback=None):
         return fallback
+
+    def register_action_handler(self, action, handler, priority=0):
+        return SimpleNamespace(unsubscribe=lambda: None)
 
 
 class _Documents:
@@ -155,13 +159,31 @@ class _Services:
         return declared_sections(text)
 
 
+class _Tasks:
+    def run(self, work, on_done=None, on_log=None, **kwargs):
+        try:
+            result = work(lambda _message: None)
+        except Exception as exc:
+            if on_done is not None:
+                on_done(None, exc)
+            return None
+        if on_done is not None:
+            on_done(result, None)
+        return None
+
+    def operation_active(self, operation_key):
+        return False
+
+
 class _Ctx:
     def __init__(self, scan_dir):
         self.ui = _Ui()
+        self.events = EventBus()
         self.services = _Services(scan_dir)
         self.documents = _Documents()
         self.items = _Items()
         self.projects = self.ui
+        self.tasks = _Tasks()
         self.paths = SimpleNamespace(
             key=lambda path: str(Path(path)).lower(),
             same=lambda left, right: (

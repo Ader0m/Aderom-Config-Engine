@@ -19,11 +19,15 @@ class ResolveServices:
         assembly,
         xml,
         semantic_query,
+        project_active=None,
     ):
         self.resolver = resolver
         self.assembly = assembly
         self.xml = xml
         self.semantic_query = semantic_query
+        # Колбэк платформы: можно ли писать в активный проект. Core не
+        # импортирует ui; состояние передаёт composition root.
+        self._project_active = project_active
 
     # -------------------------------------------------- резолвер
     def run_resolver(self, forest, config_dir, log=None):
@@ -146,13 +150,29 @@ class ResolveServices:
         )
 
     # -------------------------------------------------- внешние инструменты
+    def set_project_active(self, callback):
+        """Передать колбэк «есть ли активный проект» из composition root."""
+        self._project_active = callback
+
+    def _project_readonly(self):
+        getter = self._project_active
+        if getter is None:
+            return False
+        try:
+            return not bool(getter())
+        except Exception:
+            return False
+
     def open_external_editor(self, path):
         """Открыть файл во внешнем редакторе."""
         return self.open_notepad(path)
 
     def open_notepad(self, path):
-        """Открыть файл в Notepad++."""
-        return open_in_notepad_pp(path)
+        """Открыть файл в Notepad++; без проекта — только для чтения."""
+        return open_in_notepad_pp(
+            path,
+            readonly=self._project_readonly(),
+        )
 
     def open_with_shell(self, path):
         """Открыть файл приложением Windows по умолчанию."""

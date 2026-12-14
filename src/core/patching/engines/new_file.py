@@ -34,6 +34,34 @@ class NewFilePatchEngine(PatchEngine):
         self.services = services
 
     @staticmethod
+    def _verification() -> VerificationResult:
+        """Проверка нового файла.
+
+        Resolver4 не может проверить файл, которого ещё нет в VFS.
+        Отдельный check ``resolver`` с явным «не требуется» нужен
+        PatchWriter: для не-asset патчей он требует успешную
+        resolver-проверку и без неё запрещает запись.
+        """
+        return VerificationResult(
+            ok=True,
+            checks=(
+                VerificationCheck(
+                    name="new_file",
+                    ok=True,
+                    detail="Файл будет записан как новый",
+                ),
+                VerificationCheck(
+                    name="resolver",
+                    ok=True,
+                    detail=(
+                        "Новый файл: Resolver4 не требуется — файла ещё "
+                        "нет в VFS"
+                    ),
+                ),
+            ),
+        )
+
+    @staticmethod
     def _check_source(source_path: Path, text: str) -> None:
         suffix = source_path.suffix.lower()
         if suffix not in (".ltx", ".xml"):
@@ -88,16 +116,7 @@ class NewFilePatchEngine(PatchEngine):
                 ),
             ),
             text=text,
-            verification=VerificationResult(
-                ok=True,
-                checks=(
-                    VerificationCheck(
-                        name="new_file",
-                        ok=True,
-                        detail="Файл будет записан как новый",
-                    ),
-                ),
-            ),
+            verification=self._verification(),
         )
         return PatchResult(plan=plan, generated=generated)
 
@@ -120,16 +139,7 @@ class NewFilePatchEngine(PatchEngine):
                 ),
             ),
             text=text,
-            verification=VerificationResult(
-                ok=True,
-                checks=(
-                    VerificationCheck(
-                        name="new_file",
-                        ok=True,
-                        detail="Файл будет записан как новый",
-                    ),
-                ),
-            ),
+            verification=self._verification(),
         )
 
     def verify(self, generated: GeneratedPatch) -> VerificationResult:

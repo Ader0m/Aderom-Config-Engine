@@ -67,6 +67,7 @@ class ProjectPreviewDialog(QMainWindow):
         write_enabled: bool = False,
         log_lines=None,
         view=None,
+        risk_provider=None,
     ):
         super().__init__(parent)
         self.setAttribute(Qt.WA_StyledBackground, True)
@@ -81,6 +82,11 @@ class ProjectPreviewDialog(QMainWindow):
         self._allow_close = False
         self._stale = False
         self._stale_reason = ""
+        # Провайдер опасных изменений — app-функция; окно только
+        # показывает готовые ключи и не считает доменный diff.
+        self._risk_provider = risk_provider
+        self._risks = ()
+        self._write_risks = ()
 
         self._items = list(preview.items)
         self._path_entries = {}
@@ -193,11 +199,14 @@ class ProjectPreviewDialog(QMainWindow):
         self.set_preview(preview, log_lines=log_lines, view=self._view)
 
     # -------------------------------------------------- данные
-    def set_preview(self, preview, log_lines=None, view=None):
+    def set_preview(self, preview, log_lines=None, view=None,
+                    risk_provider=None):
         """Заменить содержимое окна, сохранив сам экземпляр окна."""
         self.preview = preview
         self._view = view if view is not None else preview.view
         self._items = list(preview.items)
+        if risk_provider is not None:
+            self._risk_provider = risk_provider
         self._stale = False
         self._stale_reason = ""
         self.stale_label.clear()
@@ -210,6 +219,15 @@ class ProjectPreviewDialog(QMainWindow):
         )
         if log_lines is not None:
             self._planner_log_lines = [str(line) for line in log_lines]
+        self._refresh_risks()
+        if self._risks:
+            self._planner_log_lines.append(
+                "Опасные изменения: %d (подтверждаются кнопкой "
+                "«Записать в патч-мод»)" % len(self._risks)
+            )
+            self._planner_log_lines.extend(
+                "  - %s" % risk for risk in self._risks
+            )
         self._append_item_errors()
         self._rebuild_view()
         self._render_log()
@@ -240,6 +258,26 @@ class ProjectPreviewDialog(QMainWindow):
                 self._planner_log_lines.append(
                     "Патч: %s — проверка не пройдена" % item.title
                 )
+
+    def _current_preview(self):
+        """Предпросмотр с текущими исключениями файлов."""
+        return replace(self.preview, items=self._selector_items())
+
+    def _refresh_risks(self):
+        """Пересчитать готовые ключи опасных изменений через app."""
+        if self._risk_provider is None:
+            self._risks = ()
+        else:
+            try:
+                self._risks = tuple(
+                    self._risk_provider(self._current_preview()) or ()
+                )
+            except Exception:
+                self._risks = ()
+
+    def confirmed_risks(self):
+        """Опасные изменения, показанные в момент нажатия «Записать»."""
+        return tuple(self._write_risks or ())
 
     @staticmethod
     def _mode_labels(view: ProjectPatchPreviewView):
@@ -695,6 +733,7 @@ class ProjectPreviewDialog(QMainWindow):
             view_cache=None,
         )
         self._view = replace(self._view, items=tuple(view_items))
+        self._refresh_risks()
         self._rebuild_view(keep_path=entry.path)
         self._refresh_write_button()
 
@@ -779,6 +818,7 @@ class ProjectPreviewDialog(QMainWindow):
             self._view,
             items=tuple(view_remaining),
         )
+        self._refresh_risks()
         self._rebuild_view()
         self._refresh_write_button()
 
@@ -797,7 +837,13 @@ class ProjectPreviewDialog(QMainWindow):
             self.preview,
             items=self._selector_items(),
         )
-        if self._on_write(updated):
+        # Нажатие «Записать» — явное подтверждение показанных рисков.
+        self._write_risks = tuple(self._risks)
+        try:
+            started = bool(self._on_write(updated))
+        finally:
+            self._write_risks = ()
+        if started:
             self._writing = True
             self._cancel_requested = False
             self.write_button.setEnabled(False)

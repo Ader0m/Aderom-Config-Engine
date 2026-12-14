@@ -24,16 +24,7 @@ class LtxFileOpener:
         self.session = session
 
     def _project_overlay(self):
-        fn = getattr(self.ctx.ui, "project_overlay", None)
-        if not callable(fn):
-            return None
-        try:
-            return fn()
-        except Exception as exc:
-            self.ctx.ui.log(
-                "Слой правок проекта недоступен: %s" % exc
-            )
-            return None
+        return self.ctx.ui.project_overlay()
 
     def open(self, path) -> bool:
         path = Path(path)
@@ -51,13 +42,7 @@ class LtxFileOpener:
 
     def _current_request_id(self):
         """id запроса открытия для асинхронного продолжения."""
-        getter = getattr(self.ctx.ui, "current_file_request_id", None)
-        if not callable(getter):
-            return 0
-        try:
-            return int(getter() or 0)
-        except Exception:
-            return 0
+        return int(self.ctx.ui.current_file_request_id() or 0)
 
     def _open_failed(self, path, request_id=0):
         """Сообщить платформе, что открытие этого пути не состоится."""
@@ -85,23 +70,15 @@ class LtxFileOpener:
         строке. Повторный резолв и перерисовка не выполняются.
         """
         ui = self.ctx.ui
-        request_tab = getattr(ui, "request_tab", None)
-        if not callable(request_tab):
-            return False
         try:
-            if not request_tab(tab_id):
+            if not ui.request_tab(tab_id):
                 return False
         except Exception as exc:
             ui.log("Не удалось переключиться на вкладку %s: %s" % (tab_id, exc))
             return False
 
-        opener = getattr(ui, "open_resolved_document", None)
-        if not callable(opener):
-            # Вкладка уже активна; без публикации события её можно
-            # считать открытой, но отложенная навигация не сработает.
-            return True
         try:
-            activated = bool(opener(tab_id, line_number))
+            activated = bool(ui.open_resolved_document(tab_id, line_number))
         except Exception as exc:
             ui.log("Не удалось активировать вкладку %s: %s" % (tab_id, exc))
             return False
@@ -192,27 +169,12 @@ class LtxFileOpener:
         )
 
     def _path_key(self, path):
-        try:
-            return self.ctx.paths.key(path)
-        except Exception:
-            return str(Path(path)).lower()
+        return self.ctx.paths.key(path)
 
     def _run_task(self, work, on_done, operation_key, title):
-        """Выполнить чтение в фоне; тестовый контекст без tasks — сразу."""
+        """Выполнить чтение в фоне через ``ctx.tasks``."""
         try:
-            run = self.ctx.tasks.run
-        except AttributeError:
-            run = None
-        if run is None:
-            try:
-                result = work(lambda _message: None)
-            except Exception as exc:
-                on_done(None, exc)
-                return False
-            on_done(result, None)
-            return True
-        try:
-            run(
+            self.ctx.tasks.run(
                 work,
                 on_done=on_done,
                 operation_key=operation_key,

@@ -186,6 +186,17 @@ class _ItemsProvider:
     def build_item_entry(self, forest, text, section, log=None, overlay=None):
         return self._platform.entry
 
+    def build_item_entry_from_block(
+        self,
+        forest,
+        block_text,
+        section,
+        offset=0,
+        log=None,
+        overlay=None,
+    ):
+        return self._platform.entry
+
     def edit_localization_text(self, text, key, value):
         return edit_localization_text(text, key, value)
 

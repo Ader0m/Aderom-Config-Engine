@@ -149,12 +149,7 @@ class SectionGraphFeature:
         token = self._request_seq
         progress_key = "base.section_graph.progress.%d" % token
         forest = self.session.forest
-        overlay_fn = getattr(
-            self.ctx.ui,
-            "project_overlay",
-            None,
-        )
-        overlay = overlay_fn() if callable(overlay_fn) else None
+        overlay = self.ctx.ui.project_overlay()
 
         suffix = " (VFS)" if vfs_mode else ""
         self.ctx.ui.set_status(
@@ -169,17 +164,11 @@ class SectionGraphFeature:
             # гарантируем актуальную предсборку. VFS-режим читает сырые
             # файлы и в резолве не нуждается.
             if not vfs_mode:
-                ensure = getattr(
-                    self.ctx.services,
-                    "ensure_prebuild",
-                    None,
+                self.ctx.services.ensure_prebuild(
+                    forest,
+                    self.session.config_dir,
+                    overlay=overlay,
                 )
-                if callable(ensure):
-                    ensure(
-                        forest,
-                        self.session.config_dir,
-                        overlay=overlay,
-                    )
                 self.ctx.services.wait_prebuild(
                     log,
                     timeout=120,
@@ -194,14 +183,9 @@ class SectionGraphFeature:
 
             # Дополнительные связи от модулей (например, .ogg из snd_*).
             contribution = None
-            collect = getattr(
-                self.ctx.services,
-                "collect_section_graph_contribution",
-                None,
-            )
-            if callable(collect):
-                try:
-                    contribution = collect(
+            try:
+                contribution = (
+                    self.ctx.services.collect_section_graph_contribution(
                         SectionGraphRequest(
                             forest=forest,
                             section_name=section_name,
@@ -211,9 +195,10 @@ class SectionGraphFeature:
                         ),
                         log=log,
                     )
-                except Exception as exc:
-                    log("связи секции: дополнительный поставщик: %s" % exc)
-                    contribution = None
+                )
+            except Exception as exc:
+                log("связи секции: дополнительный поставщик: %s" % exc)
+                contribution = None
             return graph, contribution
 
         def on_log(message, key=progress_key):

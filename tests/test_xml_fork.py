@@ -9,6 +9,7 @@ from tests.support import SRC  # noqa: F401
 from core.patching.xml.document import parse_xml_document
 from core.patching.xml.generator import DxmlGenerator
 from core.patching.ltx.generator import DltxGenerator
+from core.patching.ltx.override import LtxOverrideService
 from core.patching.models import PatchOptions, VerificationResult
 from core.patching.planner import PatchPlanner
 from core.patching.xml.fork import XmlForkService
@@ -18,6 +19,10 @@ from core.patching.xml.verifier import XmlModelPatchVerifier
 class Services:
     def __init__(self):
         self.patch = PatchPlanner()
+        self.ltx_override = LtxOverrideService()
+
+    def plan_ltx_override(self, *args, **kwargs):
+        return self.ltx_override.plan(*args, **kwargs)
 
     def generate_patch(self, plan):
         if plan.is_xml:

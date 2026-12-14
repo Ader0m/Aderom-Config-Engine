@@ -185,6 +185,7 @@ class PlatformApi(
         self._patch_log_lines = []
         self._close_pending = False
         self._close_flush_running = False
+        self._close_cleanup_running = False
         self._close_flush_project = None
         self._close_flush_failed = False
         self._closing = False
@@ -425,6 +426,10 @@ class PlatformApi(
     @property
     def file_actions(self):
         return self.registrations.file_actions
+
+    @property
+    def closing(self):
+        return bool(self._closing)
 
     def add_registration_listener(self, listener):
         """Уведомлять UI об изменении модульных меню."""
@@ -672,6 +677,71 @@ class PlatformApi(
         self.log_status("ui.lexer", message)
         if message.endswith("готово") or message.endswith("…"):
             self.set_status(message, 5000)
+
+    def on_lexer_operation(self, state, path, done=0, total=0, error="",
+                           cancel=None):
+        """Показать покраску файла в диагностике и центре операций.
+
+        Покраска идёт порциями в UI-потоке, поэтому это не задача
+        ``TaskService``, а внешняя операция реестра (как предсборка).
+        Начало и конец дополнительно попадают в журнал диагностики:
+        строка статуса только обновляется, а история не теряется.
+        """
+        if path is None:
+            return
+        key = "platform.lexer:%s" % self.paths.key(path)
+        name = Path(path).name
+        title = "Покраска: %s" % name
+        state = str(state or "")
+        if state == "started":
+            self.operations.upsert_external(
+                key,
+                owner=PLATFORM_OWNER,
+                title=title,
+                state="running",
+                done=int(done or 0),
+                total=int(total or 0),
+                cancel=cancel,
+            )
+            self.log("Покраска LTX: %s" % name)
+        elif state == "progress":
+            self.operations.upsert_external(
+                key,
+                owner=PLATFORM_OWNER,
+                title=title,
+                state="running",
+                done=int(done or 0),
+                total=int(total or 0),
+            )
+        elif state == "finished":
+            self.operations.upsert_external(
+                key,
+                owner=PLATFORM_OWNER,
+                title=title,
+                state="done",
+                done=int(total or done or 0),
+                total=int(total or 0),
+            )
+            self.log("Покраска LTX: %s — готово" % name)
+        elif state == "failed":
+            self.operations.upsert_external(
+                key,
+                owner=PLATFORM_OWNER,
+                title=title,
+                state="failed",
+                error=str(error or ""),
+            )
+            self.log("Покраска LTX: %s — ошибка: %s" % (name, error))
+        elif state == "cancelled":
+            self.operations.upsert_external(
+                key,
+                owner=PLATFORM_OWNER,
+                title=title,
+                state="cancelled",
+                message="остановлено",
+                done=int(done or 0),
+                total=int(total or 0),
+            )
 
     def log(self, msg):
         if self.window is not None:

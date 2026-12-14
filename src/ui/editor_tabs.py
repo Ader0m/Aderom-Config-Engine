@@ -49,12 +49,14 @@ class EditorTabs(QTabWidget):
     lexer_status = pyqtSignal(str)
 
     def __init__(self, events=None, commands=None, parent=None, can_edit=None,
-                 file_actions=None, hint_attach=None, text_reader=None):
+                 file_actions=None, hint_attach=None, text_reader=None,
+                 lexer_operation=None):
         super().__init__(parent)
 
         self._events = events
         self._commands = commands
         self._file_actions = file_actions or (lambda: ())
+        self._lexer_operation = lexer_operation
         self._tab_ids = {}
         self._tab_owners = {}
         self._tab_source_paths = {}
@@ -92,6 +94,7 @@ class EditorTabs(QTabWidget):
         editor = CodeEditor(
             hint_attach=self._hint_attach,
             text_reader=self._text_reader,
+            lexer_operation=self._lexer_operation,
         )
         editor.set_editable(self._can_edit())
         editor.content_changed.connect(
@@ -421,6 +424,23 @@ class EditorTabs(QTabWidget):
                 ),
                 change_ranges=change_ranges,
             )
+
+    def set_change_ranges(self, path, ranges):
+        """Применить готовую карту изменений к открытой вкладке пути.
+
+        Карту считает app; UI только раскрашивает насечки и не запускает
+        diff в UI-потоке.
+        """
+        path = str(path)
+        applied = False
+        for widget in self._tab_ids.values():
+            if not isinstance(widget, CodeEditor):
+                continue
+            if str(widget.current_file) != path:
+                continue
+            widget.set_change_ranges(ranges)
+            applied = True
+        return applied
 
     def current_editor(self):
         widget = self.currentWidget()

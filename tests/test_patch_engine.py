@@ -28,6 +28,7 @@ from core.patching.engines.ltx import LtxPatchEngine
 from core.patching.engines.new_file import NewFilePatchEngine
 from core.patching.engines.xml import XmlPatchEngine
 from core.patching.engine import PatchOrchestrator
+from core.patching.writer import PatchWriter
 from core.resolver.assembly import AssemblyService
 from core.resolver.service import ResolverService
 from core.tools.cache import FileCacheSystem, ResolvedCache
@@ -501,6 +502,35 @@ class NewFilePatchEngineTest(unittest.TestCase):
             result.generated.plan.snapshot_id,
             "SNAP-N",
         )
+
+    def test_new_file_passes_strict_resolver_writer(self):
+        intent = PatchIntent(
+            kind="new_file",
+            source_path=Path("text/rus/st_new.xml"),
+            after_text="<string_table/>",
+            relative_path=Path("text/rus/st_new.xml"),
+        )
+        result = NewFilePatchEngine().plan(
+            intent,
+            PatchSnapshot(snapshot_id="SNAP-N"),
+        )
+        checks = {
+            check.name: check.ok
+            for check in result.generated.verification.checks
+        }
+        self.assertTrue(checks.get("new_file"))
+        self.assertTrue(checks.get("resolver"))
+
+        with tempfile.TemporaryDirectory() as directory:
+            writer = PatchWriter(
+                require_verification=True,
+                require_resolver=True,
+            )
+            written = writer.write(
+                result.generated,
+                Path(directory) / "ACE Patch",
+            )
+        self.assertEqual(len(written), 1)
 
     def test_snapshot_mismatch_is_rejected(self):
         intent = PatchIntent(

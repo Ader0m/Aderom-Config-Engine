@@ -1088,36 +1088,20 @@ class OggExplorerWindow(QWidget):
                     5000,
                 )
 
-        tasks = getattr(self.ctx, "tasks", None)
-        if tasks is None:
-            done(work(None), None)
-        else:
-            tasks.run(
-                work,
-                on_done=done,
-                on_log=getattr(self.ctx, "log", None),
-                operation_key="ogg_editor.section_drop:%s" % payload.section,
-                title="OGG: разбор секции %s" % payload.section,
-            )
+        self.ctx.tasks.run(
+            work,
+            on_done=done,
+            on_log=self.ctx.log,
+            operation_key="ogg_editor.section_drop:%s" % payload.section,
+            title="OGG: разбор секции %s" % payload.section,
+        )
         return True
 
     def _workspace_forest(self):
-        getter = getattr(self.ctx.ui, "workspace_forest", None)
-        if not callable(getter):
-            return None
-        try:
-            return getter()
-        except Exception:
-            return None
+        return self.ctx.ui.workspace_forest()
 
     def _project_overlay(self):
-        getter = getattr(self.ctx.ui, "project_overlay", None)
-        if not callable(getter):
-            return None
-        try:
-            return getter()
-        except Exception:
-            return None
+        return self.ctx.ui.project_overlay()
 
     def _sound_section_resolver(self, forest, section, overlay, log=None):
         """Функция «секция → поля» по итоговому system.ltx.
@@ -1126,7 +1110,7 @@ class OggExplorerWindow(QWidget):
         (``snd_shoot = wpn_bm16full_snd_shoot``), поэтому одного
         payload-а недостаточно: нужен resolved-текст конфигов.
         """
-        services = getattr(self.ctx, "services", None)
+        services = self.ctx.services
         if forest is None or services is None:
             return None
 
@@ -1205,11 +1189,8 @@ class OggExplorerWindow(QWidget):
 
     @staticmethod
     def _catalog_root(services, forest, log=None):
-        getter = getattr(services, "item_catalog_root", None)
-        if not callable(getter):
-            return None
         try:
-            return getter(forest)
+            return services.item_catalog_root(forest)
         except Exception as exc:
             if log is not None:
                 log("ogg_editor: не определён корень предметов: %s" % exc)
@@ -1220,11 +1201,8 @@ class OggExplorerWindow(QWidget):
         """Запасной корень: файл, где объявлена сама секция."""
         if not section:
             return None
-        getter = getattr(services, "build_section_graph", None)
-        if not callable(getter):
-            return None
         try:
-            graph = getter(
+            graph = services.build_section_graph(
                 forest,
                 section,
                 log=log,
@@ -1234,8 +1212,8 @@ class OggExplorerWindow(QWidget):
             if log is not None:
                 log("ogg_editor: граф секции %s: %s" % (section, exc))
             return None
-        root = getattr(graph, "root", None)
-        return getattr(root, "file_path", None)
+        root = graph.root
+        return root.file_path if root is not None else None
 
     def is_available(self, path) -> bool:
         """Есть файл на диске или его двоичный черновик в проекте."""

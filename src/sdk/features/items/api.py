@@ -14,6 +14,7 @@ from sdk.features.items.models import (
     ItemEntry,
     ItemIcon,
     ItemTextEditPlan,
+    ItemWeaponScopeVariant,
     TextureRegion,
 )
 
@@ -160,3 +161,19 @@ class ItemCatalogApi(Protocol):
 
     def parent_fields(self, catalog, parent):
         """Поля родительской секции/предмета для новой секции."""
+
+    def build_weapon_scope_variant(
+        self,
+        base_entry: ItemEntry,
+        variant_entry: ItemEntry,
+        scope_section: str,
+        field_keys=(),
+    ) -> ItemWeaponScopeVariant:
+        """Пересчитать строки фиксированной модели полей варианта прицела.
+
+        ``field_keys`` — ключи модели из ``ItemCatalog.scope_field_keys``.
+        Чистая операция над уже готовыми проекциями: используется после
+        правки строки в карточке прицела, чтобы обновить таблицу полей без
+        повторной сборки каталога. Без ``field_keys`` возвращает только
+        отличающиеся от базы поля.
+        """

@@ -3,6 +3,7 @@
 
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from tests.support import SRC  # noqa: F401
@@ -12,6 +13,7 @@ from PyQt5.QtWidgets import QMenu
 
 from tests.qt_support import qapp
 from sdk.features.items import ItemCatalog, ItemEntry, ItemField
+from ui.bus import EventBus
 from app.documents import ResolvedDocumentSession
 from modules.item_browser.item_viewer import (
     ItemCardView,
@@ -43,6 +45,12 @@ class _Ui:
 
     def theme_color(self, name, fallback=None):
         return fallback
+
+    def project_overlay(self):
+        return None
+
+    def register_action_handler(self, action, handler, priority=0):
+        return SimpleNamespace(unsubscribe=lambda: None)
 
 
 class _Documents:
@@ -116,14 +124,34 @@ class _Items:
         return None
 
 
+class _Tasks:
+    def run(self, work, on_done=None, on_log=None, **kwargs):
+        try:
+            result = work(lambda _message: None)
+        except Exception as exc:
+            if on_done is not None:
+                on_done(None, exc)
+            return None
+        if on_done is not None:
+            on_done(result, None)
+        return None
+
+    def operation_active(self, operation_key):
+        return False
+
+
 class _Ctx:
     def __init__(self):
         self.ui = _Ui()
-        self.events = None
+        self.events = EventBus()
         self.services = None
         self.documents = _Documents()
         self.items = _Items()
         self.projects = self.ui
+        self.tasks = _Tasks()
+        self.paths = SimpleNamespace(
+            key=lambda value: str(Path(value)).lower(),
+        )
 
 
 class _Session:

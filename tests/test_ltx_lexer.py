@@ -80,6 +80,75 @@ class LtxLexerRestyleTest(unittest.TestCase):
         )
 
 
+class LtxLexerPaintOrderTest(unittest.TestCase):
+    """Видимое окно красится раньше начала файла, прогресс — по позиции."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = qapp()
+
+    @staticmethod
+    def _style(editor, line):
+        position = int(
+            editor.SendScintilla(
+                QsciScintilla.SCI_POSITIONFROMLINE,
+                line,
+            )
+        )
+        return int(
+            editor.SendScintilla(QsciScintilla.SCI_GETSTYLEAT, position)
+        )
+
+    def test_visible_line_is_painted_before_file_start(self):
+        editor = QsciScintilla()
+        self.addCleanup(editor.deleteLater)
+        editor.setText(
+            "\n".join("[section%d]" % index for index in range(6000)) + "\n"
+        )
+        editor.setFirstVisibleLine(5000)
+        self.app.processEvents()
+
+        lexer = lexers.LtxLexer(editor)
+        editor.setLexer(lexer)
+        self.addCleanup(lexer.stop)
+
+        visible = editor.firstVisibleLine()
+        # Видимая строка уже окрашена, хотя базовый проход дошёл только
+        # до первой порции (строка перед окном ещё впереди).
+        self.assertNotEqual(
+            self._style(editor, visible),
+            lexers.STYLE_DEFAULT,
+        )
+        self.assertEqual(
+            self._style(editor, visible - 100),
+            lexers.STYLE_DEFAULT,
+        )
+
+    def test_progress_reaches_total_across_partial_calls(self):
+        editor = QsciScintilla()
+        self.addCleanup(editor.deleteLater)
+        editor.setText(
+            "\n".join("key%d = value" % index for index in range(200)) + "\n"
+        )
+
+        lexer = lexers.LtxLexer(editor)
+        editor.setLexer(lexer)
+        self.addCleanup(lexer.stop)
+        lexer.stop()
+
+        total = int(editor.SendScintilla(QsciScintilla.SCI_GETLENGTH))
+        values = []
+        lexer.progress.connect(
+            lambda done, size: values.append((done, size))
+        )
+        # Scintilla может вызвать styleText на несколько диапазонов.
+        lexer.styleText(0, total // 2)
+        lexer.styleText(total // 2, total)
+
+        self.assertTrue(values)
+        self.assertEqual(values[-1][0], total)
+
+
 class LtxLexerTest(unittest.TestCase):
     def test_comments(self):
         self.assertEqual(styles("; comment"), [(0, 9, lexers.STYLE_COMMENT)])

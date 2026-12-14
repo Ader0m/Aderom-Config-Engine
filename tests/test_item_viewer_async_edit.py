@@ -10,6 +10,7 @@ from tests.support import SRC  # noqa: F401
 from tests.qt_support import qapp
 from sdk.features.items import ItemEntry, ItemField
 from sdk.features.documents import ResolvedDraftInfo
+from ui.bus import EventBus
 from ui.platform.sdk_bridge import ItemCatalogApiAdapter
 from modules.item_browser.item_viewer import ItemCardView, ItemViewerFeature
 
@@ -42,6 +43,12 @@ class _Ui:
 
     def set_editor_tab_busy(self, tab_id, busy):
         self.busy.append((str(tab_id), bool(busy)))
+
+    def project_overlay(self):
+        return None
+
+    def register_action_handler(self, action, handler, priority=0):
+        return SimpleNamespace(unsubscribe=lambda: None)
 
 
 class _Documents:
@@ -136,6 +143,23 @@ class _Services:
             fields=(ItemField("kind", value, 2),),
         )
 
+    def build_item_entry_from_block(
+        self,
+        forest,
+        block_text,
+        section,
+        offset=0,
+        log=None,
+        overlay=None,
+    ):
+        return self.build_item_entry(
+            forest,
+            block_text,
+            section,
+            log=log,
+            overlay=overlay,
+        )
+
 
 class _Tasks:
     """Запоминает фоновые задачи, чтобы тест сам их выполнил."""
@@ -168,10 +192,13 @@ class _Ctx:
         self.ui = ui
         self.tasks = tasks
         self.services = _Services()
-        self.events = None
+        self.events = EventBus()
         self.documents = documents
         self.items = ItemCatalogApiAdapter(self.services, ui)
         self.projects = ui
+        self.paths = SimpleNamespace(
+            key=lambda value: str(Path(value)).lower(),
+        )
 
 
 class _Session:
@@ -333,6 +360,28 @@ class AsyncQueueBackendTest(unittest.TestCase):
             [item[2] for item in self.documents.started],
             ["kind", "cost"],
         )
+
+    def test_failed_enqueue_does_not_fall_back_to_sync(self):
+        def fail_enqueue(
+            tab_id,
+            section,
+            key,
+            value,
+            on_done=None,
+        ):
+            return False
+
+        self.documents.apply_resolved_field_edit_async = fail_enqueue
+
+        self.assertTrue(
+            self.feature._apply_field("tab", "item", "kind", "i_med")
+        )
+
+        self.assertEqual(self.documents.calls, [])
+        self.assertTrue(self.ui.errors)
+        self.assertEqual(len(self.tasks.jobs), 1)
+        self.tasks.flush()
+        self.assertEqual(len(self.card.entries), 1)
 
 
 class DeferredCardRefreshTest(unittest.TestCase):

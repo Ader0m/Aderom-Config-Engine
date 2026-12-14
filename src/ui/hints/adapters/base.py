@@ -97,6 +97,9 @@ class BaseAdapter:
     def connect_destroyed(self, callback):
         return None
 
+    def disconnect(self):
+        return None
+
     @staticmethod
     def color_tuple(color):
         if color is None:

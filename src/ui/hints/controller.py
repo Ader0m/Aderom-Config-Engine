@@ -124,6 +124,18 @@ class HintController(QObject):
                 widget.removeEventFilter(self)
             except Exception:
                 pass
+        adapter = self._adapter
+        if adapter is not None:
+            try:
+                adapter.disconnect()
+            except Exception:
+                pass
+        self._adapter = None
+        self._service = None
+        self._target = None
+        self._context = None
+        self._result = None
+        self._signature = None
         if self._popup is not None:
             try:
                 self._popup.deleteLater()
@@ -163,13 +175,25 @@ class HintController(QObject):
         self._timer.stop()
         self._hide_popup()
         self._remove_window_filter()
-        if self._popup is not None:
+        adapter = self._adapter
+        if adapter is not None:
             try:
-                self._popup.deleteLater()
+                adapter.disconnect()
             except Exception:
                 pass
+        if self._popup is not None:
+            if not sip.isdeleted(self._popup):
+                try:
+                    self._popup.deleteLater()
+                except Exception:
+                    pass
             self._popup = None
         self._adapter = None
+        self._service = None
+        self._target = None
+        self._context = None
+        self._result = None
+        self._signature = None
         self.deleteLater()
 
     def eventFilter(self, obj, event):

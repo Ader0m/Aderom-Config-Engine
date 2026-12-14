@@ -93,6 +93,33 @@ class ItemSection:
     fields: tuple[str, ...] = field(default_factory=tuple)
     parents: tuple[str, ...] = field(default_factory=tuple)
 
+
+@dataclass(frozen=True)
+class ItemWeaponScopeVariant:
+    """Вариант оружия с конкретным прицелом.
+
+    ``section`` — секция-клон оружия с прицелом (например,
+    ``wpn_saiga12s_isg_0kp2``), ``scope_section`` — секция самого прицела
+    (``0kp2``). ``fields`` — строки фиксированной модели полей: текущие
+    значения варианта для каждого ключа модели; отсутствующий ключ имеет
+    пустое значение и ``line_number = 0``.
+    """
+
+    section: str
+    scope_section: str
+    fields: tuple[ItemField, ...] = field(default_factory=tuple)
+
+
+@dataclass(frozen=True)
+class ItemWeaponScopeGroup:
+    """Базовое оружие и все его прицельные варианты."""
+
+    base_section: str
+    variants: tuple[ItemWeaponScopeVariant, ...] = field(
+        default_factory=tuple
+    )
+
+
 @dataclass(frozen=True)
 class ItemCatalog:
     """Отсортированный список предметов и файл, из которого он собран."""
@@ -106,6 +133,14 @@ class ItemCatalog:
     sections: tuple[ItemSection, ...] = field(default_factory=tuple)
     # Родители, встречающиеся в заголовках исходных LTX.
     parent_names: tuple[str, ...] = field(default_factory=tuple)
+    # Базовые оружия и их прицельные варианты; варианты не показываются
+    # отдельными строками каталога.
+    scope_groups: tuple[ItemWeaponScopeGroup, ...] = field(
+        default_factory=tuple
+    )
+    # Фиксированная модель ключей карточки прицела, построенная по всем
+    # текущим прицельным вариантам каталога.
+    scope_field_keys: tuple[str, ...] = field(default_factory=tuple)
 
 @dataclass(frozen=True)
 class ItemIcon:

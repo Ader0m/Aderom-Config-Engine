@@ -19,6 +19,8 @@ from .models import (
     ItemSection,
     ItemTextEditPlan,
     ItemTextFieldEdit,
+    ItemWeaponScopeGroup,
+    ItemWeaponScopeVariant,
     LocalizationString,
     TextureRegion,
 )
@@ -39,6 +41,8 @@ __all__ = [
     "ItemSection",
     "ItemTextEditPlan",
     "ItemTextFieldEdit",
+    "ItemWeaponScopeGroup",
+    "ItemWeaponScopeVariant",
     "LocalizationString",
     "TextureRegion",
 ]

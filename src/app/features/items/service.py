@@ -18,6 +18,9 @@ from .creation import (
     plan_item_creation,
     project_tag,
 )
+from .scope_variants import (
+    build_weapon_scope_variant as build_scope_variant,
+)
 from .text_edit import (
     item_text_edit_path as plan_item_text_edit_path,
     plan_item_text_edit as build_item_text_edit_plan,
@@ -173,6 +176,20 @@ class ItemFeatureService:
 
     def parent_fields(self, catalog, parent):
         return parent_fields(catalog, parent)
+
+    def build_weapon_scope_variant(
+        self,
+        base_entry,
+        variant_entry,
+        scope_section,
+        field_keys=(),
+    ):
+        return build_scope_variant(
+            base_entry,
+            variant_entry,
+            scope_section,
+            field_keys,
+        )
 
     # -------------------------------------------------- иконки
     def read_texture_region(self, path, x, y, width, height):

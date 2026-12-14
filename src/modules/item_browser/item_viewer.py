@@ -16,10 +16,12 @@ DDS) выполняется в ``ctx.tasks``.
 
 from __future__ import annotations
 
+import base64
 import logging
 import re
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
 from sdk import (
@@ -32,7 +34,11 @@ from sdk import (
     TabSpec,
     WindowSpec,
 )
-from sdk.features.items import ITEM_SECTION_MIME, encode_item_section
+from sdk.features.items import (
+    ITEM_SECTION_MIME,
+    ItemEntry,
+    encode_item_section,
+)
 from sdk.features.documents import engine_source_text, parse_engine_text
 from sdk.contracts.events import Events
 
@@ -97,10 +103,60 @@ from PyQt5.QtWidgets import (
 from .session import resolved_tab_id
 
 WINDOW_KEY = "item_browser.item_viewer"
+WEAPON_SCOPES_WINDOW_KEY = "item_browser.weapon_scopes"
 
 GRID_SIZE = 50
 GALLERY_ICON_SIZE = 100
 PLACEHOLDER_SIZE = 50
+
+# Силуэт прицела из четвёртого изображения: чёрные пиксели превращены
+# в альфа-маску 64×64, цвет задаёт тема приложения.
+_SCOPE_ICON_MASK_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAACXBIWXMAAA7EAAAOxAGVKw4b"
+    "AAACpUlEQVR4nO2YTUgVURTHf8ePTMHSokVugqgsSCorCyII2rRo28ZdEERLd0kUYev2"
+    "LYN2QRCtA7GiRRL0AdHCKFokEhGRqVT2bzGjXaZ5+nwzb/Q55wcP5p57555z/3fuxzvg"
+    "OI7jOI7jOI7jOE6pkbRFUvtqx5FE0oDyYyLsuynh6wCwS1K7pGZJHZL2S+qR1FLckIsj"
+    "OagB4AjwFZgBBLQDs8AYcD9sLOkcsKNKX/fM7H2maOtAUoA+4DjRl/ET+AS0Ap3AVMr7"
+    "F4HTVfqaknSnQt24mQ1V2U+uLAogyYBeotluA34DzcAG4A/wI6OvDcCJCnUzGfuumXAP"
+    "2AS8BD4TiTAPdAMdwEbACo+uABYFMLNvZnaBaPAtRDPWGj8r/mXhFzBdoS5teRVC2s4+"
+    "DPQAN4lm/TIwCXwAkNQPXAe2AftW4GuYaCml0SRpq5l9CY2SuoHdwJkV+FmOubAQ7gG"
+    "XgK642Bk/G3CU6FQ4KakNuMr/x2c17F2ibhDolfQ9sG0H9sQxZP36Qh6EhcV1LekdsD"
+    "NHR2uVU2Y2tlAIZ7KWWW00ZoHx0BAOel3u8gkmgMOhIRRgXV51E/QB10JDGT77EAEjo"
+    "aFsAoyZ2ePQULYlMJI0lOkUeGJmo0ljmQS4kmYMBz1fUCCrwaiZPUqrKIsANypVhALke"
+    "d9eKzwDzqat/QXCnX+uUqMGZRo4b2ZvlmoUCnCX6C8uwGbgWPz8FvgYtBskyhPWm3Hg"
+    "FVFO4mAN7w8tN3io4f4vaZJ/QjXV0keV3AJuB+XXZpZ76ixT8JKeA/05xbIch8zsRd6d"
+    "Zj37syZKV8LDenSaVYCnuURRHV2SmvPutKFuf2aW+12lkQSoyz0lqwBFZpHqclPNKkC"
+    "RSdS2OE3uOI7jOI7jOI7jOI7jZOEvig3l7LMTWzoAAAAASUVORK5CYII="
+)
+_SCOPE_ICON_MASK = None
+
+
+def _scope_icon_mask():
+    global _SCOPE_ICON_MASK
+    if _SCOPE_ICON_MASK is None:
+        image = QImage()
+        image.loadFromData(
+            base64.b64decode(_SCOPE_ICON_MASK_B64),
+            "PNG",
+        )
+        _SCOPE_ICON_MASK = image
+    return _SCOPE_ICON_MASK
+
+
+def _scope_icon(color=None):
+    """Иконка прицела: альфа-маска, окрашенная цветом темы."""
+    mask = _scope_icon_mask()
+    if mask.isNull():
+        return QIcon()
+    image = mask.copy()
+    painter = QPainter(image)
+    painter.setCompositionMode(QPainter.CompositionMode_SourceIn)
+    painter.fillRect(
+        image.rect(),
+        QColor(color) if color else QColor(0, 0, 0),
+    )
+    painter.end()
+    return QIcon(QPixmap.fromImage(image))
 
 ENTRY_ROLE = Qt.UserRole + 1
 SEARCH_ROLE = Qt.UserRole + 2
@@ -272,15 +328,25 @@ class _ItemRow:
         "search_text",
         "kind",
         "icon",
+        "scope_section",
     )
 
-    def __init__(self, entry, label, tooltip, search_text, kind):
+    def __init__(
+        self,
+        entry,
+        label,
+        tooltip,
+        search_text,
+        kind,
+        scope_section="",
+    ):
         self.entry = entry
         self.label = label
         self.tooltip = tooltip
         self.search_text = search_text
         self.kind = kind
         self.icon = None
+        self.scope_section = scope_section
 
 
 def _item_label(entry):
@@ -338,17 +404,125 @@ def _search_text(entry):
     ).lower()
 
 
-def build_item_rows(entries):
-    """Собрать строки каталога в фоне, без создания Qt-объектов."""
+def build_item_rows(entries, scope_groups=()):
+    """Собрать строки каталога в фоне, без создания Qt-объектов.
+
+    Прицельные варианты оружия не попадают в список отдельными строками:
+    они ищутся через поисковую строку базового оружия и открываются в его
+    окне прицелов.
+    """
+    entries = list(entries or ())
+    by_section = {
+        str(entry.section).lower(): entry for entry in entries
+    }
+    hidden_variants = set()
+    extra_search = {}
+    for group in scope_groups or ():
+        base_key = str(group.base_section).lower()
+        extras = extra_search.setdefault(base_key, [])
+        for variant in group.variants:
+            variant_key = str(variant.section).lower()
+            hidden_variants.add(variant_key)
+            extras.append(str(variant.section))
+            extras.append(str(variant.scope_section))
+            scope_entry = by_section.get(str(variant.scope_section).lower())
+            if scope_entry is not None:
+                extras.append(str(scope_entry.name_text or ""))
+                extras.append(str(scope_entry.field("inv_name") or ""))
+
     rows = []
     for entry in sorted(entries, key=lambda item: item.section.lower()):
+        entry_key = str(entry.section).lower()
+        if entry_key in hidden_variants:
+            continue
+        search_text = _search_text(entry)
+        extras = extra_search.get(entry_key)
+        if extras:
+            search_text = (
+                search_text + " " + " ".join(extras)
+            ).lower()
         rows.append(
             _ItemRow(
                 entry=entry,
                 label=_item_label(entry),
                 tooltip=_entry_tooltip(entry),
-                search_text=_search_text(entry),
+                search_text=search_text,
                 kind=(entry.field("kind") or "").strip(),
+            )
+        )
+    return rows
+
+
+def _scope_display_entry(variant, scope_entry):
+    """Плоская проекция прицела для карточки в окне прицелов.
+
+    Секция остаётся секцией варианта оружия (по ней идут правки), а
+    название, иконка и мета берутся у секции прицела. В таблицу полей
+    попадают только изменённые относительно базового оружия поля.
+    """
+    fields = tuple(variant.fields or ())
+    if scope_entry is not None:
+        return replace(
+            scope_entry,
+            section=variant.section,
+            fields=fields,
+            name_source=None,
+            description_source=None,
+            description_text="",
+            description_key="",
+            text_sources={},
+        )
+    return ItemEntry(
+        section=variant.section,
+        fields=fields,
+        name_text=variant.scope_section,
+    )
+
+
+def build_scope_rows(variants, entries_by_section):
+    """Строки окна прицелов: иконка и имя прицела, поля варианта."""
+    rows = []
+    for variant in variants or ():
+        scope_key = str(variant.scope_section).lower()
+        scope_entry = (entries_by_section or {}).get(scope_key)
+        if scope_entry is not None:
+            scope_name = (
+                scope_entry.name_text
+                or scope_entry.field("inv_name")
+                or variant.scope_section
+            )
+            scope_id = scope_entry.section
+        else:
+            scope_name = variant.scope_section
+            scope_id = variant.scope_section
+        scope_name = str(scope_name or scope_id)
+        if scope_name.lower() == str(scope_id).lower():
+            label = "[%s]" % scope_id
+        else:
+            label = "%s\n[%s]" % (scope_name, scope_id)
+        tooltip = "Прицел: [%s]\nВариант: [%s]" % (
+            scope_id,
+            variant.section,
+        )
+        if scope_name and scope_name.lower() != str(scope_id).lower():
+            tooltip += "\n%s" % scope_name
+        entry = _scope_display_entry(variant, scope_entry)
+        search_text = " ".join(
+            [
+                str(variant.section),
+                str(variant.scope_section),
+                scope_name,
+                label,
+            ]
+        ).lower()
+        rows.append(
+            _ItemRow(
+                entry=entry,
+                label=label,
+                tooltip=tooltip,
+                search_text=search_text,
+                kind="",
+                scope_section=str(scope_id),
             )
         )
     return rows
@@ -691,6 +865,12 @@ class ItemViewerFeature:
         self._request_seq = 0
         self._catalog = None
         self._images = {}
+        self._entry_by_section = {}
+        self._scope_groups = {}
+        self._scope_field_keys = ()
+        self._variant_to_base = {}
+        self._variant_to_scope = {}
+        self._scope_windows = {}
         # Цвета ``%c[name]`` читаются в фоне вместе с каталогом.
         self._colors = {}
         # Каталог пересобирается лениво: после инвалидации system.ltx
@@ -756,60 +936,39 @@ class ItemViewerFeature:
             self._refresh_timer.setInterval(250)
             self._refresh_timer.timeout.connect(self._flush_refresh)
 
-        events = getattr(ctx, "events", None)
-        self._doc_sub = None
-        self._tab_sub = None
-        self._card_req_sub = None
-        self._project_sub = None
-        self._project_saved_sub = None
-        self._tree_sub = None
-        if events is not None:
-            self._doc_sub = events.subscribe(
-                Events.RESOLVED_DOCUMENT_CHANGED,
-                self._on_document_changed,
-            )
-            self._tab_sub = events.subscribe(
-                Events.UI_TAB_CLOSED,
-                self._on_tab_closed,
-            )
-            self._tree_sub = events.subscribe(
-                Events.TREE_READY,
-                self._on_tree_ready,
-            )
-            self._project_sub = events.subscribe(
-                Events.PROJECT_CHANGED,
-                self._on_project_changed,
-                priority=-100,
-            )
-            self._project_saved_sub = events.subscribe(
-                Events.PROJECT_SAVED,
-                self._on_project_saved,
-            )
-            register_action = getattr(
-                self.ctx.ui,
-                "register_action_handler",
-                None,
-            )
-            if callable(register_action):
-                self._card_req_sub = register_action(
-                    Events.ITEM_CARD_REQUESTED,
-                    self._on_card_requested,
-                )
-            else:
-                # Совместимость с минимальными тестовыми контекстами.
-                self._card_req_sub = events.subscribe(
-                    Events.ITEM_CARD_REQUESTED,
-                    self._on_card_requested,
-                )
+        events = ctx.events
+        self._doc_sub = events.subscribe(
+            Events.RESOLVED_DOCUMENT_CHANGED,
+            self._on_document_changed,
+        )
+        self._tab_sub = events.subscribe(
+            Events.UI_TAB_CLOSED,
+            self._on_tab_closed,
+        )
+        self._tree_sub = events.subscribe(
+            Events.TREE_READY,
+            self._on_tree_ready,
+        )
+        self._project_sub = events.subscribe(
+            Events.PROJECT_CHANGED,
+            self._on_project_changed,
+            priority=-100,
+        )
+        self._project_saved_sub = events.subscribe(
+            Events.PROJECT_SAVED,
+            self._on_project_saved,
+        )
+        self._card_req_sub = self.ctx.ui.register_action_handler(
+            Events.ITEM_CARD_REQUESTED,
+            self._on_card_requested,
+        )
+        self._tab_req_sub = self.ctx.ui.register_action_handler(
+            Events.UI_TAB_REQUESTED,
+            self._on_tab_requested,
+        )
 
     def _project_overlay(self):
-        try:
-            return self.ctx.ui.project_overlay()
-        except Exception as exc:
-            self.ctx.ui.log(
-                "Слой правок проекта недоступен: %s" % exc
-            )
-            return None
+        return self.ctx.ui.project_overlay()
 
     def _color_definitions(self):
         """Уже прочитанные цвета ``%c[name]`` без I/O в UI-потоке."""
@@ -998,22 +1157,20 @@ class ItemViewerFeature:
 
             # Строки списка — обычные Python-объекты. Это позволяет
             # UI-потоку не создавать по Qt-объекту на каждый предмет.
-            rows = build_item_rows(catalog.items)
+            rows = build_item_rows(
+                catalog.items,
+                getattr(catalog, "scope_groups", ()),
+            )
 
-            colors = {}
             try:
-                color_getter = self.ctx.services.color_definitions
-            except AttributeError:
-                color_getter = None
-            if color_getter is not None:
-                try:
-                    colors = color_getter(
-                        forest,
-                        overlay=overlay,
-                        config_dir=config_dir,
-                    ) or {}
-                except Exception as exc:
-                    log("Цвета движка недоступны: %s" % exc)
+                colors = self.ctx.services.color_definitions(
+                    forest,
+                    overlay=overlay,
+                    config_dir=config_dir,
+                ) or {}
+            except Exception as exc:
+                log("Цвета движка недоступны: %s" % exc)
+                colors = {}
 
             context = {
                 "root_path": root,
@@ -1051,6 +1208,11 @@ class ItemViewerFeature:
                 card.refresh_theme()
             except Exception:
                 log.exception("Не удалось обновить тему карточки предмета")
+        for window in list(self._scope_windows.values()):
+            try:
+                window.refresh_theme()
+            except Exception:
+                log.exception("Не удалось обновить тему окна прицелов")
 
     def _mark_catalog_stale(self, reason=""):
         """Отметить каталог устаревшим без пересборки в UI-потоке."""
@@ -1089,6 +1251,18 @@ class ItemViewerFeature:
             self.ctx.ui.close_module_window(self.WINDOW_KEY)
             self._window = None
 
+        for base_key, window in list(self._scope_windows.items()):
+            self._scope_windows.pop(base_key, None)
+            try:
+                self.ctx.ui.close_module_window(window.window_key)
+            except Exception:
+                pass
+        self._entry_by_section.clear()
+        self._scope_groups.clear()
+        self._scope_field_keys = ()
+        self._variant_to_base.clear()
+        self._variant_to_scope.clear()
+
         for tab_id in list(self._card_retains):
             card_tab_id = tab_id
             record = self._cards.get(card_tab_id)
@@ -1105,6 +1279,7 @@ class ItemViewerFeature:
             getattr(self, "_doc_sub", None),
             getattr(self, "_tab_sub", None),
             getattr(self, "_card_req_sub", None),
+            getattr(self, "_tab_req_sub", None),
             getattr(self, "_project_sub", None),
             getattr(self, "_project_saved_sub", None),
             getattr(self, "_tree_sub", None),
@@ -1117,6 +1292,7 @@ class ItemViewerFeature:
         self._doc_sub = None
         self._tab_sub = None
         self._card_req_sub = None
+        self._tab_req_sub = None
         self._tree_sub = None
 
     # -------------------------------------------------- фоновая задача
@@ -1142,6 +1318,7 @@ class ItemViewerFeature:
         self._catalog = catalog
         self._images = images or {}
         self._colors = colors or {}
+        self._install_catalog_index(catalog)
         previous_tab = self._tab_id
         self._apply_context(context)
         self._ensure_root_document(context, previous_tab)
@@ -1229,9 +1406,15 @@ class ItemViewerFeature:
                     self._tab_id,
                     section,
                 ),
+                has_scopes=self._has_weapon_scopes,
+                on_open_scopes=lambda section: self._open_weapon_scopes(
+                    self._tab_id,
+                    section,
+                ),
             )
 
         self._window.set_catalog(catalog, images, rows)
+        self._sync_all_scope_windows()
         pending = self._pending_drop_section
         if pending:
             self._pending_drop_section = ""
@@ -1246,6 +1429,195 @@ class ItemViewerFeature:
         if self._show_on_done:
             self._show_on_done = False
             self._present_window()
+
+    # -------------------------------------------------- прицелы оружия
+    def _install_catalog_index(self, catalog):
+        entries = {}
+        for entry in (getattr(catalog, "items", ()) or ()):
+            entries[str(entry.section).lower()] = entry
+        groups = {}
+        variant_to_base = {}
+        variant_to_scope = {}
+        for group in (getattr(catalog, "scope_groups", ()) or ()):
+            base = str(group.base_section or "")
+            base_key = base.lower()
+            if not base_key:
+                continue
+            groups[base_key] = group
+            for variant in group.variants:
+                variant_key = str(variant.section or "").lower()
+                if not variant_key:
+                    continue
+                variant_to_base[variant_key] = base
+                variant_to_scope[variant_key] = str(
+                    variant.scope_section or ""
+                )
+        self._entry_by_section = entries
+        self._scope_groups = groups
+        self._scope_field_keys = tuple(
+            str(key)
+            for key in (getattr(catalog, "scope_field_keys", ()) or ())
+        )
+        self._variant_to_base = variant_to_base
+        self._variant_to_scope = variant_to_scope
+
+    def _canonical_section(self, section):
+        section = str(section or "").strip()
+        if not section:
+            return ""
+        mapping = getattr(self, "_variant_to_base", {}) or {}
+        return mapping.get(section.lower(), section)
+
+    def _has_weapon_scopes(self, section):
+        return (
+            str(section or "").strip().lower() in self._scope_groups
+        )
+
+    def _scope_image_for(self, section):
+        key = str(section or "").strip().lower()
+        scope_key = self._variant_to_scope.get(key, key)
+        return self._images.get(scope_key)
+
+    def _scope_window_key(self, base_section):
+        return "%s:%s" % (
+            WEAPON_SCOPES_WINDOW_KEY,
+            str(base_section or "").strip().lower(),
+        )
+
+    def _scope_rows_for_group(self, group):
+        return build_scope_rows(
+            group.variants,
+            self._entry_by_section,
+        )
+
+    def _scope_window_callbacks(self, tab_id):
+        return {
+            "get_image": self._scope_image_for,
+            "can_edit": lambda: self._can_edit_tab(tab_id),
+            "on_field_edit": lambda section, key, value: self._apply_field(
+                tab_id,
+                section,
+                key,
+                value,
+            ),
+            "on_refresh": self.refresh,
+        }
+
+    def _open_weapon_scopes(self, tab_id, base_section):
+        base_section = self._canonical_section(base_section)
+        base_key = base_section.lower()
+        group = self._scope_groups.get(base_key)
+        if group is None:
+            return False
+        window = self._scope_windows.get(base_key)
+        if window is None:
+            from_scope_callback = lambda: self._on_scope_window_closed(
+                base_key
+            )
+            window = WeaponScopesWindow(
+                base_section=base_section,
+                theme_color=self.ctx.ui.theme_color,
+                color_defs=self._color_definitions,
+                attach_hints=self._attach_hints,
+                on_closed=from_scope_callback,
+                **self._scope_window_callbacks(tab_id),
+            )
+            self._scope_windows[base_key] = window
+        window.set_scope_rows(
+            base_section,
+            self._entry_by_section.get(base_key),
+            self._scope_rows_for_group(group),
+        )
+        spec = WindowSpec(
+            key=self._scope_window_key(base_section),
+            title="Прицелы: %s" % base_section,
+            kind="floating",
+            state_key=WEAPON_SCOPES_WINDOW_KEY,
+        )
+        if not self.ctx.ui.open_window(spec, window):
+            self._scope_windows.pop(base_key, None)
+            return False
+        return True
+
+    def _on_scope_window_closed(self, base_key):
+        self._scope_windows.pop(str(base_key or "").lower(), None)
+
+    def _sync_scope_window(self, base_key):
+        base_key = str(base_key or "").lower()
+        window = self._scope_windows.get(base_key)
+        if window is None:
+            return
+        group = self._scope_groups.get(base_key)
+        if group is None:
+            self._scope_windows.pop(base_key, None)
+            try:
+                self.ctx.ui.close_module_window(window.window_key)
+            except Exception:
+                pass
+            return
+        window.set_scope_rows(
+            group.base_section,
+            self._entry_by_section.get(base_key),
+            self._scope_rows_for_group(group),
+        )
+
+    def _sync_all_scope_windows(self):
+        for base_key in list(self._scope_windows):
+            self._sync_scope_window(base_key)
+
+    def _recompute_scope_group(self, base_key):
+        base_key = str(base_key or "").lower()
+        group = self._scope_groups.get(base_key)
+        base_entry = self._entry_by_section.get(base_key)
+        if group is None or base_entry is None:
+            return group
+        updated_variants = []
+        changed = False
+        for variant in group.variants:
+            variant_entry = self._entry_by_section.get(
+                str(variant.section).lower()
+            )
+            if variant_entry is None:
+                updated_variants.append(variant)
+                continue
+            try:
+                updated = self.ctx.items.build_weapon_scope_variant(
+                    base_entry,
+                    variant_entry,
+                    variant.scope_section,
+                    self._scope_field_keys,
+                )
+            except Exception:
+                updated = None
+            if updated is None:
+                updated_variants.append(variant)
+                continue
+            if updated != variant:
+                changed = True
+            updated_variants.append(updated)
+        if changed:
+            group = replace(group, variants=tuple(updated_variants))
+            self._scope_groups[base_key] = group
+        return group
+
+    def _refresh_scopes_for_section(self, section, entry):
+        section_key = str(section or "").strip().lower()
+        if not section_key:
+            return
+        affected = set()
+        if section_key in self._variant_to_base:
+            affected.add(self._variant_to_base[section_key].lower())
+        if section_key in self._scope_groups:
+            affected.add(section_key)
+        for base_key, group in list(self._scope_groups.items()):
+            if any(
+                str(variant.scope_section).lower() == section_key
+                for variant in group.variants
+            ):
+                affected.add(base_key)
+        for base_key in affected:
+            self._recompute_scope_group(base_key)
+            self._sync_scope_window(base_key)
 
     # -------------------------------------------------- редактирование
     def _apply_context(self, context):
@@ -1305,11 +1677,7 @@ class ItemViewerFeature:
 
         def work(_log):
             try:
-                getter = self.ctx.services.color_definitions
-            except AttributeError:
-                return {}
-            try:
-                return getter(
+                return self.ctx.services.color_definitions(
                     forest,
                     overlay=overlay,
                     config_dir=config_dir,
@@ -1407,52 +1775,27 @@ class ItemViewerFeature:
 
     def _background_available(self):
         """Есть ли штатный TaskService для фоновых пересборок."""
-        try:
-            tasks = self.ctx.tasks
-        except AttributeError:
-            return False
-        try:
-            run = tasks.run
-        except AttributeError:
-            return False
-        return run is not None
+        return self.ctx.tasks is not None
 
     def _run_task(self, work, on_done, operation_key, title):
-        """Выполнить доменную работу в фоне.
-
-        В production это ``ctx.tasks.run``. Минимальные тестовые
-        контексты без TaskService выполняют ``work`` синхронно, чтобы
-        модуль оставался тестируемым без Qt-цикла.
-        """
-        if self._background_available():
-            try:
-                self.ctx.tasks.run(
-                    work,
-                    on_done=on_done,
-                    operation_key=operation_key,
-                    title=title,
-                )
-                return True
-            except Exception as exc:
-                self.ctx.ui.log(
-                    "Предметы: не удалось запустить задачу %s: %s"
-                    % (title, exc)
-                )
-                return False
-
+        """Выполнить доменную работу в фоне через ``ctx.tasks``."""
         try:
-            result = work(lambda message: None)
+            self.ctx.tasks.run(
+                work,
+                on_done=on_done,
+                operation_key=operation_key,
+                title=title,
+            )
+            return True
         except Exception as exc:
-            on_done(None, exc)
+            self.ctx.ui.log(
+                "Предметы: не удалось запустить задачу %s: %s"
+                % (title, exc)
+            )
             return False
-        on_done(result, None)
-        return True
 
     def _path_key(self, path):
-        try:
-            return self.ctx.paths.key(path)
-        except Exception:
-            return str(Path(path)).lower()
+        return self.ctx.paths.key(path)
 
     def _known_entry(self, tab_id, section):
         """Уже показанная проекция без обращения к документу."""
@@ -1583,22 +1926,7 @@ class ItemViewerFeature:
         self._entry_refresh_tokens.pop(key, None)
 
     def _start_entry_build(self, key, token, tab_id, section):
-        try:
-            run = self.ctx.tasks.run
-        except AttributeError:
-            return False
-        forest = getattr(self.session, "forest", None) if self.session else None
-        try:
-            builder = self.ctx.items.build_item_entry
-        except AttributeError:
-            builder = None
-        try:
-            from_block = self.ctx.items.build_item_entry_from_block
-        except AttributeError:
-            from_block = None
-        if run is None or (builder is None and from_block is None):
-            return False
-
+        forest = self.session.forest if self.session else None
         overlay = self._project_overlay()
 
         def work(_log):
@@ -1615,13 +1943,6 @@ class ItemViewerFeature:
                     self._entry_blocks_text = text
                 cached = self._entry_blocks.get(key)
 
-            if from_block is None:
-                return builder(
-                    forest,
-                    text,
-                    section,
-                    overlay=overlay,
-                )
             found = (
                 cached
                 if cached is not None
@@ -1631,25 +1952,13 @@ class ItemViewerFeature:
                 return None
             with self._entry_blocks_lock:
                 self._entry_blocks[key] = (found[0], found[1])
-            try:
-                return from_block(
-                    forest,
-                    found[0],
-                    section,
-                    found[1],
-                    overlay=overlay,
-                )
-            except (AttributeError, NotImplementedError):
-                # Минимальный тестовый провайдер умеет только полный
-                # путь; production всегда имеет from_block.
-                if builder is None:
-                    return None
-                return builder(
-                    forest,
-                    text,
-                    section,
-                    overlay=overlay,
-                )
+            return self.ctx.items.build_item_entry_from_block(
+                forest,
+                found[0],
+                section,
+                found[1],
+                overlay=overlay,
+            )
 
         def done(entry, error):
             self._entry_refresh_inflight.discard(key)
@@ -1664,7 +1973,7 @@ class ItemViewerFeature:
 
         self._entry_refresh_inflight.add(key)
         try:
-            run(
+            self.ctx.tasks.run(
                 work,
                 on_done=done,
                 operation_key="items.entry:%s:%s" % (
@@ -1716,7 +2025,13 @@ class ItemViewerFeature:
 
         tab_id = str(tab_id or "")
         section = str(section or "")
-        if self._window is not None:
+        if entry is not None and section:
+            self._entry_by_section[section.lower()] = entry
+        self._refresh_scopes_for_section(section, entry)
+        if (
+            self._window is not None
+            and section.lower() not in self._variant_to_base
+        ):
             try:
                 self._window.update_section(section, entry)
             except Exception:
@@ -1838,7 +2153,10 @@ class ItemViewerFeature:
 
         requested = set()
 
-        if self._window is not None and self._tab_id:
+        if (
+            (self._window is not None or self._scope_windows)
+            and self._tab_id
+        ):
             if not full:
                 for section in sections:
                     requested.add((self._tab_id, section.lower()))
@@ -1909,6 +2227,18 @@ class ItemViewerFeature:
         self.open_card(tab_id, section)
         return True
 
+    def _on_tab_requested(self, tab_id):
+        root_tab, separator, section = str(tab_id or "").partition(
+            "#item:"
+        )
+        if not separator or not root_tab or not section:
+            return False
+        section = self._canonical_section(section)
+        if not section:
+            return False
+        self.open_card(root_tab, section)
+        return True
+
     @staticmethod
     def _card_tab_id(tab_id, section):
         return "%s#item:%s" % (
@@ -1922,7 +2252,7 @@ class ItemViewerFeature:
 
     def open_card(self, tab_id, section):
         """Открыть карточку предмета как вкладку основного окна."""
-        section = str(section or "").strip()
+        section = self._canonical_section(section)
         if not section:
             return
 
@@ -2018,6 +2348,11 @@ class ItemViewerFeature:
                 value,
             ),
             sync_fetch=not background,
+            has_scopes=self._has_weapon_scopes,
+            on_open_scopes=lambda value: self._open_weapon_scopes(
+                tab_id,
+                value,
+            ),
         )
         self._cards[card_tab_id] = (tab_id, section, card)
         self.ctx.ui.open_tab(
@@ -2037,7 +2372,9 @@ class ItemViewerFeature:
 
     def accept_item_section(self, data) -> bool:
         """Принять предметную секцию в viewer (capability dragdrop)."""
-        section = str(getattr(data, "section", "") or "").strip()
+        section = self._canonical_section(
+            str(getattr(data, "section", "") or "").strip()
+        )
         if not section:
             return False
         if not self.session.has_tree:
@@ -2247,9 +2584,7 @@ class ItemViewerFeature:
             % (tab_id, action, int(line_number)),
             title="Правка строки предмета: %s" % line_number,
         )
-        if not self._background_available():
-            return bool(started and outcome["ok"])
-        return started
+        return bool(started and outcome["ok"])
 
     def _can_edit(self):
         return bool(
@@ -2299,13 +2634,6 @@ class ItemViewerFeature:
         key = job.get("key", "")
         if not tab_id or not section or not key:
             return False
-        if job.get("kind") == "rename":
-            fn = self.ctx.documents.rename_resolved_field
-        else:
-            fn = self.ctx.documents.apply_resolved_field_edit
-        if not callable(fn):
-            return False
-
         pending = self._find_pending_field_job(job)
         if pending is not None:
             pending.update(
@@ -2371,44 +2699,43 @@ class ItemViewerFeature:
             self._finish_field_job(job, False, str(exc))
 
     def _start_field_job(self, job):
-        """Запустить фоновую правку (или синхронный fallback)."""
-        if job.get("kind") == "rename":
-            async_fn = self.ctx.documents.rename_resolved_field_async
-        else:
-            async_fn = self.ctx.documents.apply_resolved_field_edit_async
-        if callable(async_fn):
-            def done(ok, error=None):
-                self._finish_field_job(job, bool(ok), error)
+        """Запустить фоновую правку resolved-документа."""
+        def done(ok, error=None):
+            self._finish_field_job(job, bool(ok), error)
 
-            try:
-                if job.get("kind") == "rename":
-                    started = async_fn(
-                        job["tab_id"],
-                        job["section"],
-                        job.get("key", ""),
-                        job.get("new_key", ""),
-                        job.get("value", ""),
-                        on_done=done,
-                    )
-                else:
-                    started = async_fn(
-                        job["tab_id"],
-                        job["section"],
-                        job.get("key", ""),
-                        job.get("value", ""),
-                        on_done=done,
-                    )
-            except Exception as exc:
-                started = False
-                self.ctx.ui.log(
-                    "Предметы: не удалось запустить фоновую правку [%s]: %s"
-                    % (job.get("section", ""), exc)
+        try:
+            if job.get("kind") == "rename":
+                started = self.ctx.documents.rename_resolved_field_async(
+                    job["tab_id"],
+                    job["section"],
+                    job.get("key", ""),
+                    job.get("new_key", ""),
+                    job.get("value", ""),
+                    on_done=done,
                 )
-            if started:
-                return
-
-        ok = self._execute_field_job(job)
-        self._finish_field_job(job, ok)
+            else:
+                started = (
+                    self.ctx.documents.apply_resolved_field_edit_async(
+                        job["tab_id"],
+                        job["section"],
+                        job.get("key", ""),
+                        job.get("value", ""),
+                        on_done=done,
+                    )
+                )
+        except Exception as exc:
+            started = False
+            self.ctx.ui.log(
+                "Предметы: не удалось запустить фоновую правку [%s]: %s"
+                % (job.get("section", ""), exc)
+            )
+        if started or job.get("finished"):
+            return
+        self._finish_field_job(
+            job,
+            False,
+            "правка не поставлена в очередь",
+        )
 
     def _finish_field_job(self, job, ok, error=None):
         if job.get("finished"):
@@ -2448,29 +2775,6 @@ class ItemViewerFeature:
                 "Изменения применены" if ok else "Изменения не применены",
                 4000,
             )
-
-    def _execute_field_job(self, job):
-        if job.get("kind") == "rename":
-            fn = self.ctx.documents.rename_resolved_field
-            return bool(
-                fn(
-                    job["tab_id"],
-                    job["section"],
-                    job["key"],
-                    job.get("new_key", ""),
-                    job.get("value", ""),
-                )
-            )
-
-        fn = self.ctx.documents.apply_resolved_field_edit
-        return bool(
-            fn(
-                job["tab_id"],
-                job["section"],
-                job["key"],
-                job.get("value", ""),
-            )
-        )
 
     def _report_field_job_failed(self, job):
         if job.get("kind") == "rename":
@@ -2695,9 +2999,7 @@ class ItemViewerFeature:
         if not started:
             self._text_plan_inflight.discard(plan_key)
             return False
-        if not self._background_available():
-            return bool(outcome["ok"])
-        return True
+        return bool(outcome["ok"])
 
     def _item_text_edit_context(self):
         """Проект и каталог конфигов для правки текста предмета."""
@@ -2731,11 +3033,6 @@ class ItemViewerFeature:
     ):
         """Записать XML-черновик и затем, при необходимости, поля предмета."""
         writer = self.ctx.documents.write_project_text_async
-        if not callable(writer):
-            self.ctx.ui.show_error(
-                "Платформа не предоставляет запись черновиков XML."
-            )
-            return False
         return self._start_item_text_save(
             tab_id,
             section,
@@ -2779,16 +3076,13 @@ class ItemViewerFeature:
                 pass
 
             if card_tab_id:
-                setter = getattr(
-                    self.ctx.ui,
-                    "set_editor_tab_busy",
-                    None,
-                )
-                if callable(setter):
-                    try:
-                        setter(card_tab_id, bool(busy))
-                    except Exception:
-                        pass
+                try:
+                    self.ctx.ui.set_editor_tab_busy(
+                        card_tab_id,
+                        bool(busy),
+                    )
+                except Exception:
+                    pass
 
     def _item_text_job(
         self,
@@ -2838,9 +3132,6 @@ class ItemViewerFeature:
                 "Файл уже сохраняется: %s" % path.name,
                 5000,
             )
-            return False
-
-        if not callable(writer):
             return False
 
         job = self._item_text_job(
@@ -3010,19 +3301,7 @@ class ItemViewerFeature:
                     started = False
                 if started or state["called"]:
                     return
-                try:
-                    ok = bool(
-                        self.ctx.documents.apply_resolved_line_edit(
-                            job["tab_id"],
-                            "replace",
-                            line_number,
-                            new_line,
-                        )
-                    )
-                except Exception as exc:
-                    fail(str(exc))
-                    return
-                done(ok, None if ok else "правка не применена")
+                fail("строка не поставлена в очередь")
                 return
 
             try:
@@ -3043,20 +3322,7 @@ class ItemViewerFeature:
                 started = False
             if started or state["called"]:
                 return
-
-            try:
-                ok = bool(
-                    self.ctx.documents.apply_resolved_field_edit(
-                        job["tab_id"],
-                        job["section"],
-                        key,
-                        value,
-                    )
-                )
-            except Exception as exc:
-                fail(str(exc))
-                return
-            done(ok, None if ok else "правка не применена")
+            fail("поле не поставлено в очередь")
 
         process(0)
 
@@ -3101,16 +3367,11 @@ class ItemViewerFeature:
             return False
 
         line = int(getattr(source, "line", 0) or 0)
-        opener = getattr(self.ctx.ui, "open_raw_at_line", None)
-        if callable(opener) and line > 0:
-            opener(path, line)
-            return True
-
-        opener = getattr(self.ctx.ui, "open_raw", None)
-        if callable(opener):
-            opener(path)
-            return True
-        return False
+        if line > 0:
+            self.ctx.ui.open_raw_at_line(path, line)
+        else:
+            self.ctx.ui.open_raw(path)
+        return True
 
     def _go_to_line(self, tab_id, line_number):
         self.ctx.documents.open_resolved_document(tab_id, int(line_number))
@@ -3243,9 +3504,7 @@ class ItemViewerFeature:
             operation_key="items.create:%s" % str(section).lower(),
             title="Создание предмета: %s" % section,
         )
-        if not self._background_available():
-            return bool(started and outcome["ok"])
-        return started
+        return bool(started and outcome["ok"])
 
     def _register_virtual_files(self, *files):
         """Обновить VFS после создания файлов проекта.
@@ -3259,9 +3518,7 @@ class ItemViewerFeature:
             False,
         ):
             return
-        refresh = getattr(self.ctx.ui, "refresh_workspace", None)
-        if callable(refresh):
-            refresh()
+        self.ctx.ui.refresh_workspace()
         self.show()
 
 
@@ -3735,6 +3992,11 @@ class ItemCardView(QWidget):
         defer_field_refresh=False,
         on_request_entry=None,
         sync_fetch=True,
+        on_open_scopes=None,
+        has_scopes=None,
+        meta_formatter=None,
+        edit_keys=True,
+        allow_missing_edit=False,
         parent=None,
     ):
         super().__init__(parent)
@@ -3755,6 +4017,11 @@ class ItemCardView(QWidget):
         self._on_open_as_tab = on_open_as_tab
         self._on_open_document = on_open_document
         self._on_open_text_source = on_open_text_source
+        self._on_open_scopes = on_open_scopes
+        self._has_scopes = has_scopes
+        self._meta_formatter = meta_formatter
+        self._edit_keys = bool(edit_keys)
+        self._allow_missing_edit = bool(allow_missing_edit)
         self._theme_color = theme_color or (
             lambda name, fallback=None: fallback
         )
@@ -3812,6 +4079,15 @@ class ItemCardView(QWidget):
             )
         title_box.addWidget(self.source_label)
         top.addLayout(title_box, 1)
+
+        self.scopes_btn = QToolButton()
+        self.scopes_btn.setToolTip("Прицелы оружия")
+        self.scopes_btn.setAutoRaise(True)
+        self.scopes_btn.setIconSize(QSize(24, 24))
+        self.scopes_btn.setIcon(_scope_icon(self._palette("text")))
+        self.scopes_btn.clicked.connect(self._open_scopes)
+        self.scopes_btn.setVisible(False)
+        top.addWidget(self.scopes_btn)
 
         self.open_tab_btn = QToolButton()
         self.open_tab_btn.setText("⧉")
@@ -4001,7 +4277,11 @@ class ItemCardView(QWidget):
         layout.addWidget(self.empty_label)
 
     def _init_shortcuts(self):
-        if self._on_save is not None:
+        # Preview-карточка живёт внутри ItemViewerWindow, у которого уже
+        # есть Ctrl+S. Дублирующий shortcut означал бы два запроса
+        # сохранения на одно нажатие. Самостоятельная вкладка карточки
+        # по-прежнему получает свой shortcut.
+        if self._on_save is not None and not self._preview:
             QShortcut(
                 QKeySequence("Ctrl+S"),
                 self,
@@ -4047,6 +4327,7 @@ class ItemCardView(QWidget):
     def refresh_theme(self):
         border = self._palette("border")
         accent = self._palette("accent")
+        self.scopes_btn.setIcon(_scope_icon(self._palette("text")))
         self.name_label.set_theme_colors(border, accent)
         self.description_label.set_theme_colors(border, accent)
         self.details_splitter.setStyleSheet(
@@ -4152,6 +4433,7 @@ class ItemCardView(QWidget):
         self.icon_label.setPixmap(self._detail_pixmap(image))
 
         self.section_label.setText("[%s]" % entry.section)
+        self._update_scopes_button(entry.section)
 
         name_source = getattr(entry, "name_source", None)
         description_source = getattr(entry, "description_source", None)
@@ -4216,27 +4498,32 @@ class ItemCardView(QWidget):
         finally:
             self._populating_text = False
 
-        kind = entry.field("kind") or "—"
-        texture = entry.field("icons_texture") or entry.icon_texture
-        texture_path = (
-            str(entry.icon_path) if entry.icon_path is not None else "не найдена"
-        )
-        meta = (
-            "kind: %s\n"
-            "Сетка: x=%d, y=%d; %d×%d (%.0f×%.0f px)\n"
-            "Текстура: %s\n%s"
-            % (
-                kind,
-                entry.icon_x,
-                entry.icon_y,
-                entry.icon_width,
-                entry.icon_height,
-                entry.icon_width * GRID_SIZE,
-                entry.icon_height * GRID_SIZE,
-                texture,
-                texture_path,
+        if callable(self._meta_formatter):
+            meta = str(self._meta_formatter(entry) or "")
+        else:
+            kind = entry.field("kind") or "—"
+            texture = entry.field("icons_texture") or entry.icon_texture
+            texture_path = (
+                str(entry.icon_path)
+                if entry.icon_path is not None
+                else "не найдена"
             )
-        )
+            meta = (
+                "kind: %s\n"
+                "Сетка: x=%d, y=%d; %d×%d (%.0f×%.0f px)\n"
+                "Текстура: %s\n%s"
+                % (
+                    kind,
+                    entry.icon_x,
+                    entry.icon_y,
+                    entry.icon_width,
+                    entry.icon_height,
+                    entry.icon_width * GRID_SIZE,
+                    entry.icon_height * GRID_SIZE,
+                    texture,
+                    texture_path,
+                )
+            )
         self.meta_label.setText(meta)
 
         fields_changed = (
@@ -4259,11 +4546,16 @@ class ItemCardView(QWidget):
 
                 # Право на правку проверяет сама таблица в момент вызова:
                 # проект мог появиться уже после отрисовки карточки.
-                can_edit_field = field.line_number > 0
+                can_edit_field = (
+                    field.line_number > 0 or self._allow_missing_edit
+                )
                 any_editable = any_editable or can_edit_field
-                for column, table_item in ((0, key_item), (1, value_item)):
+                for column, table_item, editable in (
+                    (0, key_item, can_edit_field and self._edit_keys),
+                    (1, value_item, can_edit_field),
+                ):
                     flags = table_item.flags()
-                    if can_edit_field:
+                    if editable:
                         flags |= Qt.ItemIsEditable
                     else:
                         flags &= ~Qt.ItemIsEditable
@@ -4375,6 +4667,7 @@ class ItemCardView(QWidget):
             self.save_btn,
             self.open_doc_btn,
             self.open_tab_btn,
+            self.scopes_btn,
         )
         for widget in widgets:
             if widget is None:
@@ -4456,6 +4749,7 @@ class ItemCardView(QWidget):
     def _clear_details(self):
         self._populating_text = True
         try:
+            self.scopes_btn.setVisible(False)
             self.icon_label.clear()
             self.section_label.setText("—")
             self.name_label.clear()
@@ -4489,7 +4783,7 @@ class ItemCardView(QWidget):
             return
 
         field = self._entry.fields[row]
-        if field.line_number <= 0:
+        if field.line_number <= 0 and not self._allow_missing_edit:
             return
 
         key_item = self.fields_table.item(row, 0)
@@ -4705,6 +4999,24 @@ class ItemCardView(QWidget):
     def redo(self):
         self._redo()
 
+    def _update_scopes_button(self, section):
+        visible = False
+        if self._on_open_scopes is not None and self._has_scopes is not None:
+            try:
+                visible = bool(self._has_scopes(section))
+            except Exception:
+                visible = False
+        self.scopes_btn.setVisible(visible)
+
+    def _open_scopes(self):
+        if self._on_open_scopes is None:
+            return
+        section = (
+            self._entry.section if self._entry is not None else self._section
+        )
+        if section:
+            self._on_open_scopes(section)
+
     def _open_as_tab(self):
         if self._on_open_as_tab is not None:
             self._on_open_as_tab(self._section)
@@ -4766,6 +5078,8 @@ class ItemViewerWindow(QDialog):
         defer_field_refresh=False,
         defer_entry_refresh=False,
         on_request_entry=None,
+        has_scopes=None,
+        on_open_scopes=None,
         parent=None,
     ):
         super().__init__(parent)
@@ -4797,8 +5111,11 @@ class ItemViewerWindow(QDialog):
         self._defer_field_refresh = bool(defer_field_refresh)
         self._defer_entry_refresh = bool(defer_entry_refresh)
         self._on_request_entry = on_request_entry
+        self._has_scopes = has_scopes
+        self._on_open_scopes = on_open_scopes
 
         self._catalog = None
+        self._variant_to_base = {}
         self._images = {}
         self._updating = False
         self._populating_fields = False
@@ -4933,6 +5250,8 @@ class ItemViewerWindow(QDialog):
             defer_field_refresh=self._defer_field_refresh,
             on_request_entry=self._request_entry_for_section,
             sync_fetch=not self._defer_entry_refresh,
+            has_scopes=self._has_scopes,
+            on_open_scopes=self._on_open_scopes,
         )
         splitter.addWidget(self.card)
 
@@ -4980,8 +5299,19 @@ class ItemViewerWindow(QDialog):
         """
         self._catalog = catalog
         self._images = images or {}
+        self._variant_to_base = {}
+        for group in (
+            getattr(catalog, "scope_groups", ()) or ()
+        ):
+            for variant in group.variants:
+                self._variant_to_base[str(variant.section).lower()] = (
+                    group.base_section
+                )
         if rows is None:
-            rows = build_item_rows(catalog.items)
+            rows = build_item_rows(
+                catalog.items,
+                getattr(catalog, "scope_groups", ()),
+            )
 
         source = (
             catalog.source_path.name
@@ -5134,6 +5464,10 @@ class ItemViewerWindow(QDialog):
 
     def select_section(self, section) -> bool:
         """Выбрать предмет в каталоге по имени секции."""
+        section = self._variant_to_base.get(
+            str(section or "").strip().lower(),
+            section,
+        )
         row_index = self.model.index_of(section)
         if row_index < 0:
             return False
@@ -5154,6 +5488,8 @@ class ItemViewerWindow(QDialog):
 
     def update_section(self, section, entry):
         """Обновить одну строку каталога после изменения документа."""
+        if str(section or "").lower() in self._variant_to_base:
+            return
         if entry is None:
             self._remove_section(section)
             return
@@ -5339,6 +5675,332 @@ class ItemViewerWindow(QDialog):
         self.model.clear_icons()
         self.card.refresh_theme()
         self._update_refresh_style()
+        self.update()
+
+    def _palette(self, name, fallback=None):
+        try:
+            value = self._theme_color(name)
+        except Exception:
+            value = None
+        return value or fallback or ""
+
+
+class WeaponScopesWindow(QDialog):
+    """Окно прицелов одного оружия: галерея прицелов и их настройки."""
+
+    def __init__(
+        self,
+        base_section="",
+        theme_color=None,
+        color_defs=None,
+        attach_hints=None,
+        get_image=None,
+        can_edit=None,
+        on_field_edit=None,
+        on_refresh=None,
+        on_closed=None,
+        parent=None,
+    ):
+        super().__init__(parent)
+
+        self.base_section = str(base_section or "")
+        self.window_key = "%s:%s" % (
+            WEAPON_SCOPES_WINDOW_KEY,
+            self.base_section.lower(),
+        )
+        self._theme_color = theme_color or (
+            lambda name, fallback=None: fallback
+        )
+        self._color_defs = color_defs if color_defs is not None else {}
+        self._attach_hints = attach_hints
+        self._get_image = get_image
+        self._can_edit = can_edit or (lambda: False)
+        self._on_field_edit = on_field_edit
+        self._on_refresh = on_refresh
+        self._on_closed = on_closed
+        self._base_entry = None
+        self._rows = []
+        self._row_by_variant = {}
+        self._current_entry = None
+        self._updating = False
+        self._filter_timer = QTimer(self)
+        self._filter_timer.setSingleShot(True)
+        self._filter_timer.setInterval(DEFAULT_SEARCH_DELAY_MS)
+        self._filter_timer.timeout.connect(self._apply_filter_now)
+        self._placeholder = _placeholder_pixmap(
+            self._palette("text_muted")
+        )
+
+        self.setWindowTitle("Прицелы: %s" % self.base_section)
+        self.resize(1180, 760)
+
+        layout = QVBoxLayout(self)
+        self.info_label = QLabel("Загрузка прицелов…")
+        self.info_label.setWordWrap(True)
+        self.info_label.setProperty("role", "muted")
+        layout.addWidget(self.info_label)
+
+        filter_row = QHBoxLayout()
+        filter_row.addWidget(QLabel("Фильтр:"))
+        self.filter_edit = QLineEdit()
+        self.filter_edit.setPlaceholderText(
+            "название прицела, секция прицела, секция варианта…"
+        )
+        self.filter_edit.setClearButtonEnabled(True)
+        self.filter_edit.textChanged.connect(self._schedule_filter)
+        filter_row.addWidget(self.filter_edit, 1)
+        layout.addLayout(filter_row)
+
+        splitter = QSplitter(Qt.Horizontal)
+        self.model = ItemListModel(self)
+        self.model.set_icon_provider(self._gallery_icon)
+        self.proxy = ItemFilterProxy(self)
+        self.proxy.setSourceModel(self.model)
+
+        self.list_view = QListView()
+        self.list_view.setModel(self.proxy)
+        self.list_view.setViewMode(QListView.IconMode)
+        self.list_view.setResizeMode(QListView.Adjust)
+        self.list_view.setMovement(QListView.Static)
+        self.list_view.setIconSize(
+            QSize(GALLERY_ICON_SIZE, GALLERY_ICON_SIZE)
+        )
+        self.list_view.setGridSize(QSize(128, 146))
+        self.list_view.setWordWrap(True)
+        self.list_view.setUniformItemSizes(True)
+        self.list_view.setSpacing(4)
+        self.list_view.setSelectionMode(
+            QAbstractItemView.SingleSelection
+        )
+        self.list_view.selectionModel().currentChanged.connect(
+            self._on_current_changed
+        )
+        splitter.addWidget(self.list_view)
+
+        self.card = ItemCardView(
+            get_entry=self._live_entry,
+            get_image=self._card_image,
+            can_edit=self._can_edit,
+            on_field_edit=self._on_scope_field_edit,
+            theme_color=self._theme_color,
+            color_defs=self._color_defs,
+            attach_hints=self._attach_hints,
+            preview=True,
+            defer_field_refresh=True,
+            meta_formatter=self._scope_meta,
+            edit_keys=False,
+            allow_missing_edit=True,
+        )
+        splitter.addWidget(self.card)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([420, 720])
+        layout.addWidget(splitter, 1)
+
+        buttons = QHBoxLayout()
+        self.refresh_btn = QPushButton("Обновить")
+        self.refresh_btn.setToolTip("Обновить каталог")
+        self.refresh_btn.clicked.connect(self._refresh)
+        buttons.addWidget(self.refresh_btn)
+        buttons.addStretch(1)
+        close_btn = QPushButton("Закрыть")
+        close_btn.clicked.connect(self.close)
+        buttons.addWidget(close_btn)
+        layout.addLayout(buttons)
+
+    # -------------------------------------------------- наполнение
+    def set_scope_rows(self, base_section, base_entry, rows):
+        self.base_section = str(base_section or self.base_section)
+        self.window_key = "%s:%s" % (
+            WEAPON_SCOPES_WINDOW_KEY,
+            self.base_section.lower(),
+        )
+        self.setWindowTitle("Прицелы: %s" % self.base_section)
+        self._base_entry = base_entry
+        self._rows = list(rows or ())
+        self._row_by_variant = {
+            str(row.entry.section).lower(): row
+            for row in self._rows
+        }
+
+        base_name = (
+            getattr(base_entry, "name_text", "")
+            if base_entry is not None
+            else ""
+        )
+        if not base_name and base_entry is not None:
+            base_name = base_entry.field("inv_name") or ""
+        info = "Оружие: [%s] • прицелов: %d" % (
+            self.base_section,
+            len(self._rows),
+        )
+        if base_name and str(base_name).lower() != self.base_section.lower():
+            info += "\n%s" % base_name
+        self.info_label.setText(info)
+
+        previous = (
+            self._current_entry.section
+            if self._current_entry is not None
+            else ""
+        )
+        self._filter_timer.stop()
+        self._updating = True
+        self.list_view.setUpdatesEnabled(False)
+        try:
+            self.model.set_rows(self._rows)
+            self.proxy.set_filters(self.filter_edit.text(), None)
+            row = self._restore_or_first(previous)
+            self._current_entry = row.entry if row is not None else None
+        finally:
+            self.list_view.setUpdatesEnabled(True)
+            self._updating = False
+        self._apply_current_card()
+
+    def _live_entry(self):
+        return self._current_entry
+
+    def _card_image(self, section):
+        if self._get_image is None:
+            return None
+        try:
+            return self._get_image(section)
+        except Exception:
+            return None
+
+    def _gallery_icon(self, section):
+        image = self._card_image(section)
+        return QIcon(self._gallery_pixmap(image))
+
+    def _gallery_pixmap(self, image):
+        if image is None or image.isNull():
+            return self._placeholder
+        pixmap = QPixmap.fromImage(image)
+        if (
+            pixmap.width() > GALLERY_ICON_SIZE
+            or pixmap.height() > GALLERY_ICON_SIZE
+        ):
+            pixmap = pixmap.scaled(
+                GALLERY_ICON_SIZE,
+                GALLERY_ICON_SIZE,
+                Qt.KeepAspectRatio,
+                Qt.SmoothTransformation,
+            )
+        return pixmap
+
+    def _scope_meta(self, entry):
+        row = self._row_by_variant.get(
+            str(entry.section).lower()
+        )
+        scope_section = (
+            row.scope_section if row is not None else entry.section
+        )
+        text = "Прицел: [%s]\nВариант: [%s]" % (
+            scope_section,
+            entry.section,
+        )
+        if self.base_section:
+            text += "\nБазовое оружие: [%s]" % self.base_section
+        return text
+
+    # -------------------------------------------------- выбор и фильтр
+    def _row_from_index(self, index):
+        if index is None or not index.isValid():
+            return None
+        source = self.proxy.mapToSource(index)
+        return self.model.row_at(source.row())
+
+    def _restore_or_first(self, previous=""):
+        index = None
+        if previous:
+            row_index = self.model.index_of(previous)
+            if row_index >= 0:
+                candidate = self.proxy.mapFromSource(
+                    self.model.index(row_index, 0)
+                )
+                if candidate.isValid():
+                    index = candidate
+        if index is None and self.proxy.rowCount() > 0:
+            index = self.proxy.index(0, 0)
+        if index is not None and index.isValid():
+            self.list_view.setCurrentIndex(index)
+        else:
+            self._current_entry = None
+            self.card.set_section(None, None)
+        return self._row_from_index(index)
+
+    def _apply_current_card(self):
+        if self._current_entry is None:
+            self.card.set_section(None, None)
+        else:
+            self.card.set_section(
+                self._current_entry.section,
+                self._current_entry,
+            )
+
+    def _on_current_changed(self, current, _previous):
+        if self._updating:
+            return
+        row = self._row_from_index(current)
+        if row is None:
+            self._current_entry = None
+            self.card.set_section(None, None)
+            return
+        if row.entry is self._current_entry:
+            return
+        self._current_entry = row.entry
+        self.card.set_section(row.entry.section, row.entry)
+
+    def _schedule_filter(self, _text):
+        self._filter_timer.start()
+
+    def _apply_filter_now(self):
+        previous = (
+            self._current_entry.section
+            if self._current_entry is not None
+            else ""
+        )
+        self._updating = True
+        self.list_view.setUpdatesEnabled(False)
+        try:
+            self.proxy.set_filters(self.filter_edit.text(), None)
+            row = self._restore_or_first(previous)
+            self._current_entry = row.entry if row is not None else None
+        finally:
+            self.list_view.setUpdatesEnabled(True)
+            self._updating = False
+        self._apply_current_card()
+
+    def _on_scope_field_edit(self, section, key, value):
+        if self._on_field_edit is None:
+            return False
+        try:
+            return bool(self._on_field_edit(section, key, value))
+        except Exception:
+            return False
+
+    def _refresh(self):
+        if self._on_refresh is not None:
+            self._on_refresh()
+
+    # -------------------------------------------------- события
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._current_entry is not None:
+            self.card.refresh(self._current_entry)
+        else:
+            self.card.refresh()
+
+    def closeEvent(self, event):
+        super().closeEvent(event)
+        if event.isAccepted() and callable(self._on_closed):
+            self._on_closed()
+
+    def refresh_theme(self):
+        self._placeholder = _placeholder_pixmap(
+            self._palette("text_muted")
+        )
+        self.model.clear_icons()
+        self.card.refresh_theme()
         self.update()
 
     def _palette(self, name, fallback=None):

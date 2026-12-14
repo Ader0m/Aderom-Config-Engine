@@ -91,14 +91,15 @@ class _Tasks:
 
 
 class _Ctx:
-    def __init__(self, events, ui):
+    def __init__(self, events, ui, tasks=None):
         self.events = events
         self.ui = ui
         self.services = _Services()
         self.documents = ui
         self.items = ItemCatalogApiAdapter(self.services, ui)
         self.projects = ui
-        self.tasks = _Tasks()
+        self.tasks = tasks or _Tasks()
+        self.paths = ui.paths
 
 
 class ResolvedItemFlowTest(unittest.TestCase):
@@ -108,6 +109,7 @@ class ResolvedItemFlowTest(unittest.TestCase):
         root = Path(self._tmp.name)
         self.events = EventBus()
         self.commands = SimpleNamespace(register=lambda *a, **k: None)
+        self.tasks = _Tasks()
         paths = SimpleNamespace(
             projects_dir=root / "projects",
             app_dir=root,
@@ -115,7 +117,7 @@ class ResolvedItemFlowTest(unittest.TestCase):
         self.api = PlatformApi(
             self.events,
             self.commands,
-            None,
+            self.tasks,
             _Services(),
             paths,
             items=_Services(),
@@ -138,7 +140,7 @@ class ResolvedItemFlowTest(unittest.TestCase):
         self.document = self.api.resolved_document(self.tab_id)
 
         self.feature = ItemViewerFeature(
-            _Ctx(self.events, self.api),
+            _Ctx(self.events, self.api, self.tasks),
             session=None,
         )
         self.feature._tab_id = self.tab_id

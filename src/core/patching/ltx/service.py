@@ -119,10 +119,7 @@ class LtxPatchService:
         наследования и операций со списками, которые resolver-проверка
         объединённого плана не покрывает.
         """
-        if verify_resolver and self.services is not None and hasattr(
-            self.services,
-            "generate_patch",
-        ):
+        if verify_resolver and self.services is not None:
             return self.services.generate_patch(plan)
 
         generated = DltxGenerator().generate(plan)

@@ -3,6 +3,7 @@
 
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 from tests.support import SRC  # noqa: F401
 
@@ -31,6 +32,18 @@ class _Ui:
 
     def notify_file_open_failed(self, path, reason="", request_id=None):
         self.failed.append((Path(path), reason, request_id))
+
+    def project_overlay(self):
+        return None
+
+    def current_file_request_id(self):
+        return 0
+
+    def request_tab(self, tab_id):
+        return False
+
+    def open_resolved_document(self, tab_id, line_number=None):
+        return True
 
     def open_xml_resolved_tab(self, *args, **kwargs):
         self.opened.append((args, kwargs))
@@ -66,6 +79,9 @@ class _Ctx:
         self.documents = self.ui
         self.items = self.ui
         self.projects = self.ui
+        self.paths = SimpleNamespace(
+            key=lambda value: str(Path(value)).lower(),
+        )
 
 
 class _Result:

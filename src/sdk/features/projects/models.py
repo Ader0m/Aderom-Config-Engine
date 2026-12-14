@@ -73,7 +73,7 @@ class ProjectSetting:
         )
 
     Платформа хранит выбранные значения в ``project.json`` и отдаёт их
-    модулю через ``ctx.ui.project_setting(key)``.
+    модулю через ``ctx.projects.project_setting(key)``.
     """
 
     key: str

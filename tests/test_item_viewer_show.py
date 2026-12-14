@@ -115,6 +115,23 @@ class _Ui:
     def item_entry(self, tab_id, section):
         return None
 
+    def build_item_entry(self, forest, text, section, log=None, overlay=None):
+        return None
+
+    def build_item_entry_from_block(
+        self,
+        forest,
+        block_text,
+        section,
+        offset=0,
+        log=None,
+        overlay=None,
+    ):
+        return None
+
+    def color_definitions(self, forest, overlay=None, config_dir=None):
+        return {}
+
     def open_tab(self, spec, widget):
         pass
 
@@ -141,6 +158,12 @@ class _Ui:
 
     def is_project_active(self):
         return self.active
+
+    def project_overlay(self):
+        return None
+
+    def register_action_handler(self, action, handler, priority=0):
+        return _Sub()
 
 
 class _Tasks:
@@ -195,11 +218,14 @@ class _Ctx:
     def __init__(self):
         self.ui = _Ui()
         self.tasks = _Tasks()
-        self.events = None
+        self.events = _Events()
         self.services = self.ui
         self.documents = self.ui
         self.items = self.ui
         self.projects = self.ui
+        self.paths = SimpleNamespace(
+            key=lambda value: str(Path(value)).lower(),
+        )
 
 
 class ItemViewerShowTest(unittest.TestCase):

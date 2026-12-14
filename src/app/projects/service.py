@@ -2084,7 +2084,7 @@ class ProjectService:
             or self.dirty_asset_drafts()
         )
 
-    def status_text(self) -> str:
+    def status_text(self, pending_resolved=()) -> str:
         state = self.session.state()
         if state is None:
             return "Проект: не создан"
@@ -2093,10 +2093,25 @@ class ProjectService:
             + len(self.changed_resolved_drafts())
             + len(self.changed_asset_drafts())
         )
+        dirty_resolved = self.dirty_resolved_drafts()
+        dirty_resolved_keys = {
+            self.resolved_key(draft.tab_id, draft.root_path)
+            for draft in dirty_resolved
+        }
+        # Правка resolved-документа применяется в фоне: до фиксации в
+        # черновике она уже является несохранённым изменением. Тот же
+        # документ не считаем дважды, если он уже dirty.
+        pending_keys = {
+            str(tab_id or "").strip()
+            for tab_id in (pending_resolved or ())
+        }
+        pending_keys.discard("")
+        pending_only = len(pending_keys - dirty_resolved_keys)
         dirty = (
             len(self.dirty_drafts())
-            + len(self.dirty_resolved_drafts())
+            + len(dirty_resolved)
             + len(self.dirty_asset_drafts())
+            + pending_only
         )
         mode = normalize_save_mode(state.save_mode or "root")
         xml_mode = str(state.xml_patch_mode or "xml")

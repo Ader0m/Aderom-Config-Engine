@@ -17,6 +17,10 @@ class PlainTextAdapter(BaseAdapter):
         self._revision = 0
         self._changed_cb = None
         self._cursor_cb = None
+        self._changed_slot = None
+        self._cursor_slot = None
+        self._scroll_slot = None
+        self._destroyed_slot = None
 
     def widget(self):
         return self._widget
@@ -143,16 +147,50 @@ class PlainTextAdapter(BaseAdapter):
             self._revision += 1
             callback()
 
+        self._changed_slot = _on_changed
         self._widget.textChanged.connect(_on_changed)
 
     def connect_cursor_moved(self, callback):
         self._cursor_cb = callback
+        self._cursor_slot = callback
         self._widget.cursorPositionChanged.connect(callback)
 
     def connect_scrolled(self, callback):
-        scrollbar = getattr(self._widget, "verticalScrollBar", None)
-        if callable(scrollbar):
-            scrollbar().valueChanged.connect(callback)
+        if self._is_line_edit():
+            return
+        self._scroll_slot = callback
+        self._widget.verticalScrollBar().valueChanged.connect(callback)
 
     def connect_destroyed(self, callback):
+        self._destroyed_slot = callback
         self._widget.destroyed.connect(callback)
+
+    def disconnect(self):
+        widget = self._widget
+        if widget is not None:
+            connections = (
+                (widget.textChanged, self._changed_slot),
+                (widget.cursorPositionChanged, self._cursor_slot),
+                (widget.destroyed, self._destroyed_slot),
+            )
+            for signal, slot in connections:
+                if slot is None:
+                    continue
+                try:
+                    signal.disconnect(slot)
+                except (RuntimeError, TypeError):
+                    pass
+            if self._scroll_slot is not None and not self._is_line_edit():
+                try:
+                    widget.verticalScrollBar().valueChanged.disconnect(
+                        self._scroll_slot
+                    )
+                except (RuntimeError, TypeError):
+                    pass
+        self._widget = None
+        self._changed_cb = None
+        self._cursor_cb = None
+        self._changed_slot = None
+        self._cursor_slot = None
+        self._scroll_slot = None
+        self._destroyed_slot = None

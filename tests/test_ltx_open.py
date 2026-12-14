@@ -4,6 +4,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 from tests.support import SRC  # noqa: F401
 
@@ -51,6 +52,21 @@ class _Ui:
         self.tab_id = tab_id
         self.tab_ids.append(tab_id)
 
+    def project_overlay(self):
+        return None
+
+    def current_file_request_id(self):
+        return 0
+
+    def request_tab(self, tab_id):
+        return False
+
+    def open_resolved_document(self, tab_id, line_number=None):
+        return True
+
+    def notify_file_open_failed(self, path, reason="", request_id=None):
+        pass
+
     def set_status(self, *_args, **_kwargs):
         pass
 
@@ -89,11 +105,28 @@ class _Documents:
         return ""
 
 
+class _Tasks:
+    def run(self, work, on_done=None, on_log=None, **kwargs):
+        try:
+            result = work(lambda _message: None)
+        except Exception as exc:
+            if on_done is not None:
+                on_done(None, exc)
+            return None
+        if on_done is not None:
+            on_done(result, None)
+        return None
+
+
 class _Ctx:
     def __init__(self, path):
         self.ui = _Ui()
         self.documents = _Documents()
         self.services = _Services(path)
+        self.tasks = _Tasks()
+        self.paths = SimpleNamespace(
+            key=lambda value: str(Path(value)).lower(),
+        )
 
 
 class LtxRawOpenTest(unittest.TestCase):

@@ -84,6 +84,14 @@
     },
     {
       "module": "src/modules/item_browser/item_viewer.py",
+      "class": "WeaponScopesWindow",
+      "owner": "item_browser",
+      "kind": "floating",
+      "spec_key": "item_browser.weapon_scopes",
+      "state_key": "item_browser.weapon_scopes"
+    },
+    {
+      "module": "src/modules/item_browser/item_viewer.py",
       "class": "CreateItemDialog",
       "owner": "item_browser",
       "kind": "dialog",

@@ -18,6 +18,7 @@ from app.patching.models import (
     PreviewStaleError,
     ProjectPatchPreview,
 )
+from app.settings import AppSettings
 from app.patching.preview import apply_roundtrip_reports
 from app.projects import Project
 from core.patching.models import (
@@ -105,6 +106,7 @@ class _Controller(ProjectControllerMixin):
         self.workspace = SimpleNamespace(snapshot_id="SNAP")
         self._forest = forest
         self.asset_types = _AssetTypes()
+        self.app_settings = AppSettings()
         self._patch_write_running = False
         self._patch_preview_stale = False
         self._patch_preview_token = "TOKEN"
@@ -315,6 +317,45 @@ class PatchWriteAsyncTest(unittest.TestCase):
                 cache_id="SNAP-REBUILT",
             )
             self.assertEqual(provider(), "SNAP-REBUILT")
+
+    def test_risky_preview_without_confirmation_is_blocked(self):
+        with tempfile.TemporaryDirectory() as d:
+            project, _forest, services, controller = self._controller(d)
+            services.patch.patch_commit.risk_keys.return_value = ("danger",)
+            controller._patch_preview_dialog = SimpleNamespace(
+                confirmed_risks=lambda: (),
+            )
+
+            with patch(
+                "ui.controllers.project_controller.patch_write_enabled",
+                return_value=True,
+            ):
+                started = controller.write_preview(_preview(project))
+
+            self.assertFalse(started)
+            self.assertTrue(controller.errors)
+            self.assertIn("не подтверждены", controller.errors[-1])
+
+    def test_risky_preview_is_confirmed_by_preview_window(self):
+        with tempfile.TemporaryDirectory() as d:
+            project, _forest, services, controller = self._controller(d)
+            services.patch.patch_commit.risk_keys.return_value = ("danger",)
+            controller._patch_preview_dialog = SimpleNamespace(
+                confirmed_risks=lambda: ("danger",),
+            )
+
+            with patch(
+                "ui.controllers.project_controller.patch_write_enabled",
+                return_value=True,
+            ), patch(
+                "ui.controllers.project_controller."
+                "QFileDialog.getExistingDirectory",
+                return_value=d,
+            ):
+                started = controller.write_preview(_preview(project))
+
+            self.assertTrue(started)
+            self.assertEqual(len(controller.tasks.calls), 1)
 
     def test_second_write_is_rejected_while_running(self):
         with tempfile.TemporaryDirectory() as d:

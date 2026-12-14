@@ -56,7 +56,13 @@ _META_NON_EMPTY_FIELDS = ("id", "name")
 
 
 def write_json_atomic(target, data) -> None:
-    """Записать JSON через временный файл и ``os.replace``."""
+    """Записать JSON через временный файл и ``os.replace``.
+
+    ``json.dump`` пишет потоком: одна огромная строка ``json.dumps`` на
+    60 МБ держит GIL C-энкодера и не даёт UI-потоку выполнять heartbeat
+    (watchdog показывает блокировку в ``app.exec_``). Формат байтов JSON
+    не меняется.
+    """
     target = Path(target)
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(
@@ -64,10 +70,8 @@ def write_json_atomic(target, data) -> None:
         + ".tmp.%d.%d" % (os.getpid(), threading.get_ident())
     )
     try:
-        tmp.write_text(
-            json.dumps(data, ensure_ascii=False),
-            encoding="utf-8",
-        )
+        with tmp.open("w", encoding="utf-8", newline="") as handle:
+            json.dump(data, handle, ensure_ascii=False)
         os.replace(str(tmp), str(target))
     except Exception:
         try:

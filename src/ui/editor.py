@@ -385,18 +385,63 @@ def _mark_modified_lines(tracker, editor, loading, position, mod_type,
 
 
 class _LexerScheduler(QObject):
-    """Откладывает покраску файла и обновляет статус прогресса."""
+    """Откладывает покраску файла и обновляет статус прогресса.
+
+    ``operation`` — необязательный обработчик платформы: получает
+    состояния покраски, чтобы показать её в диагностике и центре
+    операций. Он не владеет лексером и не трогает виджеты.
+    """
 
     status = pyqtSignal(str)
 
-    def __init__(self, editor, set_lexer, parent=None):
+    def __init__(self, editor, set_lexer, parent=None, operation=None):
         super().__init__(parent)
         self._editor = editor
         self._set_lexer = set_lexer
+        self._operation = operation
         self._path = None
         self._generation = 0
         self._last_percent = -1
         self._max_percent = -1
+        self._active = False
+
+    def _report(self, state, **payload):
+        callback = self._operation
+        if callback is None:
+            return
+        path = payload.pop("path", None) or self._path
+        if not path:
+            return
+        try:
+            callback(str(state), str(path), **payload)
+        except Exception:
+            # Диагностика не должна ломать покраску.
+            pass
+
+    def _total_lines(self):
+        """Число строк файла для прогресса операции."""
+        lines = getattr(self._editor, "lines", None)
+        if not callable(lines):
+            return 0
+        try:
+            return max(0, int(lines()))
+        except (TypeError, ValueError):
+            return 0
+
+    def _line_at(self, position):
+        """Номер строки (1-based) для байтовой позиции."""
+        try:
+            line = int(
+                self._editor.SendScintilla(
+                    QsciScintilla.SCI_LINEFROMPOSITION,
+                    max(0, int(position)),
+                )
+            )
+        except (TypeError, ValueError):
+            return 0
+        total = self._total_lines()
+        line = max(1, line + 1)
+        return min(line, total) if total else line
 
     def schedule(self, path):
         self._generation += 1
@@ -415,6 +460,9 @@ class _LexerScheduler(QObject):
         self._path = None
         self._last_percent = -1
         self._max_percent = -1
+        if self._active:
+            self._active = False
+            self._report("cancelled")
         self._set_lexer(None)
 
     def _apply(self, generation):
@@ -429,6 +477,7 @@ class _LexerScheduler(QObject):
             lexer = create_lexer(path)
         except Exception as exc:
             self.status.emit("Покраска: %s — ошибка: %s" % (name, exc))
+            self._report("failed", error=str(exc))
             return
 
         if lexer is None:
@@ -440,11 +489,21 @@ class _LexerScheduler(QObject):
             progress.connect(
                 lambda done, total, p=path: self._on_progress(p, done, total)
             )
+            self._active = True
+            self._report(
+                "started",
+                done=0,
+                total=self._total_lines(),
+                cancel=self._cancel,
+            )
 
         try:
             self._set_lexer(lexer)
         except Exception as exc:
             self.status.emit("Покраска: %s — ошибка: %s" % (name, exc))
+            if self._active:
+                self._active = False
+                self._report("failed", error=str(exc))
             return
 
         length = getattr(self._editor, "length", None)
@@ -452,6 +511,35 @@ class _LexerScheduler(QObject):
 
         if progress is None or empty:
             self.status.emit("Покраска: %s — готово" % name)
+            if self._active:
+                self._active = False
+                lines = self._total_lines()
+                self._report("finished", done=lines, total=lines)
+
+    def abort_operation(self):
+        """Снять операцию покраски, если текст изменился во время прохода."""
+        if self._active:
+            self._active = False
+            self._report("cancelled")
+
+    def _cancel(self):
+        """Остановить текущую покраску (из центра операций)."""
+        lexer = None
+        getter = getattr(self._editor, "lexer", None)
+        if callable(getter):
+            try:
+                lexer = getter()
+            except Exception:
+                lexer = None
+        stop = getattr(lexer, "stop", None)
+        if callable(stop):
+            try:
+                stop()
+            except Exception:
+                pass
+        if self._active:
+            self._active = False
+            self._report("cancelled")
 
     def _on_progress(self, path, done, total):
         if path != self._path:
@@ -474,8 +562,18 @@ class _LexerScheduler(QObject):
 
         if percent >= 100:
             self.status.emit("Покраска: %s — готово" % name)
+            if self._active:
+                self._active = False
+                lines = self._total_lines()
+                self._report("finished", done=lines, total=lines)
         else:
             self.status.emit("Покраска: %s — %d%%" % (name, percent))
+            if self._active:
+                self._report(
+                    "progress",
+                    done=self._line_at(done),
+                    total=self._total_lines(),
+                )
 
 
 class EditorFindBar(QWidget):
@@ -602,7 +700,8 @@ class CodeEditor(QWidget):
     dirty_changed = pyqtSignal(bool)
     lexer_status = pyqtSignal(str)
 
-    def __init__(self, parent=None, hint_attach=None, text_reader=None):
+    def __init__(self, parent=None, hint_attach=None, text_reader=None,
+                 lexer_operation=None):
         super().__init__(parent)
 
         self.current_file = None
@@ -639,6 +738,7 @@ class CodeEditor(QWidget):
             self.editor,
             self._set_lexer,
             self,
+            operation=lexer_operation,
         )
         self._lexer_scheduler.status.connect(self.lexer_status.emit)
         if callable(self._hint_attach):
@@ -672,6 +772,7 @@ class CodeEditor(QWidget):
     def refresh_theme(self):
         self._restore_editor_colors()
         if self.current_file:
+            self._lexer_scheduler.abort_operation()
             self._set_lexer(create_lexer(self.current_file))
         self.update()
 
@@ -1083,6 +1184,9 @@ class CodeEditor(QWidget):
         # Точный статус пересчитается один раз при сбросе debounce.
         self._set_dirty(True)
         if self._lexer is not None:
+            # Правка во время базового прохода: проход прервётся по
+            # смене длины, поэтому операция не должна висеть «выполняется».
+            self._lexer_scheduler.abort_operation()
             _restyle_line_at_caret(self.editor)
 
     def _request_save(self):
@@ -1400,7 +1504,7 @@ class ResolvedView(QWidget):
     dirty_changed = pyqtSignal(bool)
     lexer_status = pyqtSignal(str)
 
-    def __init__(self, parent=None, hint_attach=None):
+    def __init__(self, parent=None, hint_attach=None, lexer_operation=None):
         super().__init__(parent)
         self._root_path = None
         self._line_sources = []
@@ -1430,6 +1534,7 @@ class ResolvedView(QWidget):
             self.editor,
             self._set_lexer,
             self,
+            operation=lexer_operation,
         )
         self._lexer_scheduler.status.connect(self.lexer_status.emit)
         if callable(self._hint_attach):
@@ -1465,6 +1570,7 @@ class ResolvedView(QWidget):
 
     def refresh_theme(self):
         self._restore_editor_colors()
+        self._lexer_scheduler.abort_operation()
         self._set_lexer(create_lexer(self.root_path))
         self.file_label.setStyleSheet(
             "padding: 4px; background-color: {bg}; color: {fg};".format(
@@ -1797,6 +1903,7 @@ class ResolvedView(QWidget):
                     "вкладка восстановлена из документа"
                 )
                 self._loading = True
+                self._lexer_scheduler.abort_operation()
                 try:
                     self.editor.setText(current)
                     self._line_sources = list(
@@ -1962,6 +2069,7 @@ class ResolvedView(QWidget):
             # textChanged подавлен флагом _loading: перекрашиваем
             # затронутую строку явно.
             if self._lexer is not None:
+                self._lexer_scheduler.abort_operation()
                 _restyle_line_at_caret(editor)
             self._mark_edited_line(action, line_number)
 
@@ -2079,6 +2187,7 @@ class ResolvedView(QWidget):
         self._sync_timer.start()
         self._set_dirty(True)
         if self._lexer is not None:
+            self._lexer_scheduler.abort_operation()
             _restyle_line_at_caret(self.editor)
 
     def _request_save(self):

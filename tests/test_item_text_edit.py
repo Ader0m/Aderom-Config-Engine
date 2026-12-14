@@ -21,6 +21,7 @@ from core.localization import (
     LocalizationService,
     edit_localization_text,
 )
+from ui.bus import EventBus
 from ui.platform.sdk_bridge import ItemCatalogApiAdapter
 from modules.item_browser.item_viewer import ItemCardView, ItemViewerFeature
 
@@ -613,6 +614,12 @@ class _Ui:
     def set_editor_tab_busy(self, tab_id, busy):
         self.busy.append((str(tab_id), bool(busy)))
 
+    def project_overlay(self):
+        return None
+
+    def register_action_handler(self, action, handler, priority=0):
+        return SimpleNamespace(unsubscribe=lambda: None)
+
 
 class _Documents:
     """DocumentApi: текстовые черновики проекта."""
@@ -662,21 +669,56 @@ class _Items:
     def item_entry(self, tab_id, section):
         return self.entry
 
+    def build_item_entry(self, forest, text, section, log=None, overlay=None):
+        return self.entry
+
+    def build_item_entry_from_block(
+        self,
+        forest,
+        block_text,
+        section,
+        offset=0,
+        log=None,
+        overlay=None,
+    ):
+        return self.entry
+
 
 class _Services:
     def edit_localization_text(self, text, key, value):
         return edit_localization_text(text, key, value)
 
+    def color_definitions(self, forest, overlay=None, config_dir=None):
+        return {}
+
+
+class _Tasks:
+    def run(self, work, on_done=None, on_log=None, **kwargs):
+        try:
+            result = work(lambda _message: None)
+        except Exception as exc:
+            if on_done is not None:
+                on_done(None, exc)
+            return None
+        if on_done is not None:
+            on_done(result, None)
+        return None
+
+    def operation_active(self, operation_key):
+        return False
+
 
 class _Ctx:
     def __init__(self, ui, documents, items_entry):
         self.ui = ui
+        self.events = EventBus()
         self.services = _Services()
         self.documents = documents
         self.items = ItemCatalogApiAdapter(
             self.services,
             _Items(items_entry),
         )
+        self.tasks = _Tasks()
         self.projects = ui
         self.paths = SimpleNamespace(
             key=lambda path: str(Path(path)).lower(),

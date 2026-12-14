@@ -156,7 +156,7 @@ class WorkspaceActions:
 
     def _on_scan_done(self, forest, err):
         if err is not None:
-            if getattr(self.api, "_closing", False):
+            if self.api.closing:
                 self.api.log("Пересборка VFS прервана при закрытии")
                 return
             self.api.set_status("Ошибка")

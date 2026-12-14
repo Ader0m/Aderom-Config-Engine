@@ -349,10 +349,7 @@ class LtxInPlaceService:
 
         generated_parts: List[GeneratedPatch] = []
         for plan in plans:
-            if self.services is not None and hasattr(
-                self.services,
-                "generate_patch",
-            ):
+            if self.services is not None:
                 generated_parts.append(self.services.generate_patch(plan))
             else:
                 generated = DltxGenerator().generate(plan)

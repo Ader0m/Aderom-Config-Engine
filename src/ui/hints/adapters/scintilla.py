@@ -19,6 +19,10 @@ class ScintillaAdapter(BaseAdapter):
     def __init__(self, editor):
         self._editor = editor
         self._revision = 0
+        self._changed_slot = None
+        self._cursor_slot = None
+        self._scroll_slot = None
+        self._destroyed_slot = None
 
     def widget(self):
         return self._editor
@@ -107,13 +111,45 @@ class ScintillaAdapter(BaseAdapter):
             self._revision += 1
             callback()
 
+        self._changed_slot = _on_changed
         self._editor.textChanged.connect(_on_changed)
 
     def connect_cursor_moved(self, callback):
+        self._cursor_slot = callback
         self._editor.cursorPositionChanged.connect(callback)
 
     def connect_scrolled(self, callback):
+        self._scroll_slot = callback
         self._editor.verticalScrollBar().valueChanged.connect(callback)
 
     def connect_destroyed(self, callback):
+        self._destroyed_slot = callback
         self._editor.destroyed.connect(callback)
+
+    def disconnect(self):
+        editor = self._editor
+        if editor is not None:
+            connections = (
+                (editor.textChanged, self._changed_slot),
+                (editor.cursorPositionChanged, self._cursor_slot),
+                (editor.destroyed, self._destroyed_slot),
+            )
+            for signal, slot in connections:
+                if slot is None:
+                    continue
+                try:
+                    signal.disconnect(slot)
+                except (RuntimeError, TypeError):
+                    pass
+            if self._scroll_slot is not None:
+                try:
+                    editor.verticalScrollBar().valueChanged.disconnect(
+                        self._scroll_slot
+                    )
+                except (RuntimeError, TypeError):
+                    pass
+        self._editor = None
+        self._changed_slot = None
+        self._cursor_slot = None
+        self._scroll_slot = None
+        self._destroyed_slot = None

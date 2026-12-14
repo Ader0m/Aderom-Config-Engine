@@ -263,6 +263,73 @@ class RestoreProjectTabsTest(unittest.TestCase):
                 file_tab._change_margin._scroll_markers._lines,
             )
 
+    def test_restore_recomputes_missing_change_map(self):
+        with tempfile.TemporaryDirectory() as d:
+            source = Path(d) / "a.ltx"
+            source.write_text("[a]\nx = 1\n", encoding="windows-1251")
+
+            tasks = TaskService()
+            api, window, project = self._api(d, tasks=tasks)
+            api.project.save_draft(source, "[a]\nx = 2\n")
+            window.editor.open_file(source, text="[a]\nx = 2\n")
+            self.assertTrue(api._save_open_tabs())
+
+            project_id = project.id
+            api._begin_project_activation()
+            try:
+                loaded = api.project.load(project_id)
+                draft = api.project.get_draft(source)
+                self.assertIsNotNone(draft)
+                draft.change_ranges = None
+                api._activate_project_state(loaded, "Проект загружен")
+            finally:
+                api._end_project_activation()
+
+            self.assertTrue(
+                self._wait_until(
+                    lambda: bool(
+                        window.editor.get_tab("ui.editor") is not None
+                        and self._has_change_marker(
+                            window.editor.get_tab("ui.editor").editor,
+                            1,
+                        )
+                    )
+                )
+            )
+
+    def test_named_raw_tab_is_restored_with_its_own_id(self):
+        with tempfile.TemporaryDirectory() as d:
+            source = Path(d) / "mod_a.ltx"
+            source.write_text("[a]\nx = 1\n", encoding="windows-1251")
+
+            api, window, project = self._api(d)
+            api.project.save_draft(source, "[a]\nx = 2\n")
+            tab_id = "base.raw:mod_a.ltx"
+            self.assertTrue(
+                api.show_text(
+                    "[a]\nx = 2\n",
+                    "[Raw]mod_a.ltx",
+                    readonly=False,
+                    source_path=source,
+                    tab_id=tab_id,
+                    owner="base",
+                )
+            )
+            self.assertTrue(api._save_open_tabs())
+
+            project_id = project.id
+            api._begin_project_activation()
+            try:
+                loaded = api.project.load(project_id)
+                api._activate_project_state(loaded, "Проект загружен")
+            finally:
+                api._end_project_activation()
+
+            tab = window.editor.get_tab(tab_id)
+            self.assertIsNotNone(tab)
+            self.assertIn("x = 2", tab.text())
+            self.assertTrue(self._has_change_marker(tab.editor, 1))
+
     def test_module_show_text_uses_project_change_map(self):
         with tempfile.TemporaryDirectory() as d:
             source = Path(d) / "mod_a.ltx"
