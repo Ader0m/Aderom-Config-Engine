@@ -3,8 +3,10 @@
 
 UI-поток каждые ``interval_ms`` обновляет heartbeat. Отдельный daemon-
 поток замечает, что heartbeat не двигался дольше ``threshold_ms``, и
-сохраняет стек главного потока в момент блокировки. Это дешёвая
-диагностика: в простое поток watchdog'а спит на ``Event.wait``.
+сохраняет стеки всех Python-потоков в момент блокировки: главного (UI) и
+фоновых, чтобы было видно, какой поток/задача занял UI-поток или GIL.
+Это дешёвая диагностика: в простое поток watchdog'а спит на
+``Event.wait``.
 """
 
 from __future__ import annotations
@@ -18,6 +20,94 @@ import traceback
 from PyQt5.QtCore import QObject, QTimer, pyqtSignal
 
 log = logging.getLogger(__name__)
+
+
+def _format_frame_stack(frame):
+    if frame is None:
+        return "<стек недоступен>"
+    text = "".join(traceback.format_stack(frame)).rstrip()
+    return text or "<стек пуст>"
+
+
+def format_thread_stacks(
+    main_thread_id,
+    *,
+    watchdog_thread_id=None,
+    frames=None,
+    threads=None,
+):
+    """Отформатировать стеки главного и остальных Python-потоков."""
+    if frames is None:
+        frames = sys._current_frames()
+    if threads is None:
+        threads = list(threading.enumerate())
+    else:
+        threads = list(threads)
+
+    entries = []
+    seen = set()
+    for thread in threads:
+        ident = getattr(thread, "ident", None)
+        if ident is None or ident in seen:
+            continue
+        if watchdog_thread_id is not None and ident == watchdog_thread_id:
+            continue
+        seen.add(ident)
+        entries.append((
+            0 if ident == main_thread_id else 1,
+            str(getattr(thread, "name", "") or ""),
+            ident,
+            bool(getattr(thread, "daemon", False)),
+            frames.get(ident),
+        ))
+
+    if main_thread_id is not None and main_thread_id not in seen:
+        entries.insert(0, (
+            0,
+            "MainThread",
+            main_thread_id,
+            False,
+            frames.get(main_thread_id),
+        ))
+
+    entries.sort(key=lambda item: (item[0], item[1], item[2]))
+    if not entries:
+        return "<стеки потоков недоступны>"
+
+    lines = []
+    for order, name, ident, daemon, frame in entries:
+        if order == 0:
+            header = "Главный поток (UI, id=%s):" % ident
+        else:
+            header = "Поток '%s' (id=%s%s):" % (
+                name,
+                ident,
+                ", daemon" if daemon else "",
+            )
+        lines.append(header)
+        lines.append(_format_frame_stack(frame))
+    return "\n".join(lines)
+
+
+def format_stall_report(
+    delayed_seconds,
+    main_thread_id,
+    *,
+    watchdog_thread_id=None,
+    frames=None,
+    threads=None,
+):
+    """Собрать диагностическое сообщение о блокировке UI-потока."""
+    stacks = format_thread_stacks(
+        main_thread_id,
+        watchdog_thread_id=watchdog_thread_id,
+        frames=frames,
+        threads=threads,
+    )
+    return (
+        "UI-поток заблокирован %.0f мс (снимок всех Python-потоков)\n%s"
+        % (max(0.0, float(delayed_seconds)) * 1000.0, stacks)
+    )
 
 
 class UiStallWatchdog(QObject):
@@ -83,15 +173,10 @@ class UiStallWatchdog(QObject):
             if now - self._last_report < max(1.0, self._threshold * 5):
                 continue
             self._last_report = now
-            frame = sys._current_frames().get(self._main_thread_id)
-            stack = (
-                "".join(traceback.format_stack(frame))
-                if frame is not None
-                else "<main thread frame unavailable>"
-            )
-            text = (
-                "UI-поток заблокирован %.0f мс\n%s"
-                % (delayed * 1000.0, stack)
+            text = format_stall_report(
+                delayed,
+                self._main_thread_id,
+                watchdog_thread_id=threading.get_ident(),
             )
             log.warning(text)
             self.stall.emit(text)

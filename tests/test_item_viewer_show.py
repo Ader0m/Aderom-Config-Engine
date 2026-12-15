@@ -57,6 +57,7 @@ class _Ui:
         self.assemble_calls = []
         self.assemble_result = ("[item]\nkind = i_food\n", (None, None))
         self.assemble_by_overlay = None
+        self.catalog_texts = []
 
     def ensure_prebuild(self, forest, config_dir, overlay=None):
         self.prebuild_ensures.append((forest, config_dir, overlay))
@@ -83,6 +84,7 @@ class _Ui:
 
     def build_item_catalog(self, forest, log=None, resolved_text=None,
                            reuse_snapshot_cache=False, overlay=None):
+        self.catalog_texts.append(resolved_text)
         return ItemCatalog(
             source_path=Path("system.ltx"),
             items=(
@@ -284,17 +286,17 @@ class ItemViewerShowTest(unittest.TestCase):
         finally:
             feature.close()
 
-    def test_catalog_work_waits_for_prebuild(self):
+    def test_catalog_work_waits_for_prebuild_without_starting_it(self):
         ctx = _Ctx()
         feature = ItemViewerFeature(ctx, _Session())
         try:
             feature.show()
 
-            self.assertEqual(len(ctx.ui.prebuild_ensures), 1)
+            self.assertEqual(ctx.ui.prebuild_ensures, [])
             self.assertEqual(len(ctx.ui.prebuild_waits), 1)
             self.assertEqual(ctx.ui.prebuild_waits[0][1], 300)
             logs = "\n".join(ctx.ui.logs)
-            self.assertIn("Предметы: prebuild ensure", logs)
+            self.assertNotIn("Предметы: prebuild ensure", logs)
             self.assertIn("Предметы: prebuild wait", logs)
             self.assertIn("Предметы: catalog work", logs)
         finally:
@@ -394,6 +396,26 @@ class ItemViewerShowTest(unittest.TestCase):
             feature._cards["card"] = ("tab", "section", _Card())
             feature.refresh_theme()
             self.assertEqual(calls, ["window", "card"])
+        finally:
+            feature.close()
+
+    def test_catalog_build_uses_live_resolved_draft_without_resolving(self):
+        ctx = _Ctx()
+        ctx.ui.document = SimpleNamespace(
+            text="[item]\nkind = i_med\n",
+            saved_text="[item]\nkind = i_food\n",
+            original_text="[item]\nkind = i_food\n",
+            line_sources=(None, None),
+        )
+        feature = ItemViewerFeature(ctx, _Session())
+        try:
+            feature.show()
+
+            self.assertEqual(ctx.ui.assemble_calls, [])
+            self.assertEqual(
+                ctx.ui.catalog_texts,
+                ["[item]\nkind = i_med\n"],
+            )
         finally:
             feature.close()
 
@@ -569,6 +591,48 @@ class ItemViewerReopenTest(unittest.TestCase):
                 feature._window.refresh_btn.text(),
                 "Обновить*",
             )
+        finally:
+            feature.close()
+
+    def test_partial_document_change_does_not_mark_catalog_stale(self):
+        ctx, feature = self._feature()
+        try:
+            feature.show()
+            feature._window.show()
+
+            ctx.events.publish(
+                Events.RESOLVED_DOCUMENT_CHANGED,
+                SimpleNamespace(
+                    tab_id=feature._tab_id,
+                    revision=1,
+                    sections=("0kp2",),
+                    full=False,
+                    focus_line=0,
+                ),
+            )
+
+            self.assertFalse(feature._catalog_stale)
+            self.assertEqual(feature._pending_sections, {"0kp2"})
+        finally:
+            feature.close()
+
+    def test_partial_resolved_save_updates_section_without_full_rebuild(self):
+        ctx, feature = self._feature()
+        try:
+            feature.show()
+            saved = SimpleNamespace(
+                kind="resolved",
+                key=feature._tab_id,
+                path=Path("system.ltx"),
+                revision=2,
+                size=1,
+                sections=("0kp2",),
+                full=False,
+            )
+            ctx.events.publish(Events.PROJECT_SAVED, saved)
+
+            self.assertFalse(feature._catalog_stale)
+            self.assertEqual(feature._pending_sections, {"0kp2"})
         finally:
             feature.close()
 

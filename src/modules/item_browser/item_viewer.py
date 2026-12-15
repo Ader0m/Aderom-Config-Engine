@@ -1082,26 +1082,10 @@ class ItemViewerFeature(TaskRunnerMixin):
 
         def work(log):
             forest = self.session.forest
-            ensure_started = time.perf_counter()
-            prebuild_started = False
-            if forest is not None:
-                try:
-                    prebuild_started = bool(
-                        self.ctx.services.ensure_prebuild(
-                            forest,
-                            config_dir,
-                            overlay=overlay,
-                        )
-                    )
-                except Exception as exc:
-                    log("Предметы: предсборка недоступна: %s" % exc)
-            phase(
-                log,
-                "prebuild ensure",
-                ensure_started,
-                "запуск=%s" % prebuild_started,
-            )
-
+            # Каталог только дожидается уже идущей предсборки VFS:
+            # запускать фоновую предсборку при открытии окна нельзя.
+            # Если кэш system.ltx устарел, assemble_resolved ниже сам
+            # посчитает и закэширует нужный корень.
             wait_started = time.perf_counter()
             self.ctx.services.wait_prebuild(log, timeout=300)
             phase(log, "prebuild wait", wait_started)
@@ -1123,7 +1107,11 @@ class ItemViewerFeature(TaskRunnerMixin):
             original_text = ""
             sources = ()
             resolved = False
-            if root is not None and forest is not None:
+            if (
+                draft is None
+                and root is not None
+                and forest is not None
+            ):
                 assemble_started = time.perf_counter()
                 try:
                     original_text, sources = (
@@ -1800,6 +1788,14 @@ class ItemViewerFeature(TaskRunnerMixin):
         except Exception:
             return False
 
+    def _saved_event_covered_by_scope(self, saved) -> bool:
+        """Частичное сохранение корня уже применено точечно по секциям."""
+        if not self._saved_event_matches_root(saved):
+            return False
+        if bool(getattr(saved, "full", True)):
+            return False
+        return bool(getattr(saved, "sections", ()) or ())
+
     def _apply_saved_scope(self, saved_events):
         """Применить ``SavedDraft.sections/full`` к открытым карточкам."""
         root_events = [
@@ -1869,6 +1865,7 @@ class ItemViewerFeature(TaskRunnerMixin):
         self._apply_saved_scope(external)
         if any(
             self._saved_event_invalidates_catalog(saved)
+            and not self._saved_event_covered_by_scope(saved)
             for saved in external
         ):
             self._mark_catalog_stale("сохранён LTX/XML проекта")
@@ -2329,12 +2326,10 @@ class ItemViewerFeature(TaskRunnerMixin):
                 self._pending_full = True
                 self._mark_catalog_stale("system.ltx")
             elif sections:
+                # Правка одной секции обновляется точечно через
+                # _request_entry_refresh/_apply_entry_refresh; полный
+                # каталог не пересобираем.
                 self._pending_sections.update(sections)
-                # Правка секции меняет system.ltx. Текущую карточку
-                # обновляем сразу, но полный каталог честно помечаем
-                # устаревшим: пересоберём при следующем открытии/кнопке,
-                # не блокируя это окно.
-                self._mark_catalog_stale("system.ltx")
             elif not focus_line:
                 self._pending_full = True
                 self._mark_catalog_stale("system.ltx")

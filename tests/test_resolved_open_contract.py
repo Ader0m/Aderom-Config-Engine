@@ -2,6 +2,7 @@
 """Контракт открытия resolved-документов (P0-02)."""
 
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,11 +10,13 @@ from types import SimpleNamespace
 from tests.support import SRC  # noqa: F401
 
 from tests.qt_support import qapp
+from PyQt5.QtCore import QEventLoop, QTimer
 from sdk.contracts.events import Events
 from sdk.features.documents import DocumentApi, make_tab_id
 from ui.bus import EventBus
 from ui.editor_tabs import EditorTabs
 from ui.platform.sdk_bridge import DocumentApiAdapter
+from ui.platform.tasks import TaskService
 from ui.platform_api import PlatformApi
 
 _app = qapp()
@@ -97,6 +100,65 @@ class ResolvedOpenContractTest(unittest.TestCase):
 
     def tearDown(self):
         self.window.editor.close()
+
+    def test_slow_view_log_includes_resolve_elapsed(self):
+        self.api._log_slow_view(
+            "resolved",
+            "[Res]system.ltx",
+            0.32,
+            0.47,
+            1.40,
+        )
+
+        self.assertEqual(
+            self.window.logs[-1],
+            "[resolved] отрисовка 1.87 s (контент 0.47, вкладка 1.40), "
+            "резолв 0.32 s: [Res]system.ltx",
+        )
+
+    def test_open_resolved_tab_reports_resolve_task_elapsed(self):
+        service = TaskService()
+        self.addCleanup(service.shutdown, 1000)
+        self.api.tasks = service
+        calls = []
+        self.api._log_slow_view = lambda *args: calls.append(args)
+        result = []
+
+        def work(_log):
+            time.sleep(0.05)
+            return "[sec]\nx = 1\n", (None, None, None)
+
+        def done(payload, error):
+            if error is not None:
+                result.append(error)
+                return
+            text, line_sources = payload
+            result.append(
+                self.api.open_resolved_tab(
+                    "base.resolved:slow.ltx",
+                    "[Res]slow.ltx",
+                    text,
+                    line_sources,
+                    self.root / "slow.ltx",
+                )
+            )
+
+        service.run(work, on_done=done)
+        loop = QEventLoop()
+        timer = QTimer()
+        timer.setInterval(10)
+        timer.timeout.connect(lambda: result and loop.quit())
+        timer.start()
+        QTimer.singleShot(3000, loop.quit)
+        loop.exec_()
+        timer.stop()
+
+        self.assertEqual(result, [True])
+        self.assertEqual(len(calls), 1)
+        kind, title, resolve_elapsed, _content, _tab = calls[0]
+        self.assertEqual(kind, "resolved")
+        self.assertEqual(title, "[Res]slow.ltx")
+        self.assertGreaterEqual(resolve_elapsed, 0.04)
 
     def test_xml_draft_restores_with_xml_document_format(self):
         tab_id = "base.resolved_xml:items.xml"

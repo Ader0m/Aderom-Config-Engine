@@ -37,6 +37,7 @@ from sdk.features.documents import (
 from sdk.contracts.events import Events, PLATFORM_OWNER
 
 from ..platform.task_runner import TaskRunnerMixin
+from ..platform.tasks import finished_task_elapsed
 
 
 class ResolvedDocumentMixin(TaskRunnerMixin):
@@ -1342,10 +1343,12 @@ class ResolvedDocumentMixin(TaskRunnerMixin):
             )
             return False
 
+        resolve_elapsed = finished_task_elapsed()
         started = time.perf_counter()
         view = ResolvedView(
             hint_attach=self.attach_text_hints,
             lexer_operation=self.on_lexer_operation,
+            process_executor=self.process_executor,
         )
 
         view.set_editable(self.can_edit_documents())
@@ -1429,6 +1432,7 @@ class ResolvedDocumentMixin(TaskRunnerMixin):
         self._log_slow_view(
             "xml-resolved" if document.is_xml else "resolved",
             title,
+            resolve_elapsed,
             content_elapsed,
             tab_elapsed,
         )

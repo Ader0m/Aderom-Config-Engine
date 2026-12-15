@@ -50,13 +50,14 @@ class EditorTabs(QTabWidget):
 
     def __init__(self, events=None, commands=None, parent=None, can_edit=None,
                  file_actions=None, hint_attach=None, text_reader=None,
-                 lexer_operation=None):
+                 lexer_operation=None, process_executor=None):
         super().__init__(parent)
 
         self._events = events
         self._commands = commands
         self._file_actions = file_actions or (lambda: ())
         self._lexer_operation = lexer_operation
+        self._process_executor = process_executor
         self._tab_ids = {}
         self._tab_owners = {}
         self._tab_source_paths = {}
@@ -95,6 +96,7 @@ class EditorTabs(QTabWidget):
             hint_attach=self._hint_attach,
             text_reader=self._text_reader,
             lexer_operation=self._lexer_operation,
+            process_executor=self._process_executor,
         )
         editor.set_editable(self._can_edit())
         editor.content_changed.connect(

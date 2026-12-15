@@ -10,6 +10,7 @@ Comment, светлая полоса Section, Comic Sans MS у Comment),
 """
 
 from pathlib import Path
+import threading
 
 from PyQt5.QtCore import (
     Qt,
@@ -43,6 +44,11 @@ from PyQt5.QtWidgets import (
 )
 
 from app.documents import ReplaceTextIntent
+from app.lexing import (
+    can_use_process_tokenizer,
+    split_ltx_chunks,
+    tokenize_ltx_chunk,
+)
 from app.projects.change_ranges import expand_change_ranges
 
 from PyQt5.Qsci import QsciScintilla
@@ -58,11 +64,11 @@ from sdk.ui.hints import (
 
 try:  # запуск с корня проекта (src в sys.path)
     from ui.platform.theme import theme_service
-    from ui.lexers import create_lexer
+    from ui.lexers import LtxLexer, create_lexer
     from ui.debounce import Debounce
 except ImportError:  # запуск как пакета
     from .platform.theme import theme_service
-    from .lexers import create_lexer
+    from .lexers import LtxLexer, create_lexer
     from .debounce import Debounce
 
 
@@ -389,17 +395,27 @@ class _LexerScheduler(QObject):
     """
 
     status = pyqtSignal(str)
+    _background_progress = pyqtSignal(int, int, int)
+    _background_finished = pyqtSignal(int, object, object)
 
-    def __init__(self, editor, set_lexer, parent=None, operation=None):
+    def __init__(self, editor, set_lexer, parent=None, operation=None,
+                 process_executor=None):
         super().__init__(parent)
         self._editor = editor
         self._set_lexer = set_lexer
         self._operation = operation
+        self._process_executor = process_executor
         self._path = None
+        self._text = None
+        self._lexer = None
+        self._bg_cancel = None
+        self._bg_thread = None
         self._generation = 0
         self._last_percent = -1
         self._max_percent = -1
         self._active = False
+        self._background_progress.connect(self._on_background_progress)
+        self._background_finished.connect(self._on_background_finished)
 
     def _report(self, state, **payload):
         callback = self._operation
@@ -439,11 +455,14 @@ class _LexerScheduler(QObject):
         line = max(1, line + 1)
         return min(line, total) if total else line
 
-    def schedule(self, path):
+    def schedule(self, path, text=None):
+        self._cancel_background()
         self._generation += 1
         self._path = str(path) if path is not None else None
+        self._text = None if text is None else str(text)
         self._last_percent = -1
         self._max_percent = -1
+        self._active = False
 
         if self._path is None:
             return
@@ -452,14 +471,24 @@ class _LexerScheduler(QObject):
         QTimer.singleShot(0, lambda: self._apply(generation))
 
     def stop(self):
+        self._cancel_background()
         self._generation += 1
         self._path = None
+        self._text = None
+        self._lexer = None
         self._last_percent = -1
         self._max_percent = -1
         if self._active:
             self._active = False
             self._report("cancelled")
         self._set_lexer(None)
+
+    def _cancel_background(self):
+        cancel = self._bg_cancel
+        self._bg_cancel = None
+        self._bg_thread = None
+        if cancel is not None:
+            cancel.set()
 
     def _apply(self, generation):
         if generation != self._generation or self._path is None:
@@ -480,6 +509,36 @@ class _LexerScheduler(QObject):
             self.status.emit("Покраска: %s — готово" % name)
             return
 
+        self._lexer = lexer
+        try:
+            self._set_lexer(lexer)
+        except Exception as exc:
+            self.status.emit("Покраска: %s — ошибка: %s" % (name, exc))
+            if self._active:
+                self._active = False
+                self._report("failed", error=str(exc))
+            return
+
+        if isinstance(lexer, LtxLexer):
+            text = self._text
+            self._text = None
+            if (
+                self._process_executor is not None
+                and text
+                and can_use_process_tokenizer()
+            ):
+                self._active = True
+                self._report(
+                    "started",
+                    done=0,
+                    total=self._total_lines(),
+                    cancel=self._cancel,
+                )
+                self._start_background(generation, lexer, text)
+                return
+            self.status.emit("Покраска: %s — готово" % name)
+            return
+
         progress = getattr(lexer, "progress", None)
         if progress is not None:
             progress.connect(
@@ -493,15 +552,6 @@ class _LexerScheduler(QObject):
                 cancel=self._cancel,
             )
 
-        try:
-            self._set_lexer(lexer)
-        except Exception as exc:
-            self.status.emit("Покраска: %s — ошибка: %s" % (name, exc))
-            if self._active:
-                self._active = False
-                self._report("failed", error=str(exc))
-            return
-
         length = getattr(self._editor, "length", None)
         empty = not length() if callable(length) else False
 
@@ -512,27 +562,126 @@ class _LexerScheduler(QObject):
                 lines = self._total_lines()
                 self._report("finished", done=lines, total=lines)
 
+    def _start_background(self, generation, lexer, text):
+        cancel = threading.Event()
+        self._bg_cancel = cancel
+        executor = self._process_executor
+
+        def work():
+            try:
+                chunks = split_ltx_chunks(text)
+                if cancel.is_set():
+                    return
+                results = executor.map(
+                    tokenize_ltx_chunk,
+                    chunks,
+                    chunksize=1,
+                    progress=lambda done, total, _label: (
+                        self._background_progress.emit(
+                            generation,
+                            int(done),
+                            int(total),
+                        )
+                    ),
+                    should_stop=cancel.is_set,
+                    label="Покраска LTX",
+                )
+            except Exception as exc:
+                if not cancel.is_set():
+                    self._background_finished.emit(
+                        generation,
+                        None,
+                        exc,
+                    )
+                return
+            if not cancel.is_set():
+                self._background_finished.emit(
+                    generation,
+                    results,
+                    None,
+                )
+
+        thread = threading.Thread(
+            target=work,
+            name="ace-lexer-tokenize",
+            daemon=True,
+        )
+        self._bg_thread = thread
+        thread.start()
+
+    def _on_background_progress(self, generation, done, total):
+        if generation != self._generation or not self._active:
+            return
+        if not self._path:
+            return
+        percent = int(done * 100 / total) if total else 99
+        percent = max(0, min(99, percent))
+        if percent < self._max_percent:
+            return
+        if percent - self._last_percent < 2:
+            return
+        self._last_percent = percent
+        self._max_percent = max(self._max_percent, percent)
+        name = Path(self._path).name
+        self.status.emit("Покраска: %s — %d%%" % (name, percent))
+        if self._active:
+            lines = self._total_lines()
+            self._report(
+                "progress",
+                done=int(round(lines * percent / 100.0)),
+                total=lines,
+            )
+
+    def _on_background_finished(self, generation, results, error):
+        if generation != self._generation:
+            return
+        if self._bg_cancel is not None and self._bg_cancel.is_set():
+            return
+        self._bg_cancel = None
+        self._bg_thread = None
+        name = Path(self._path).name if self._path else ""
+        if error is not None:
+            if self._active:
+                self._active = False
+                self._report("failed", error=str(error))
+            self.status.emit(
+                "Покраска: %s — ошибка: %s" % (name, error)
+            )
+            return
+        lexer = self._lexer
+        if isinstance(lexer, LtxLexer) and results:
+            lexer.set_style_chunks(results)
+        if self._active:
+            self._active = False
+            self._last_percent = 100
+            self._max_percent = 100
+            self.status.emit("Покраска: %s — готово" % name)
+            lines = self._total_lines()
+            self._report("finished", done=lines, total=lines)
+
     def abort_operation(self):
-        """Снять операцию покраски, если текст изменился во время прохода."""
+        """Снять фоновую покраску, если текст изменился."""
+        self._cancel_background()
+        self._text = None
+        lexer = self._lexer
+        if isinstance(lexer, LtxLexer):
+            lexer.clear_style_chunks()
         if self._active:
             self._active = False
             self._report("cancelled")
 
     def _cancel(self):
         """Остановить текущую покраску (из центра операций)."""
-        lexer = None
-        getter = getattr(self._editor, "lexer", None)
-        if callable(getter):
-            try:
-                lexer = getter()
-            except Exception:
-                lexer = None
-        stop = getattr(lexer, "stop", None)
-        if callable(stop):
-            try:
-                stop()
-            except Exception:
-                pass
+        self._cancel_background()
+        self._text = None
+        lexer = self._lexer
+        if lexer is not None:
+            stop = getattr(lexer, "stop", None)
+            if callable(stop):
+                try:
+                    stop()
+                except Exception:
+                    pass
         if self._active:
             self._active = False
             self._report("cancelled")
@@ -714,7 +863,7 @@ class CodeEditor(QWidget, _FindBarHost):
     lexer_status = pyqtSignal(str)
 
     def __init__(self, parent=None, hint_attach=None, text_reader=None,
-                 lexer_operation=None):
+                 lexer_operation=None, process_executor=None):
         super().__init__(parent)
 
         self.current_file = None
@@ -752,6 +901,7 @@ class CodeEditor(QWidget, _FindBarHost):
             self._set_lexer,
             self,
             operation=lexer_operation,
+            process_executor=process_executor,
         )
         self._lexer_scheduler.status.connect(self.lexer_status.emit)
         if callable(self._hint_attach):
@@ -994,7 +1144,7 @@ class CodeEditor(QWidget, _FindBarHost):
         # Покраска — отдельная отложенная задача. Файл уже доступен
         # для просмотра, прокрутки и редактирования.
         if syntax:
-            self._lexer_scheduler.schedule(source_path)
+            self._lexer_scheduler.schedule(source_path, text)
         else:
             self._set_lexer(None)
 
@@ -1418,7 +1568,8 @@ class ResolvedView(QWidget, _FindBarHost):
     dirty_changed = pyqtSignal(bool)
     lexer_status = pyqtSignal(str)
 
-    def __init__(self, parent=None, hint_attach=None, lexer_operation=None):
+    def __init__(self, parent=None, hint_attach=None, lexer_operation=None,
+                 process_executor=None):
         super().__init__(parent)
         self._root_path = None
         self._line_sources = []
@@ -1449,6 +1600,7 @@ class ResolvedView(QWidget, _FindBarHost):
             self._set_lexer,
             self,
             operation=lexer_operation,
+            process_executor=process_executor,
         )
         self._lexer_scheduler.status.connect(self.lexer_status.emit)
         if callable(self._hint_attach):
@@ -2220,7 +2372,7 @@ class ResolvedView(QWidget, _FindBarHost):
         self.editor.setCursorPosition(0, 0)
 
         # Покраска запускается после отображения текста.
-        self._lexer_scheduler.schedule(root_path)
+        self._lexer_scheduler.schedule(root_path, text)
         self._set_hints_enabled(True)
 
     def goto_line(self, line_number):

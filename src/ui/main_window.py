@@ -141,6 +141,7 @@ class MainWindow(QMainWindow):
             hint_attach=self.api.attach_text_hints,
             text_reader=lambda path: self.api.read_effective_text(path).text,
             lexer_operation=self.api.on_lexer_operation,
+            process_executor=self.api.process_executor,
         )
         self.api.router.set_default(TextEditorHandler(self.editor))
         self.api.router.set_chooser(self._choose_open_handler)

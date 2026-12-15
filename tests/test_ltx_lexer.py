@@ -1,11 +1,15 @@
 # -*- coding: utf-8 -*-
+import time
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 from tests.support import SRC  # noqa: F401
 
 from PyQt5.Qsci import QsciScintilla
 
 from tests.qt_support import qapp
+from app import lexing
 from ui import lexers
 from ui.platform.theme import theme_service
 
@@ -21,7 +25,7 @@ class LtxLexerRestyleTest(unittest.TestCase):
     def setUpClass(cls):
         cls.app = qapp()
 
-    def test_last_byte_does_not_restart_lexer_forever(self):
+    def test_view_request_at_last_byte_styles_whole_line(self):
         editor = QsciScintilla()
         self.addCleanup(editor.deleteLater)
         lexer = lexers.LtxLexer(editor)
@@ -30,12 +34,13 @@ class LtxLexerRestyleTest(unittest.TestCase):
         lexer.stop()
 
         total = int(editor.SendScintilla(QsciScintilla.SCI_GETLENGTH))
-        lexer._total = total
-        lexer._next = (total - 1, total)
-        lexer._continue_styling()
+        lexer.styleText(total - 1, total)
 
-        self.assertIsNone(lexer._next)
-        self.assertFalse(lexer._timer.isActive())
+        styles = [
+            int(editor.SendScintilla(QsciScintilla.SCI_GETSTYLEAT, pos))
+            for pos in range(0, 3)
+        ]
+        self.assertEqual(styles, [lexers.STYLE_KEY] * 3)
 
     def test_incremental_recolor_starts_at_line_boundary(self):
         editor = QsciScintilla()
@@ -125,29 +130,126 @@ class LtxLexerPaintOrderTest(unittest.TestCase):
             lexers.STYLE_DEFAULT,
         )
 
-    def test_progress_reaches_total_across_partial_calls(self):
+    def test_full_request_paints_only_viewport_in_ui_thread(self):
         editor = QsciScintilla()
         self.addCleanup(editor.deleteLater)
         editor.setText(
-            "\n".join("key%d = value" % index for index in range(200)) + "\n"
+            "\n".join(
+                "key%d = value_%d" % (index, index)
+                for index in range(4000)
+            ) + "\n"
         )
+        editor.setFirstVisibleLine(3000)
+        self.app.processEvents()
 
         lexer = lexers.LtxLexer(editor)
         editor.setLexer(lexer)
         self.addCleanup(lexer.stop)
-        lexer.stop()
 
-        total = int(editor.SendScintilla(QsciScintilla.SCI_GETLENGTH))
-        values = []
-        lexer.progress.connect(
-            lambda done, size: values.append((done, size))
+        self.assertNotEqual(
+            self._style(editor, editor.firstVisibleLine()),
+            lexers.STYLE_DEFAULT,
         )
-        # Scintilla может вызвать styleText на несколько диапазонов.
-        lexer.styleText(0, total // 2)
-        lexer.styleText(total // 2, total)
+        # Строка далеко за пределами viewport не размечена синхронно:
+        # её подготовит фоновый процессный проход.
+        self.assertEqual(
+            self._style(editor, 0),
+            lexers.STYLE_DEFAULT,
+        )
 
-        self.assertTrue(values)
-        self.assertEqual(values[-1][0], total)
+    def test_cached_background_styles_are_applied_to_viewport(self):
+        editor = QsciScintilla()
+        self.addCleanup(editor.deleteLater)
+        text = "key = 123\n"
+        editor.setText(text)
+        chunks = [
+            lexing.tokenize_ltx_chunk(job)
+            for job in lexing.split_ltx_chunks(text)
+        ]
+        lexer = lexers.LtxLexer(editor)
+        lexer.set_style_chunks(chunks)
+        editor.setLexer(lexer)
+        self.addCleanup(lexer.stop)
+        lexer.styleText(0, len(text.encode("utf-8")))
+
+        # Стиль числа взят из готового фонового результата.
+        self.assertEqual(
+            int(editor.SendScintilla(QsciScintilla.SCI_GETSTYLEAT, 6)),
+            lexers.STYLE_NUMBER,
+        )
+
+    def test_background_chunks_are_64kb_and_roundtrip_styles(self):
+        self.assertEqual(lexing.LTX_CHUNK_BYTES, 64 * 1024)
+        text = "".join(
+            "key%d = value_%d\n" % (index, index)
+            for index in range(12000)
+        )
+        chunks = lexing.split_ltx_chunks(text)
+        self.assertGreater(len(chunks), 1)
+        expected_offset = 0
+        total_styles = 0
+        for offset, raw in chunks:
+            self.assertEqual(offset, expected_offset)
+            self.assertLessEqual(len(raw), lexing.LTX_CHUNK_BYTES)
+            result = lexing.tokenize_ltx_chunk((offset, raw))
+            result_offset, length, encoded = result
+            self.assertEqual(result_offset, offset)
+            self.assertEqual(length, len(raw))
+            runs = lexing.decode_style_runs(encoded)
+            self.assertEqual(sum(length for length, _ in runs), len(raw))
+            self.assertTrue(any(style != lexers.STYLE_DEFAULT
+                                for _, style in runs))
+            total_styles += sum(length for length, _ in runs)
+            expected_offset += len(raw)
+        self.assertEqual(expected_offset, len(text.encode("utf-8")))
+        self.assertEqual(total_styles, expected_offset)
+
+
+class LtxLexerBackgroundSchedulerTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = qapp()
+
+    def test_background_result_becomes_style_cache_without_ui_tokens(self):
+        from ui.editor import _LexerScheduler
+
+        class _Executor:
+            def map(self, worker, jobs, **kwargs):
+                progress = kwargs.get("progress")
+                results = []
+                for index, job in enumerate(jobs, 1):
+                    if kwargs.get("should_stop") and kwargs["should_stop"]():
+                        return []
+                    if progress is not None:
+                        progress(index, len(jobs), "paint")
+                    results.append(worker(job))
+                return results
+
+        editor = QsciScintilla()
+        self.addCleanup(editor.deleteLater)
+        editor.setText("key = 123\n")
+        holder = {"lexer": None}
+
+        def set_lexer(lexer):
+            holder["lexer"] = lexer
+            editor.setLexer(lexer)
+
+        scheduler = _LexerScheduler(
+            editor,
+            set_lexer,
+            process_executor=_Executor(),
+        )
+        self.addCleanup(scheduler.stop)
+        with patch("ui.editor.can_use_process_tokenizer", return_value=True):
+            scheduler.schedule(Path("system.ltx"), "key = 123\n")
+        for _ in range(200):
+            self.app.processEvents()
+            lexer = holder["lexer"]
+            if lexer is not None and lexer.has_style_chunks():
+                break
+            time.sleep(0.005)
+
+        self.assertTrue(holder["lexer"].has_style_chunks())
 
 
 class LtxLexerTest(unittest.TestCase):

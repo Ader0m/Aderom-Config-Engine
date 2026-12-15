@@ -43,34 +43,65 @@ def _field_map(entry):
     return result
 
 
-def _field_value(entry, key):
+def _entry_field_map(entry, field_maps=None):
+    if field_maps is None:
+        return _field_map(entry)
+    key = id(entry)
+    mapping = field_maps.get(key)
+    if mapping is None:
+        mapping = _field_map(entry)
+        field_maps[key] = mapping
+    return mapping
+
+
+def _field_value(entry, key, field_maps=None):
     wanted = str(key or "").strip().lower()
     if not wanted:
         return ""
-    field = _field_map(entry).get(wanted)
+    field = _entry_field_map(entry, field_maps).get(wanted)
     if field is None:
         return ""
     return str(getattr(field, "value", "") or "")
 
 
-def _has_weapon_kind(entry):
-    return _field_value(entry, "kind").strip().lower().startswith("w_")
+def _has_weapon_kind(entry, field_maps=None):
+    return (
+        _field_value(entry, "kind", field_maps)
+        .strip()
+        .lower()
+        .startswith("w_")
+    )
 
 
-def _looks_like_scope(entry):
-    section_class = _field_value(entry, "class").strip().upper()
+def _looks_like_scope(entry, field_maps=None):
+    section_class = (
+        _field_value(entry, "class", field_maps).strip().upper()
+    )
     if section_class == "WP_SCOPE":
         return True
-    if _field_value(entry, "repair_type").strip().lower() == "scope":
+    if (
+        _field_value(entry, "repair_type", field_maps)
+        .strip()
+        .lower()
+        == "scope"
+    ):
         return True
-    spawn = _field_value(entry, "$spawn").strip().strip('"').lower()
+    spawn = (
+        _field_value(entry, "$spawn", field_maps)
+        .strip()
+        .strip('"')
+        .lower()
+    )
     return "scope" in spawn
 
 
-def _changed_fields(base_entry, variant_entry):
+def _changed_fields(base_entry, variant_entry, field_maps=None):
     base_values = {
         lower: str(getattr(field, "value", "") or "")
-        for lower, field in _field_map(base_entry).items()
+        for lower, field in _entry_field_map(
+            base_entry,
+            field_maps,
+        ).items()
     }
     changed = []
     for field in _entry_fields(variant_entry):
@@ -85,20 +116,19 @@ def _changed_fields(base_entry, variant_entry):
     return tuple(changed)
 
 
-def build_weapon_scope_variant(
+def _build_weapon_scope_variant(
     base_entry,
     variant_entry,
     scope_section,
-    field_keys=None,
+    field_keys,
+    field_maps=None,
 ) -> ItemWeaponScopeVariant:
-    """Собрать строки фиксированной модели полей для варианта прицела.
-
-    ``field_keys`` — ключи модели, общие для всех прицельных карточек.
-    Без него (совместимый вызов для одной записи) модель строится по
-    полям, отличающимся от базовой секции.
-    """
     if not field_keys:
-        changed = _changed_fields(base_entry, variant_entry)
+        changed = _changed_fields(
+            base_entry,
+            variant_entry,
+            field_maps,
+        )
         key_names = {}
         for field in changed:
             key = str(getattr(field, "key", "") or "")
@@ -108,7 +138,7 @@ def build_weapon_scope_variant(
             sorted(key_names.values(), key=lambda key: key.lower())
         )
 
-    variant_map = _field_map(variant_entry)
+    variant_map = _entry_field_map(variant_entry, field_maps)
     fields = []
     for key in field_keys:
         key = str(key or "")
@@ -134,7 +164,27 @@ def build_weapon_scope_variant(
     )
 
 
-def _scope_memberships(entries):
+def build_weapon_scope_variant(
+    base_entry,
+    variant_entry,
+    scope_section,
+    field_keys=None,
+) -> ItemWeaponScopeVariant:
+    """Собрать строки фиксированной модели полей для варианта прицела.
+
+    ``field_keys`` — ключи модели, общие для всех прицельных карточек.
+    Без него (совместимый вызов для одной записи) модель строится по
+    полям, отличающимся от базовой секции.
+    """
+    return _build_weapon_scope_variant(
+        base_entry,
+        variant_entry,
+        scope_section,
+        field_keys,
+    )
+
+
+def _scope_memberships(entries, field_maps=None):
     records = [entry for entry in (entries or ()) if entry is not None]
     by_section = {
         str(getattr(entry, "section", "") or "").lower(): entry
@@ -148,18 +198,23 @@ def _scope_memberships(entries):
             continue
         variant_lower = variant_section.lower()
 
-        if not _field_value(entry, "1icon_layer").strip():
+        if not _field_value(entry, "1icon_layer", field_maps).strip():
             continue
-        if not _has_weapon_kind(entry):
+        if not _has_weapon_kind(entry, field_maps):
             continue
 
         parent_lower = (
-            _field_value(entry, "parent_section").strip().lower()
+            _field_value(entry, "parent_section", field_maps)
+            .strip()
+            .lower()
         )
         if not parent_lower or parent_lower == variant_lower:
             continue
         base_entry = by_section.get(parent_lower)
-        if base_entry is None or not _has_weapon_kind(base_entry):
+        if base_entry is None or not _has_weapon_kind(
+            base_entry,
+            field_maps,
+        ):
             continue
         if not variant_lower.startswith(parent_lower + "_"):
             continue
@@ -168,7 +223,10 @@ def _scope_memberships(entries):
         if not scope_key:
             continue
         scope_entry = by_section.get(scope_key)
-        if scope_entry is None or not _looks_like_scope(scope_entry):
+        if scope_entry is None or not _looks_like_scope(
+            scope_entry,
+            field_maps,
+        ):
             continue
 
         members.append(
@@ -185,11 +243,12 @@ def _scope_memberships(entries):
 
 def build_weapon_scope_model(entries):
     """Вернуть ``(группы, ключи фиксированной модели полей)``."""
-    members = _scope_memberships(entries)
+    field_maps = {}
+    members = _scope_memberships(entries, field_maps)
 
     key_names = {}
     for _parent, _base_section, base, variant, _scope in members:
-        changed = _changed_fields(base, variant)
+        changed = _changed_fields(base, variant, field_maps)
         for field in changed:
             key = str(getattr(field, "key", "") or "")
             if key:
@@ -202,11 +261,12 @@ def build_weapon_scope_model(entries):
     for parent_lower, base_section, base, variant_entry, scope_section in (
         members
     ):
-        variant = build_weapon_scope_variant(
+        variant = _build_weapon_scope_variant(
             base,
             variant_entry,
             scope_section,
             field_keys,
+            field_maps=field_maps,
         )
         grouped.setdefault(
             parent_lower,

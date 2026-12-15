@@ -237,9 +237,12 @@ def _record_for_section(
     section,
     scan_dir,
     localization=None,
+    view=None,
+    asset_cache=None,
 ) -> Optional[ItemRecord]:
     """Собрать запись об одном предмете из секции resolved-текста."""
-    view = section.view()
+    if view is None:
+        view = section.view()
     values = view.present
     lower = {str(key).lower(): value for key, value in values.items()}
 
@@ -287,11 +290,22 @@ def _record_for_section(
     _set_field(fields, "inv_grid_width", str(grid_w))
     _set_field(fields, "inv_grid_height", str(grid_h))
 
-    icon_path = resolve_asset_path(
-        scan_dir,
-        "texture",
-        icon_texture,
-    )
+    if asset_cache is None:
+        icon_path = resolve_asset_path(
+            scan_dir,
+            "texture",
+            icon_texture,
+        )
+    else:
+        if icon_texture in asset_cache:
+            icon_path = asset_cache[icon_texture]
+        else:
+            icon_path = resolve_asset_path(
+                scan_dir,
+                "texture",
+                icon_texture,
+            )
+            asset_cache[icon_texture] = icon_path
 
     name_key = _clean(lower.get("inv_name") or "")
     description_key = _clean(lower.get("description") or "")
@@ -341,6 +355,7 @@ def _record_for_section(
 def _collect(document, scan_dir, localization=None):
     items = []
     sections = []
+    asset_cache = {}
 
     for name, section in document.sections.items():
         view = section.view()
@@ -360,6 +375,8 @@ def _collect(document, scan_dir, localization=None):
             section,
             scan_dir,
             localization,
+            view=view,
+            asset_cache=asset_cache,
         )
         if record is not None:
             items.append(record)

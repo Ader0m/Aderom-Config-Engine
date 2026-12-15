@@ -40,9 +40,26 @@ _CURRENT_TASK = threading.local()
 _STOP = object()
 
 
+class _CallbackTiming(threading.local):
+    def __init__(self):
+        self.elapsed = 0.0
+
+
+_CALLBACK_TIMING = _CallbackTiming()
+
+
 def current_task():
     """Задача, выполняемая в текущем рабочем потоке (или ``None``)."""
     return getattr(_CURRENT_TASK, "handle", None)
+
+
+def finished_task_elapsed():
+    """Сколько работала задача, чей ``on_done`` сейчас выполняется.
+
+    Вне завершающего callback'а возвращает ``0.0``. Измеряется только
+    выполнение ``fn``, без ожидания в очереди и доставки события в UI.
+    """
+    return float(_CALLBACK_TIMING.elapsed or 0.0)
 
 
 def _safe_call(label, callback, *args):
@@ -136,6 +153,7 @@ class TaskHandle:
         self.duplicate_count = 0
         self.started_at = 0.0
         self.finished_at = 0.0
+        self._work_elapsed = 0.0
         self.relay = None
         self._worker_result = None
         self._worker_error = None
@@ -449,6 +467,7 @@ class TaskService:
         _CURRENT_TASK.handle = handle
         result = None
         error = None
+        work_started = time.perf_counter()
         try:
             result = handle.fn(
                 lambda message: relay.log.emit(str(message))
@@ -460,6 +479,7 @@ class TaskService:
             except Exception:
                 pass
         finally:
+            handle._work_elapsed = time.perf_counter() - work_started
             _CURRENT_TASK.handle = None
             handle._worker_result = result
             handle._worker_error = error
@@ -519,8 +539,13 @@ class TaskService:
                 relay.deleteLater()
             handle.publish(notify=False)
 
-            for callback in handle.done_callbacks():
-                _safe_call("on_done", callback, result, error)
+            previous_elapsed = _CALLBACK_TIMING.elapsed
+            _CALLBACK_TIMING.elapsed = handle._work_elapsed
+            try:
+                for callback in handle.done_callbacks():
+                    _safe_call("on_done", callback, result, error)
+            finally:
+                _CALLBACK_TIMING.elapsed = previous_elapsed
 
             # Зависимые задачи стартуют после on_done: их side effects уже
             # видны, а состояние операции остаётся завершённым.

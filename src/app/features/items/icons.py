@@ -278,15 +278,10 @@ class ItemIconService:
                     ),
                     label="Иконки предметов",
                 )
-                decoded, errors = self._decode_results(results)
-                if errors and not decoded:
-                    if log:
-                        log(
-                            "Предметы: пул не прочитал иконки, "
-                            "повторяю в основном процессе"
-                        )
-                    return self._decode_sequential(jobs, log, progress)
-                return decoded, errors
+                # Ошибка конкретной иконки (нет файла/битый DDS) — это
+                # штатный результат worker'а, а не поломка пула. Повторять
+                # такие задания в основном процессе незачем.
+                return self._decode_results(results)
             except ProcessCancelled:
                 raise
             except Exception as exc:

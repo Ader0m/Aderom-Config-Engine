@@ -1791,11 +1791,26 @@ class PlatformApi(
                 % failed.path
             )
 
-    def _log_slow_view(self, kind, title, content_elapsed, tab_elapsed):
+    def _log_slow_view(
+        self,
+        kind,
+        title,
+        resolve_elapsed,
+        content_elapsed,
+        tab_elapsed,
+    ):
         """Диагностика: показать, сколько заняла отрисовка вкладки."""
         total = content_elapsed + tab_elapsed
         if total >= 0.5:
             self.log(
-                "[%s] отрисовка %.2f s (контент %.2f, вкладка %.2f): %s"
-                % (kind, total, content_elapsed, tab_elapsed, title)
+                "[%s] отрисовка %.2f s (контент %.2f, вкладка %.2f), "
+                "резолв %.2f s: %s"
+                % (
+                    kind,
+                    total,
+                    content_elapsed,
+                    tab_elapsed,
+                    resolve_elapsed,
+                    title,
+                )
             )

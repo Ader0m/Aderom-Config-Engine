@@ -18,7 +18,7 @@ from ui.platform.operations import (
     RUNNING,
     OperationRegistry,
 )
-from ui.platform.tasks import TaskService, current_task
+from ui.platform.tasks import TaskService, current_task, finished_task_elapsed
 from ui.platform.sdk_bridge.tasks import TaskApiAdapter
 
 
@@ -95,6 +95,31 @@ class TaskServiceTest(unittest.TestCase):
                 for thread in callback_threads
             )
         )
+
+    def test_finished_task_elapsed_available_only_in_on_done(self):
+        service = TaskService()
+        self.addCleanup(service.shutdown, 1000)
+        done = []
+        elapsed_in_callback = []
+
+        def work(_log):
+            time.sleep(0.05)
+            return "ok"
+
+        def on_done(result, error):
+            elapsed_in_callback.append(finished_task_elapsed())
+            done.append((result, error))
+
+        self.assertEqual(finished_task_elapsed(), 0.0)
+        service.run(work, on_done=on_done)
+        self.assertTrue(
+            self._wait_until(lambda: done),
+            "on_done не был вызван",
+        )
+
+        self.assertEqual(done, [("ok", None)])
+        self.assertGreaterEqual(elapsed_in_callback[0], 0.04)
+        self.assertEqual(finished_task_elapsed(), 0.0)
 
     def test_wait_does_not_return_before_on_done(self):
         service = TaskService(max_workers=1)

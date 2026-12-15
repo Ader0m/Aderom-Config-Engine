@@ -97,6 +97,28 @@ class ItemIconTest(unittest.TestCase):
         )
         self.assertEqual(result[3][1].rgba, b"\xff\xff\xff\xff")
 
+    def test_pool_per_icon_errors_do_not_retry_sequentially(self):
+        if not can_spawn_processes():
+            self.skipTest("spawn недоступен в этом окружении")
+        executor = ProcessExecutor(workers=2)
+        self.addCleanup(executor.shutdown)
+        bad = self.root / "bad.dds"
+        bad.write_bytes(b"broken")
+        service = _service(process_executor=executor)
+
+        def fail_sequential(*_args, **_kwargs):
+            raise AssertionError("неудачные иконки не должны повторяться")
+
+        service._decode_sequential = fail_sequential
+        requests = [
+            ("first", bad, 0, 0, 1, 1),
+            ("second", bad, 1, 0, 1, 1),
+            ("third", bad, 0, 1, 1, 1),
+            ("fourth", bad, 1, 1, 1, 1),
+        ]
+
+        self.assertEqual(service.load("catalog", requests), ())
+
     def test_reports_structured_progress(self):
         service = _service(workers=1)
         requests = [
