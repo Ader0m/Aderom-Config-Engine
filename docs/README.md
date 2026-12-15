@@ -1,6 +1,6 @@
 # ACE — документация
 
-Дата: 14.12.2026.
+Дата: 15.12.2026.
 
 Это единственная точка входа в документацию ACE. Здесь описаны карта
 документов, текущее состояние и обязательный протокол для AI-агента.
@@ -11,7 +11,6 @@
 |---|---|
 | `README.md` | Вход в проект для человека и AI: обзор, архитектура, запуск проверок |
 | `docs/README.md` | Карта, текущий режим, протокол для AI |
-| `docs/План обязательных изменений.md` | Приоритеты и очередь обязательных изменений по устранению дублей |
 | `docs/Целевая архитектура приложения.md` | Целевая архитектура, инварианты, ADR |
 | `docs/Целевая архитектура модулей.md` | Контракт модулей, lifecycle, capabilities, SDK |
 | `docs/Инструкция для нейросети — работа с приложением.md` | Слои, запреты, операции, кэш, патчи, тесты, stop-условия |
@@ -19,6 +18,7 @@
 | `docs/architecture/rules.json` | Единственный реестр архитектурных правил и их проверок |
 | `docs/architecture/windows.json` | Реестр окон: owner, kind, spec_key |
 | `docs/architecture/legacy-baseline.json` | Legacy-долг по правилам; ratchet только вниз |
+| `docs/architecture/public-api.json` | Снимок публичного API и версии SDK для проверки `API-003` |
 | `docs/Верификация движка X-Ray_ От C++ к Python — как воспроизвести идентичную логику генерации конфигураций без запуска игры.pdf` | Справочная верификация движка |
 | `docs/Карта горячих клавишь.txt` | Пользовательские горячие клавиши |
 
@@ -43,13 +43,30 @@ baseline — в `docs/baseline/`. Архив не является источн�
 | Этапы 0–7 | завершены |
 | Этап 8 | 8.1–8.2, 8.4–8.6 выполнены; **8.3 (19023/19024) открыт**; боевой release gate не объявлен |
 | Этап 9 | 9.1–9.6 выполнены; поколенческая очистка кэша остаётся отдельным пунктом |
+| P0-10 | `PATH-KEY-SWEEP` выполнен: `path_key` применён к `file_subtree_signature`, `WorkspaceSession.root_for/roots_for`; overlay-ревизия UI и `TreeServices` согласована; ADR-61/PERF-001 закрывают доступ к полному токену overlay из UI; SDK `0.25.0` не менялся |
+| P1-04 | `READ-API-UNIFY` выполнен (ADR-54, SDK `0.22.0`) |
+| P1-05 | `WRITE-API-UNIFY` выполнен (ADR-55, SDK `0.23.0`) |
+| P1-06 | `PARSER-UNIFY` выполнен (ADR-56, SDK `0.24.0`) |
+| P1-07 | `COMMANDS-CLEANUP` выполнен (ADR-57, публичный SDK не менялся, `0.24.0`) |
+| P1-08 | `OVERLAY-SIGNATURE` выполнен (ADR-58, SDK `0.25.0`) |
+| P1-09 | `CACHE-SERVICE` выполнен (ADR-59, публичный SDK не менялся, `0.25.0`) |
+| Контракт модулей | Удалён избыточный `optional_requires`; необязательная зависимость выражается только capability через `optional_needs` (ADR-64, SDK `0.26.0`) |
+| P2-01 | `DRAFT-WRITERS` выполнен: единые писатели черновиков, сериализатор и кэш `line_sources` в `DraftStore`; публичный SDK не менялся (`0.25.0`) |
+| P2-02 | `EDIT-ENGINE` выполнен: единый движок правки строк/полей/секций в `core.patching.ltx.document`, `app.documents` делегирует через порт, карточка без `edit_section_text`/inline-подгонки `line_sources`; публичный SDK не менялся (`0.25.0`) |
+| P2-03 | `PROJECT-LIFECYCLE` выполнен: единый сценарий create/load/delete/close/flush в `ProjectService`, `create` не вызывает внутренний `load`, `save_tabs`/`load_tabs` выполняются в фоновых задачах жизненного цикла, UI получает готовые записи вкладок; публичный SDK не менялся (`0.25.0`) |
+| P2-04 | `TASK-DEDUP` выполнен: единый `_run_task`-контракт в модулях и UI-контроллерах, один helper зависимостей `vfs.rebuild`/`vfs.prebuild`, локальные `_running`/`_inflight`/поколения и `_entry_refresh_tokens` удалены; single-flight/отмена/ревизия в `operation_key` принадлежат `TaskService`; публичный SDK не менялся (`0.25.0`) |
+| P2-05 | `SEARCH-UNIFY` выполнен: единый движок и агрегация VFS-поиска в `core.tools.text_search` (`search_text_files`, `search_text_file_job`), `app.search.VfsSearchService` — процессный адаптер без собственной агрегации, UI вызывает только `search_service.search_text` без fallback; один `EditorFindBar` для raw/resolved редакторов, дубль `ResolvedFindBar` удалён; публичный SDK не менялся (`0.25.0`) |
+| P2-06 | `INFRA-HELPERS` выполнен: единые XML/строковые, safe filename, app root/config dir и theme/hint helper-ы, один `write_json_atomic`; helper-ы для `app` доступны через внутренние порты `core.api.*` (ADR-60); публичный SDK `0.25.0` не менялся |
+| P2-08 | `META-HELPERS` выполнен: единый rollback метаданных (`_update_project_metadata`), единый change-map scheduler для text/resolved, asset-предпросмотр через `ProjectAssetRegistry.relative_for_path`, единственный `resolved_key`-резолвер; публичный SDK `0.25.0` не менялся |
+| P2-07 | `OGG-STATE` выполнен: вкладка `.ogg` не хранит `_saved_data/_saved_text`, dirty/сохранённое состояние принадлежит черновику проекта; один parse-payload helper; один revision-aware `PROJECT_SAVED`-обработчик; публичный SDK `0.25.0` не менялся |
+| Дельта черновиков | Формат `line-delta-v1` (ADR-62): база `<key>.<sha>.base` + дельта строк для text/resolved, legacy-миграция с backup, единый `SectionIndex` и `SavedDraft.sections/full`, потоковая запись текста `PatchWriter`; публичный SDK `0.25.0` не менялся |
 | Проверка | `python -m tools.verify` (pytest, compileall, `git diff --check`, arch-ratchet) |
-| SDK | `0.18.0`; публичный набор — `sdk.__all__` по allowlist |
+| SDK | `0.26.0`; публичный набор — `sdk.__all__` по allowlist |
 | Запись патчей | **экспериментальная**: `PATCH_WRITE_EXPERIMENTAL=True` (ADR-37); откат — `False`; паритет 19023/19024 не подтверждён |
-| Данные проекта | схема `3`; one-time forward migration с backup; карта изменённых строк черновиков |
+| Данные проекта | схема `3`; one-time forward migration с backup; карта изменённых строк черновиков; черновики текста/resolved — база + дельта строк `line-delta-v1` (ADR-62) |
 | Кэш | `generated/cache-v2/*`; старый кэш не читается и удаляется при старте |
 | Снимок VFS | `WorkspaceSession.snapshot_id`; смена overlay — новая ревизия |
-| Патч и снимок | план предпросмотра и `expected_snapshot_id` записи привязаны к `forest.cache_id` (ADR-22); правки проекта отсекает `revision_token` |
+| Патч и снимок | план предпросмотра и `expected_snapshot_id` записи привязаны к `forest.cache_id` (ADR-22); правки проекта отсекает токен предпросмотра на основе `overlay.revision_token` (`ace-overlay-v2`, ADR-58/61/63; в UI не читается) |
 
 ### LTX Override и наследуемые значения
 
@@ -79,14 +96,185 @@ baseline — в `docs/baseline/`. Архив не является источн�
 - При загрузке проекта отсутствующие карты изменённых строк черновиков
   пересчитываются фоновыми задачами; готовые диапазоны применяются к
   уже открытым вкладкам (`EditorTabs.set_change_ranges`).
+- Открытие, синхронизация и перезагрузка проекта обновляют resolved-
+  вкладку единым `refresh_resolved_view`: сохраняются `change_ranges`,
+  `sources_visible`, dirty-состояние и позиция просмотра; перезагрузка
+  обрабатывает каждую вкладку один раз.
+- Текстовые и resolved-черновики хранятся как база + дельта строк
+  (`line-delta-v1`, ADR-62): `DraftStore` пишет базу один раз и
+  перезаписывает только дельту; `section_index` даёт список секций,
+  затронутых переходом от предыдущего сохранения, в
+  `SavedDraft.sections/full`. `stage_text_draft` не сериализует payload в
+  UI-потоке: дельта и section-scope считаются в worker'е. Сохранение и
+  автосохранение не снимают dirty, не публикуют устаревший
+  `PROJECT_SAVED` и не разрешают waiter по старой ревизии; отложенный
+  запрос сохраняет последний текст.
+- `ProjectOverlay.revision_token` (ADR-63, версия `ace-overlay-v2`):
+  digest `line_sources` кэшируется на overlay и разделяется scoped-
+  проекциями; повторные ключи резолвера/каталога после сохранения не
+  пересчитывают миллион строк. Активация пустого проекта без изменённых
+  путей не вызывает полную инвалидацию кэша и лишнюю предсборку дерева.
+- Сохранение resolved-документа идёт только через общего resolved-writer
+  и общую очередь `request_project_save`/`ProjectService`
+  (`SavedDraft kind="resolved"`, без прямых записей JSON из UI/модулей):
+  no-op сохранение не увеличивает `revision`; `write_staged_draft == False`
+  и ошибка пачки не оставляют частично помеченных сохранёнными
+  черновиков; `mark_clean`/`mark_saved` не применяют устаревший текст.
+- Запись текстовых черновиков сведена к одному async
+  `ctx.documents.save_text_draft(...)` (ADR-55, SDK `0.23.0`): один
+  файл — `(path, text, on_done=..., original_text=...)`, пачка —
+  `(((path, text), ...), on_done=...)` с атомарным откатом. Ctrl+S,
+  автосохранение, закрытие, single/batch идут через одну платформенную
+  очередь (`ProjectSaveQueue`) и `ProjectService`: один активный воркер
+  на путь, single во время batch и повторные вызовы не создают второй
+  воркер (pending-замена сохраняет последний текст, в том числе перед
+  закрытием/сменой проекта), откат пачки не перезаписывает более новую
+  правку, а инвалидация после сохранения везде идёт через
+  `_invalidate_saved_paths` без `mark_preview_stale`. Старые
+  `write_project_text*` удалены без shim'ов; модули не содержат
+  собственных очередей `_text_save_jobs`/`_field_jobs`.
+- Сохранение asset-черновика (`ctx.projects.save_project_asset`) — один
+  вызов: черновик обновляется в памяти, а JSON пишется общей очередью
+  `request_project_save` в фоне (`SavedDraft kind="asset"` с
+  `revision`/`size`); async-результат передаётся через
+  `on_done(ok, error)` в UI-потоке (ADR-55). OGG не делает
+  `update_project_asset + save_project_asset`. Asset-пути учитываются в
+  `changed_paths` и инвалидации после сохранения (`_invalidate_saved`).
+- Инвалидация кэшей идёт только через фасад
+  `_invalidate_paths`/`_invalidate_resolver_cache` с единой политикой
+  `mark_preview_stale`; контроллеры не вызывают `cache_control`
+  напрямую, а смена/удаление проекта и откат инвалидируют кэш и
+  помечают предпросмотр устаревшим ровно один раз.
+- Фоновые задачи сведены к единому контракту `_run_task` (operation_key,
+  title, owner/адаптер owner для модуля, depends_on, on_log,
+  кооперативная отмена предыдущего handle, обработка ошибки запуска):
+  модульные пакеты используют общий для пакета `TaskRunnerMixin`
+  (`modules/*/tasks.py`), UI-контроллеры — `ui.platform.task_runner`.
+  Активные зависимости `vfs.rebuild`/`vfs.prebuild` вычисляет один helper
+  (`active_vfs_dependencies` в UI и `_vfs_dependencies` в модулях);
+  локальные `_running`/`_inflight`/генерации, `_entry_refresh_tokens`,
+  `_scan_revision`/`_filter_revision`/`_drop_revision`/`_fields_revision`,
+  `_request_seq`/`_stale_seq`/`_project_seq`/`_root_resolve_seq` и
+  прямые `tasks.run` в модулях/контроллерах удалены. Single-flight и
+  отмена принадлежат `TaskService`; заменяющие операции включают
+  уникальный токен запроса в `operation_key`, а устаревший результат
+  отбрасывается по отменённому handle/снимку/проекту.
+- Все VFS/проектные и доменные кэши сведены к `CacheService` (ADR-59):
+  каталоги секций/include/цветов/локализации (`catalog.*`), XML-файлы,
+  зависимости, скрипты и DXML (`xml.*`), ключи и результаты резолва
+  (`resolve.*`), VFS-пути (`vfs.resolve`), имена патч-модов
+  (`patching.names`, ограниченный LRU), предпросмотр патча
+  (`project.preview`, ограничен 128 записями/32 млн символов), item- и
+  localization-кэши. Ключ включает версию правил и `snapshot_id`;
+  legacy single-flight и ручные кэши (`_inflight`, `_key_cache`,
+  `_dep_cache`, `_preview_cache`, модульные `_fields_cache`,
+  `_entry_blocks`, `_entry_refresh_inflight`) удалены; single-flight
+  вычислений выполняет только `CacheService.get_or_compute`.
+- Открытие файла сведено к каноническому `open_document(path, *,
+  context, line=None, search=None, raw=False, quiet=False,
+  request_id=None, owner=None)` (ADR-51, SDK `0.19.0`): дерево,
+  контекстные меню, граф, карточка и SDK-методы вызывают только его;
+  `FileOpenHandler` — явный абстрактный контракт, `TabSpec`/`open_tab`
+  несут `source_path` и `request_id`. Старые входы открытия и
+  `DocumentViewerApi`/`document.viewer.*` удалены без shim'ов.
+- Открытие resolved-вкладок сведено к одному
+  `ctx.documents.open_resolved_tab(..., document_format=None)` для LTX/XML
+  и одному `ctx.documents.open_resolved_document(tab_id, line_number=None)`
+  (ADR-52, SDK `0.20.0`); `open_xml_resolved_tab` и
+  `ensure_resolved_document` удалены из публичного контракта и адаптеров.
+  Общая фабрика `sdk.features.documents.make_tab_id`/`normalize_document_format`
+  строит `tab_id` для LTX/XML, сырых вкладок, карточек и модулей;
+  `item_browser` использует общий сервис `update_resolved_draft`,
+  фабрику без локальных копий и единый raw-presenter (ADR-53, SDK
+  `0.21.0`). Сохранены P0-02/P0-03/P0-08: формат XML
+  при восстановлении, `sources_visible`/`change_ranges`/dirty/viewport,
+  `request_id` только своего запроса и перерезолв после `PROJECT_CHANGED`.
+- Показ сырого текста сведён к единому платформенному raw-presenter
+  `ctx.ui.show_raw_text(..., tab_id, readonly, notice, line_number,
+  request_id, owner)` (ADR-53, SDK `0.21.0`). Форматные обработчики
+  отдают только метаданные `FileOpenHandler.raw_metadata(path) ->
+  RawTextMetadata | None` (`title`, `tab_id`, `readonly`, `notice`);
+  текст читает и показывает платформа. `open_document(..., raw=True)`
+  для LTX/XML/OGG не использует generic default `TextEditorHandler`, а
+  `show_text`, `LtxFileOpener.open_raw`/`_read_raw`, `XmlFileOpener.open_raw`
+  и raw-параметр `FileOpenRouter.open` удалены без shim'ов.
+- Чтение пользовательских данных сведено к единому
+  `ctx.documents.read_effective_text(path) -> EffectiveText` и
+  `ctx.documents.read_effective_bytes(path) -> EffectiveBytes`
+  (ADR-54, SDK `0.22.0`). DTO несут `has_draft` и `exists` и различают
+  отсутствие черновика и существующий пустой черновик; пустой черновик не
+  подменяется оригиналом. Удалены `DocumentApi.read`/`read_project_text`,
+  `PlatformApi.document_text`/`read_project_asset`,
+  `ProjectApi`/`ProjectAssetsApi.read_project_asset` и
+  `CoreApi.read_text`/`read_xml_text`; модули не содержат прямых
+  `Path.read_*` и fallback-чтений. `LtxFileOpener._read_raw` отсутствует
+  (ADR-53), сырой текст читает платформа через `read_effective_text`.
+- Правка строк/полей/секций LTX сведена к единому движку
+  `core.patching.ltx.document` (`apply_line_edit`, `edit_ltx_field`,
+  `fit_sources`, `prepare_line_edit`); `app.documents` использует его через
+  порт `core.api.documents`, `ResolvedDocumentSession` строит полевые
+  правки тем же движком, а карточка `item_browser` не содержит отдельной
+  `edit_section_text` и inline-подгонки `line_sources`. Публичная функция
+  `edit_section_text` осталась только тонким адаптером порта к движку;
+  публичный SDK не менялся.
+- Разбор LTX/DLTX/секций/строк сведён к каноническому парсеру ядра
+  `core.patching.ltx.document` и SDK-проекции `sdk.features.documents`
+  (`parse_ltx_document`, `parse_section_header`, `parse_key_line`,
+  `parse_value`, `split_csv`, `strip_comments`, `declared_sections`,
+  `section_at_line`, `section_bounds`, `section_block`, `field_line`;
+  ADR-56, SDK `0.24.0`). Модули и `app/features/items/catalog.py`
+  используют проекцию и не содержат частных парсеров; удалены
+  `ItemViewerFeature._section_block`, регулярный
+  `ItemCatalogService._section_block` и `_parse_document`/`_SECTION_RE`/
+  `_KEY_RE` в `ogg_editor/sections.py`, а `core/tree/graph.py` переведён
+  на ядровый разбор заголовков/ключей. Повторный `parse_key_line` в ядре
+  удалён; `section_block` возвращает блок последнего объявления секции;
+  зеркальные функции проверяются parity-тестами с ядром и `Resolver4`.
+  Семантика `Resolver4` и формат данных не менялись.
 - Именованные сырые вкладки (DLTX-патчи) восстанавливаются с прежним
   `tab_id`: маршрут открытия `.ltx` выбирает resolved-обработчик и не
   подменяет сырую вкладку.
+- Открытие `.ogg` из дерева, проводника и через `audio.ogg.editor`
+  идёт общим маршрутом `FileOpenRouter` → `SoundOpenHandler` →
+  `ogg_editor.open`; обработчик возвращает реальный результат команды.
+  Фоновые задачи проводника (`scan/filter/fields/section_drop`) включают
+  ревизию в `operation_key`, отменяют предыдущую задачу и не применяют
+  устаревший результат. Вкладка `.ogg` хранит только UI-состояние:
+  данные и dirty-состояние принадлежат черновику проекта
+  (`ctx.projects`/`ctx.documents`); `PROJECT_SAVED` обрабатывает один
+  revision-aware обработчик модуля, а загрузка и внешняя правка
+  разбирают payload одним helper-ом.
 - Каталог записи патч-мода запоминается в `config/app.json`
   (`last_patch_dir`); диалог открывается в нём.
-- Notepad++ открывает файлы с `-ro`, если активного проекта нет:
-  внешний редактор не сохраняет правки в файл, который пользователь
-  считает проектным.
+- Notepad++ всегда открывает файлы с `-ro`: внешний редактор не
+  сохраняет правки в оригиналы ни при активном проекте, ни без него.
+  Сборка+открытие resolved идёт единым платформенным путём
+  (`platform.assemble:*`); `base` вызывает каноническую команду
+  `platform.assemble_open`.
+- Команды и действия сведены к одному обработчику (ADR-57): удалены
+  мёртвые `common.*`, дубль `base.assemble_open`, неиспользуемые
+  `base.open_*` и дубль `item_browser.open_item_card`; меню,
+  контекстные/файловые действия и команды ссылаются на один метод.
+  «Открыть исходный файл» и «Открыть в Notepad++» для всех файлов
+  принадлежат платформе; `base` оставляет только LTX/XML-действия и
+  `base.section_graph`. Публичный SDK и `SDK_VERSION` (`0.24.0`) не
+  менялись.
+- Ревизия и подпись overlay сведены к одному источнику —
+  `ProjectOverlay.revision_token` (ADR-58, SDK `0.25.0`): всегда
+  непустой канонический SHA1 содержимого overlay, включая `source_files`,
+  `resolved_edits` с `line_sources`, `new_files`, `asset_files` и
+  `new_assets`; `revision` и `core.api.cache.project_overlay_signature`
+  читают то же значение. `OverlayBuilder` не считает собственный токен,
+  `overlay_content_signature` и дублирующие SHA1 в XML-резолвере и
+  `patching/targets.py` удалены; проекции ядра идут через
+  `ProjectOverlay.scoped`. `PreviewSnapshot.capture` один раз строит
+  снимок и канонический overlay; токен предпросмотра использует
+  `overlay.revision_token`, а `build_preview`/`preview_revision_token`/
+  `write_preview` проверяют один и тот же токен (включая asset-only
+  правки). По ADR-61 полный токен overlay читается/считается только в
+  фоновых задачах; UI для инвалидации и ключей использует монотонную
+  `ProjectService.content_revision` и не блокирует поток хешированием.
+  Схема проекта и формат данных не менялись.
 - `===INSTALL===.ps1` отказывается устанавливать ACE, пока запущен
   `ModOrganizer` (MO2): установка меняет `ModOrganizer.ini` и `gamedata`.
 - Опасные изменения патча больше не подтверждаются отдельной модалкой
@@ -116,23 +304,59 @@ baseline — в `docs/baseline/`. Архив не является источн�
   `app/features/items/scope_variants.py`; DTO и capability `items.catalog`
   расширены аддитивно (`ItemWeaponScopeGroup`, `ItemWeaponScopeVariant`,
   `ItemCatalog.scope_groups`, `ItemCatalog.scope_field_keys`,
-  `build_weapon_scope_variant`), SDK `0.18.0`.
+  `build_weapon_scope_variant`), SDK `0.18.0`; канонический вход
+  открытия и единый `FileOpenHandler` — ADR-51, SDK `0.19.0`; единый
+  вход resolved-вкладок и общая фабрика `tab_id` — ADR-52, SDK `0.20.0`;
+  единый raw-presenter и метаданные форматов — ADR-53, SDK `0.21.0`;
+  единый API чтения effective-текста/байтов — ADR-54, SDK `0.22.0`;
+  единый write API черновиков (`save_text_draft`, resolved через очередь,
+  asset-save с async-результатом) — ADR-55, SDK `0.23.0`; единый
+  LTX/DLTX-парсер и SDK-проекция разбора (`sdk.features.documents`) —
+  ADR-56, SDK `0.24.0`; единый канонический токен overlay и снимка
+  предпросмотра — ADR-58, SDK `0.25.0`.
+
+### Атомарная запись JSON
+
+- Настройки приложения (`config/app.json`), раскладка окон, предпочтения
+  открытия, `config/modules.json` и метаданные проекта пишутся только
+  через `app.json_io.write_json_atomic`.
+- Временный файл получает имя `<name>.tmp.<pid>.<tid>`, при ошибке
+  удаляется, целевой файл заменяется атомарным `os.replace`.
+
+### Общие инфраструктурные helper-ы
+
+- XML-экранирование/разэкранирование и разбор атрибутов тегов —
+  `core.xml.text`; строковые таблицы пишутся только через
+  `core.localization.append_localization_strings` и
+  `localization_string_ids`.
+- Безопасное имя файла/тега — `core.tools.text.safe_filename_component`;
+  каталог portable-приложения и кандидаты `configs` —
+  `app.paths.application_root`/`config_dir_candidates`; каталог снимка —
+  `core.tools.fs.forest_config_dir`.
+- Тема и подсказки используют общие `theme_service()`/палитру и
+  helper-ы `ui.platform.hints.helpers`/`triggers.token_end`.
+- Метаданные активного проекта меняются только через
+  `ProjectService._update_project_metadata` с откатом при ошибке
+  записи. Карта изменённых строк text/resolved планируется одним
+  `_schedule_change_map`; asset-путь в предпросмотре считает
+  `ProjectAssetRegistry.relative_for_path`; ключ resolved-черновика
+  строит только `app.projects.models.resolved_key`.
 
 ### Открытые пункты
 
 - 8.3: 19023/19024 не локализовано; нужен игровой дамп.
 - Поколенческая очистка дискового кэша.
 - GAP-6: ручная очистка `.migration_backup_*`.
-- Legacy-долг `getattr`/`callable` зафиксирован в
-  `docs/architecture/legacy-baseline.json`; новые нарушения не
-  допускаются. UI-доступ к патч-моделям и UI-diff закрыты.
+- Активного legacy-долга `getattr`/`callable` в
+  `docs/architecture/legacy-baseline.json` нет (`counts: {}`); новые
+  нарушения не допускаются. UI-доступ к патч-моделям и UI-diff закрыты.
 - Legacy-конструкторы `cache`/`resolved_cache` — test-only; полное
   удаление отдельным решением.
 - UI-поток: `tests/test_ui_thread_contract.py` печатает тяжёлые вызовы
   вне `ctx.tasks` и замеры больших списков; ориентиры 50/16 мс —
   стремление, отчёт — `generated/ui-thread-budget.txt`.
-- UI-поток: атомарная запись нескольких черновиков закрыта ADR-43
-  (`write_project_texts_async`), правка строки — ADR-44
+- UI-поток: атомарная запись нескольких черновиков закрыта ADR-43 и
+  сведена к единому `save_text_draft` ADR-55, правка строки — ADR-44
   (`apply_resolved_line_edit_async`). Открытие сырого LTX, загрузка
   вкладки OGG, чтение текста по умолчанию и добавление/правка OGG
   вынесены в `ctx.tasks`; статический отчёт
@@ -142,12 +366,18 @@ baseline — в `docs/baseline/`. Архив не является источн�
   selections на каждое сообщение; дерево файлов кэширует иконки,
   наполняет папки порциями по 100 элементов за проход event loop и
   перекрашивает только изменившиеся пути проекта.
-- Переименование в карточке предмета правит строку по номеру из
-  `ItemEntry`; полный разбор `system.ltx` не выполняется. Замер
-  `prepare_line_edit` на 6.4 МБ: ~27 мс вместо ~1.7 с у полного разбора.
-- Остаточный UI-долг: финальная запись asset-черновика OGG идёт через
-  UI-bound `ProjectAssetsApi`; для полного выноса нужен async asset API
-  (отдельное изменение контракта).
+- Переименование и правка поля в карточке предмета при известном
+  `ItemEntry.line_number` идут точечной правкой строки и не разбирают
+  `system.ltx` полностью. Если адрес поля неизвестен, полный разбор
+  выполняется в `ProcessExecutor`, а не в `TaskService`/UI.
+- Первое изменение текста предмета создаёт project-XML, после чего
+  `inv_name`/`inv_name_short` (или `description`) правятся по номерам
+  строк из карточки, а не через полный `edit_ltx_field`.
+- Процессные правки resolved-документа передают только текст, секцию и
+  новое значение: карта `line_sources` (миллион ссылок для `system.ltx`)
+  и разобранный `LtxDocument` через IPC не пересылаются. Родитель
+  прикрепляет прежнюю карту источников к готовому тексту; это убирает
+  многомегабайтный pickle и GIL-паузу при первом изменении карточки.
 - GIL-долг: `TaskService` остаётся пулом потоков для I/O и лёгких задач.
   Для CPU-heavy Python в `app.processes` есть общий `ProcessExecutor`
   (spawn-пул): каталог предметов, DDS-иконки и semantic diff resolved-
@@ -159,8 +389,9 @@ baseline — в `docs/baseline/`. Архив не является источн�
   выбранный лимит. В замороженной сборке вызывается
   `multiprocessing.freeze_support()`, поэтому spawn остаётся доступен.
 - Медленная ветка `prepare_field_edit` (полный разбор без готового
-  `parsed`) и семантический анализ resolved-черновиков в предпросмотре
-  патча также идут через `ProcessExecutor`.
+  `parsed`), подготовка строки resolved-документа и семантический анализ
+  resolved-черновиков в предпросмотре патча также идут через
+  `ProcessExecutor`.
 - Планирование/генерация patch preview и полный Resolver4 round-trip
   также могут выполняться через `ProcessExecutor`: процессные worker'ы
   `core.api.patch_jobs` создают `PatchServices`/адаптер внутри процесса,
@@ -173,9 +404,14 @@ baseline — в `docs/baseline/`. Архив не является источн�
 - Для модулей добавлен `ctx.tasks.run_process(fn, *args, ...)`
   (ADR-47, SDK `0.17.0`): top-level picklable CPU-функция выполняется в
   общем процессе, а operation/owner/отмена остаются у `TaskService`.
-- Полнотекстовый поиск по VFS (`Ctrl+Shift+F`) проверяет файлы через
-  `ProcessExecutor` (`app.search.VfsSearchService`); прогресс, отмена и
-  `snapshot_id`/`overlay_revision` остаются у `TaskService`.
+- Полнотекстовый поиск по VFS (`Ctrl+Shift+F`) имеет один канонический
+  движок и агрегацию `core.tools.text_search.search_text_files`
+  (`search_text_file_job` — проверка файла); `app.search.VfsSearchService`
+  только исполняет пачку файлов через `ProcessExecutor`. Прогресс, отмена и
+  `snapshot_id`/`overlay_revision` остаются у `TaskService`; UI вызывает
+  единственный `search_service.search_text` без fallback на синхронный
+  `TreeServices.search_text`. Поиск внутри файла во всех редакторах идёт
+  через одну панель `EditorFindBar` с общим debounce и навигацией.
 - Core-построение графа связей также ушло в процесс
   (`core.api.graph_jobs`): module contributors собираются в родителе
   поверх готового `SectionGraph`. Граф читает только уже подготовленный
@@ -193,21 +429,26 @@ baseline — в `docs/baseline/`. Архив не является источн�
 исключение. Legacy-конструкторы `cache`/`resolved_cache` используются
 только в standalone/тестах; production работает через `cache_service`.
 
-Машинный список legacy-долга — `docs/architecture/legacy-baseline.json`.
-Baseline может только уменьшаться; рост — ошибка `tools/arch.py check`.
+Машинный список legacy-долга — `docs/architecture/legacy-baseline.json`
+(сейчас `counts` пуст, активных исключений нет). Baseline может только
+уменьшаться; рост — ошибка `tools/arch.py check`.
 
 ---
 
 ## 3. Протокол AI-агента
 
-1. Прочитай `README.md` и `AGENTS.md`.
+1. Прочитай `README.md`, `AGENTS.md`, релевантные целевую архитектуру и
+   инструкцию.
 2. Перед правкой выполни `python -m tools.arch plan <paths>`.
 3. Проведи инвентаризацию дублей и зафиксируй канонический вход.
 4. Заполни карточку изменения: `Layer / Owner / Canonical entry /
-   Duplicate audit / Public API / Snapshot / Heavy op / Tests / Rules /
-   ADR`.
-5. После правки выполни `python -m tools.verify`.
-6. Задача не выполнена, пока `verify` не напечатал `ARCH OK`.
+   Duplicate audit / Data / Public API / Snapshot / Heavy op / Tests /
+   Rules / ADR`.
+5. После выполнения задачи обязательно актуализируй затронутые текущие
+   документы: карту, статус, ссылки, примеры API, README и инструкции.
+   Нормативные изменения целевой архитектуры/ADR — только через STOP.
+6. Перед завершением выполни `python -m tools.verify`.
+   Задача не выполнена, пока `verify` не напечатал `ARCH OK`.
 
 Инструкции:
 

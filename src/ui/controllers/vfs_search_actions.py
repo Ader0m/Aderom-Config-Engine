@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
 """UI-сценарий поиска по содержимому собранного VFS.
 
-Поиск выполняется в фоновой задаче; файлы проверяет процессный
-``VfsSearchService``. Окно не читает файлы и не знает о ядре: сценарий
-передаёт ему готовые совпадения и открывает выбранный файл через
-штатный маршрутизатор.
+Поиск выполняется в фоновой задаче; файлы проверяет процессный адаптер
+единого движка ``VfsSearchService``. Окно не читает файлы и не знает о
+ядре: сценарий передаёт ему готовые совпадения и открывает выбранный
+файл через штатный маршрутизатор. Собственного синхронного fallback'а у
+UI нет.
 """
 
 from __future__ import annotations
@@ -16,11 +17,12 @@ from sdk.contracts.events import Events, PLATFORM_OWNER
 from sdk.ui import WindowSpec
 
 from ..platform.operations import CANCELLED
+from ..platform.task_runner import TaskRunnerMixin, active_vfs_dependencies
 from ..platform.tasks import current_task
 from ..vfs_search import VfsSearchDialog
 
 
-class VfsSearchAction:
+class VfsSearchAction(TaskRunnerMixin):
     """Фоновый поиск строки по содержимому всех текстовых файлов VFS."""
 
     COMMAND = "platform.vfs_search"
@@ -28,12 +30,9 @@ class VfsSearchAction:
 
     def __init__(self, api, services, tasks, search_service=None):
         self.api = api
-        self.services = services
         self.tasks = tasks
         self.search_service = search_service
         self._dialog = None
-        self._request_seq = 0
-        self._active_key = ""
         self._result_snapshot = ""
         self._result_overlay = ""
         self._subscriptions = [
@@ -87,30 +86,30 @@ class VfsSearchAction:
         )
 
     def _on_dialog_closed(self):
-        self._request_seq += 1
-        if self._active_key:
-            self.api.cancel_operation(self._active_key)
-            self._active_key = ""
+        self._cancel_active_searches()
         self._result_snapshot = ""
         self._result_overlay = ""
 
     def _invalidate_results(self, message):
-        self._request_seq += 1
-        if self._active_key:
-            self.api.cancel_operation(self._active_key)
-            self._active_key = ""
+        self._cancel_active_searches()
         self._result_snapshot = ""
         self._result_overlay = ""
         if self._dialog is not None:
             self._dialog.show_stale(message)
+
+    def _cancel_active_searches(self, keep=None):
+        for snapshot in self.api.operations.active():
+            key = str(snapshot.key or "")
+            if not key.startswith("vfs.search:") or key == keep:
+                continue
+            self.api.cancel_operation(key)
 
     def _current_tokens(self):
         forest = self.api.workspace.forest
         if forest is None:
             return "", ""
         snapshot = str(getattr(forest, "cache_id", "") or "")
-        overlay = self.api.project_overlay()
-        return snapshot, str(getattr(overlay, "revision_token", "") or "")
+        return snapshot, str(self.api.project.content_revision)
 
     def _result_is_current(self):
         if not self._result_snapshot and not self._result_overlay:
@@ -133,7 +132,9 @@ class VfsSearchAction:
 
         overlay = self.api.project_overlay()
         source_files = overlay.source_files
-        overlay_revision = str(overlay.revision_token or "")
+        # Ревизия overlay для ключа/снимка — монотонная ревизия
+        # содержимого проекта; полный SHA1 overlay не считаем в UI.
+        overlay_revision = str(self.api.project.content_revision)
         operation_key = self._operation_key(
             forest,
             overlay_revision,
@@ -143,12 +144,8 @@ class VfsSearchAction:
         self._result_snapshot = ""
         self._result_overlay = ""
 
-        if self._active_key and self._active_key != operation_key:
-            self.api.cancel_operation(self._active_key)
         already_running = self.api.operations.is_active(operation_key)
-
-        self._request_seq += 1
-        token = self._request_seq
+        self._cancel_active_searches(keep=operation_key)
         dialog = self._ensure_dialog()
         dialog.set_busy(query, already_running=already_running)
         self.api.set_status("Поиск по VFS: %s…" % query)
@@ -165,41 +162,29 @@ class VfsSearchAction:
             snapshot_id = str(
                 getattr(current_forest, "cache_id", "") or ""
             )
-            if self.search_service is not None:
-                return self.search_service.search(
-                    current_forest,
-                    query,
-                    source_files=source_files,
-                    case_sensitive=case_sensitive,
-                    log=log,
-                    progress=self._progress,
-                    should_stop=self._cancelled,
-                    snapshot_id=snapshot_id,
-                    overlay_revision=overlay_revision,
-                )
-            return self.services.tree.search_text(
+            if self.search_service is None:
+                raise RuntimeError("Процессный поиск по VFS недоступен")
+            return self.search_service.search_text(
                 current_forest,
                 query,
                 source_files=source_files,
                 case_sensitive=case_sensitive,
                 log=log,
-                cancel_check=self._cancelled,
                 progress=self._progress,
+                should_stop=self._cancelled,
                 snapshot_id=snapshot_id,
                 overlay_revision=overlay_revision,
             )
 
         def done(result, err):
-            if token != self._request_seq:
+            if self._was_cancelled(operation_key):
+                dialog.show_cancelled()
+                self.api.set_status("Поиск по VFS отменён", 5000)
                 return
-            if self._active_key == operation_key:
-                self._active_key = ""
+            if self._superseded(operation_key):
+                return
 
             if err is not None:
-                if self._was_cancelled(operation_key):
-                    dialog.show_cancelled()
-                    self.api.set_status("Поиск по VFS отменён", 5000)
-                    return
                 dialog.show_error(str(err))
                 self.api.set_status("Ошибка поиска по VFS")
                 self.api.log("Ошибка поиска по VFS: %s" % err)
@@ -256,33 +241,28 @@ class VfsSearchAction:
                 )
             self.api.set_status(status, 5000)
 
-        try:
-            self._active_key = operation_key
-            self.tasks.run(
-                work,
-                on_done=done,
-                on_log=self.api.log,
-                operation_key=operation_key,
-                title="Поиск по VFS: %s" % _short_query(query),
-                owner=PLATFORM_OWNER,
-                depends_on=self._dependencies,
-            )
-        except Exception as exc:
-            if self._active_key == operation_key:
-                self._active_key = ""
+        def start_error(exc):
             self._result_snapshot = ""
             self._result_overlay = ""
             dialog.show_error(str(exc))
             self.api.set_status("Ошибка поиска по VFS")
             self.api.log("Не удалось запустить поиск по VFS: %s" % exc)
+
+        launched = self._run_task(
+            work,
+            done,
+            operation_key=operation_key,
+            title="Поиск по VFS: %s" % _short_query(query),
+            owner=PLATFORM_OWNER,
+            on_log=self.api.log,
+            depends_on=self._dependencies,
+            on_error=start_error,
+        )
+        if launched is False:
             return
 
     def _dependencies(self):
-        return tuple(
-            key
-            for key in ("vfs.rebuild", "vfs.prebuild")
-            if self.api.operations.is_active(key)
-        )
+        return active_vfs_dependencies(self.api.operations)
 
     @staticmethod
     def _operation_key(forest, overlay_revision, query, case_sensitive):
@@ -301,6 +281,16 @@ class VfsSearchAction:
     def _was_cancelled(self, operation_key):
         snapshot = self.api.operations.get(operation_key)
         return snapshot is not None and snapshot.state == CANCELLED
+
+    def _superseded(self, operation_key):
+        for snapshot in self.api.operations.active():
+            key = str(snapshot.key or "")
+            if (
+                key.startswith("vfs.search:")
+                and key != operation_key
+            ):
+                return True
+        return False
 
     @staticmethod
     def _cancelled():
@@ -335,7 +325,12 @@ class VfsSearchAction:
             "Открытие: %s…" % match.relative_path,
             5000,
         )
-        self.api.request_open_file_raw_with_search(match.path, query)
+        self.api.open_document(
+            match.path,
+            context="edit",
+            raw=True,
+            search=query,
+        )
 
 
 def _short_query(query):

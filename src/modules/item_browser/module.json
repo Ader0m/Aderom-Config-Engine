@@ -7,10 +7,9 @@
   "author": "ACE",
   "entrypoint": "module:MODULE",
   "sdk": {
-    "min": "0.18.0"
+    "min": "0.26.0"
   },
   "requires": [],
-  "optional_requires": [],
   "needs": [],
   "optional_needs": [],
   "provides": [

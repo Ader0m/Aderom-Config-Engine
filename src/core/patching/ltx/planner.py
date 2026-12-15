@@ -8,6 +8,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import List, Optional
 
+from runtime_guard import heavy_operation
+
 from core.patching.ltx.changes import analyze_single_line_edit
 from core.patching.ltx.diff import DocumentDiff, diff_documents
 from core.patching.ltx.document import (
@@ -241,6 +243,7 @@ class LtxPlanner:
     def __init__(self, resolver_adapter=None):
         self.resolver_adapter = resolver_adapter
 
+    @heavy_operation("LtxPlanner.plan_document_change")
     def plan_document_change(
         self,
         source_path,
@@ -303,6 +306,7 @@ class LtxPlanner:
 
         return _build_plan(source_path, diff, target, options, forest=forest)
 
+    @heavy_operation("LtxPlanner.plan_single_line_edit")
     def plan_single_line_edit(
         self,
         source_path,
@@ -356,6 +360,7 @@ class LtxPlanner:
             forest=forest,
         )
 
+    @heavy_operation("LtxPlanner.plan_multiline_edit")
     def plan_multiline_edit(
         self,
         source_path,
@@ -413,6 +418,7 @@ class LtxPlanner:
             forest=forest,
         )
 
+    @heavy_operation("LtxPlanner.plan_text_patch")
     def plan_text_patch(
         self,
         original_path,
@@ -444,6 +450,7 @@ class LtxPlanner:
             options,
         )
 
+    @heavy_operation("LtxPlanner.plan_property_patch")
     def plan_property_patch(
         self,
         original_path,

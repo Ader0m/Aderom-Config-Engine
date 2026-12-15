@@ -9,7 +9,10 @@ from pathlib import Path
 
 from tests.support import SRC  # noqa: F401
 
-from app.documents import prepare_field_edit_job
+from app.documents import (
+    prepare_field_edit_job,
+    prepare_line_edit_target_job,
+)
 from app.patching.preview import (
     ProjectPreviewBuilder,
     _analyze_multiline_job,
@@ -179,6 +182,26 @@ class ProcessExecutorTest(unittest.TestCase):
         self.assertEqual(result.action, "replace")
         self.assertIn("key = 2", result.new_text)
         self.assertIsNotNone(result.parsed)
+
+    def test_line_target_job_does_not_transfer_source_map(self):
+        if not can_spawn_processes():
+            self.skipTest("spawn недоступен в этом окружении")
+        text = "[section]\nkey = 1\n" + ("\n" * 400_000)
+        executor = ProcessExecutor(workers=2)
+        self.addCleanup(executor.shutdown)
+
+        result = executor.map(
+            prepare_line_edit_target_job,
+            [(text, "replace", 2, "key = 2", "section")],
+            chunksize=1,
+        )[0]
+
+        self.assertEqual(result.action, "replace")
+        self.assertEqual(result.line_number, 2)
+        self.assertIn("key = 2", result.new_text)
+        self.assertEqual(result.section, "section")
+        self.assertFalse(hasattr(result, "new_sources"))
+        self.assertFalse(hasattr(result, "parsed"))
 
     def test_resolved_analysis_roundtrips_from_process(self):
         if not can_spawn_processes():

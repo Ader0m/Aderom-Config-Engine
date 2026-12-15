@@ -68,8 +68,12 @@ class ProjectPreviewDialog(QMainWindow):
         log_lines=None,
         view=None,
         risk_provider=None,
+        paths=None,
     ):
         super().__init__(parent)
+        if paths is None:
+            raise ValueError("ProjectPreviewDialog требует ctx.paths")
+        self.paths = paths
         self.setAttribute(Qt.WA_StyledBackground, True)
         self.preview = preview
         self._view = view if view is not None else preview.view
@@ -301,7 +305,7 @@ class ProjectPreviewDialog(QMainWindow):
 
         def add(path, item_index, patch_file=None):
             display = patch_display_path(path)
-            key = str(display)
+            key = self._path_key(display)
             entry = entries.get(key)
             if entry is None:
                 entry = _PatchFileEntry(path=display)
@@ -352,7 +356,10 @@ class ProjectPreviewDialog(QMainWindow):
             return
 
         target = keep_path
-        if target is None or str(target) not in self._path_entries:
+        if (
+            target is None
+            or self._path_key(target) not in self._path_entries
+        ):
             target = next(iter(self._path_entries.values())).path
         self.tree.reveal_path(Path(target))
         self.tree.expandAll()
@@ -390,9 +397,12 @@ class ProjectPreviewDialog(QMainWindow):
     def patch_paths(self):
         return tuple(entry.path for entry in self._path_entries.values())
 
+    def _path_key(self, path):
+        return self.paths.key(path)
+
     def select_patch_path(self, path):
         path = Path(path)
-        if str(path) not in self._path_entries:
+        if self._path_key(path) not in self._path_entries:
             return False
         self.tree.reveal_path(path)
         self._show_patch_path(path)
@@ -422,7 +432,7 @@ class ProjectPreviewDialog(QMainWindow):
         self._show_patch_path(path)
 
     def _show_patch_path(self, path):
-        entry = self._path_entries.get(str(path))
+        entry = self._path_entries.get(self._path_key(path))
         if entry is None:
             return
         self._selected_path = entry.path
@@ -660,7 +670,7 @@ class ProjectPreviewDialog(QMainWindow):
         path = self._item_path(entry_item)
         if path is None:
             return
-        entry = self._path_entries.get(str(path))
+        entry = self._path_entries.get(self._path_key(path))
         if entry is None:
             return
         items = self._entries_for_item(entry)
@@ -704,7 +714,11 @@ class ProjectPreviewDialog(QMainWindow):
 
     def _toggle_excluded(self, entry_item):
         path = self._item_path(entry_item)
-        entry = self._path_entries.get(str(path)) if path else None
+        entry = (
+            self._path_entries.get(self._path_key(path))
+            if path
+            else None
+        )
         if entry is None:
             return
         items = self._entries_for_item(entry)
@@ -739,7 +753,7 @@ class ProjectPreviewDialog(QMainWindow):
 
     def _rollback_targets(self, item):
         paths = {
-            str(Path(path)).lower()
+            self._path_key(path)
             for path in getattr(item, "rollback_paths", ())
         }
         resolved = {
@@ -756,7 +770,11 @@ class ProjectPreviewDialog(QMainWindow):
 
     def _rollback_entry(self, entry_item):
         path = self._item_path(entry_item)
-        entry = self._path_entries.get(str(path)) if path else None
+        entry = (
+            self._path_entries.get(self._path_key(path))
+            if path
+            else None
+        )
         if entry is None:
             return
         items = self._entries_for_item(entry)

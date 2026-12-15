@@ -73,7 +73,7 @@ class AsyncProjectSaveTest(unittest.TestCase):
             calls.append(("second", ok, error))
 
         self.assertTrue(
-            self.api.write_project_text_async(
+            self.api.save_text_draft(
                 self.source,
                 "FIRST",
                 on_done=first,
@@ -81,7 +81,7 @@ class AsyncProjectSaveTest(unittest.TestCase):
             )
         )
         self.assertTrue(
-            self.api.write_project_text_async(
+            self.api.save_text_draft(
                 self.source,
                 "SECOND",
                 on_done=second,
@@ -117,7 +117,7 @@ class AsyncProjectSaveTest(unittest.TestCase):
         done = []
 
         self.assertTrue(
-            self.api.write_project_texts_async(
+            self.api.save_text_draft(
                 ((self.source, "A"), (second, "B")),
                 on_done=lambda ok, error: done.append((ok, error)),
             )
@@ -145,13 +145,13 @@ class AsyncProjectSaveTest(unittest.TestCase):
         done = []
 
         self.assertTrue(
-            self.api.write_project_texts_async(
+            self.api.save_text_draft(
                 ((self.source, "A"),),
                 on_done=lambda ok, error: done.append((ok, error)),
             )
         )
         self.assertFalse(
-            self.api.write_project_texts_async(
+            self.api.save_text_draft(
                 ((self.source, "B"),),
                 on_done=lambda ok, error: done.append((ok, error)),
             )
@@ -216,7 +216,7 @@ class AsyncProjectSaveTaskServiceTest(unittest.TestCase):
         done = []
 
         self.assertTrue(
-            self.api.write_project_text_async(
+            self.api.save_text_draft(
                 self.source,
                 "NEW",
                 on_done=lambda ok, error: done.append((ok, error)),
@@ -236,7 +236,7 @@ class AsyncProjectSaveTaskServiceTest(unittest.TestCase):
         done = []
 
         self.assertTrue(
-            self.api.write_project_texts_async(
+            self.api.save_text_draft(
                 ((self.source, "A"), (second, "B")),
                 on_done=lambda ok, error: done.append((ok, error)),
             )

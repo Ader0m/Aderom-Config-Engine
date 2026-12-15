@@ -45,7 +45,7 @@ class _Ui:
     def open_resolved_document(self, tab_id, line_number=None):
         return True
 
-    def open_xml_resolved_tab(self, *args, **kwargs):
+    def open_resolved_tab(self, *args, **kwargs):
         self.opened.append((args, kwargs))
 
     def set_status(self, *_args, **_kwargs):
@@ -96,6 +96,7 @@ class XmlAlreadyOpenTest(unittest.TestCase):
         tab_id = "base.resolved_xml:items.xml"
         ctx = _Ctx()
         ctx.ui = _FocusUi(tab_id)
+        ctx.documents = ctx.ui
         path = Path("configs") / "items.xml"
 
         class Tasks:
@@ -154,9 +155,11 @@ class XmlResolveFailureTest(unittest.TestCase):
         )
 
         self.assertEqual(len(self.ctx.ui.opened), 1)
-        _args, kwargs = self.ctx.ui.opened[0]
+        args, kwargs = self.ctx.ui.opened[0]
+        self.assertEqual(args[0], "base.resolved_xml:items.xml")
+        self.assertEqual(args[3], ())
         self.assertEqual(kwargs["request_id"], 19)
-        self.assertEqual(kwargs["line_sources"], ())
+        self.assertEqual(kwargs["document_format"], "xml")
 
 
 if __name__ == "__main__":

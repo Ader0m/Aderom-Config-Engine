@@ -16,10 +16,12 @@ import threading
 import time
 from pathlib import Path
 
+from core.cache.service import CacheService
 from core.resolver.base import miss_reason
 from core.tools.cache import ResolvedCache
 from core.tools.paths import path_key
 from core.tools.fs import canonical_config_dir
+from core.xml.overlay import xml_overlay_scope
 from core.xml.resolver import XmlResolver
 
 logger = logging.getLogger(__name__)
@@ -37,15 +39,18 @@ class XmlResolveService:
         scripts_dir=None,
         cache_service=None,
     ):
-        if resolved_cache is None and cache_service is None:
-            resolved_cache = ResolvedCache()
-        self._resolved_cache = resolved_cache
+        if cache_service is None:
+            if resolved_cache is None:
+                resolved_cache = ResolvedCache()
+            cache_service = CacheService(resolved_cache=resolved_cache)
+            self._legacy_stats_backend = resolved_cache
+        else:
+            self._legacy_stats_backend = None
+        self._resolved_cache = None
         self._cache_service = cache_service
         self._scripts_dir = scripts_dir
         self._lock = threading.RLock()
         self._resolvers = {}
-        self._inflight = {}
-        self._last_keys = {}
 
     # -------------------------------------------------- резолверы
     def effective_config_dir(self, config_dir):
@@ -65,6 +70,7 @@ class XmlResolveService:
                     config_dir=config_dir,
                     scripts_dir=self._scripts_dir,
                     dxml=dxml,
+                    cache_service=self._cache_service,
                 )
                 self._resolvers[key] = resolver
             return resolver
@@ -78,33 +84,20 @@ class XmlResolveService:
 
     # -------------------------------------------------- кэш
     def cache_stats(self):
-        if self._cache_service is None:
-            return self._resolved_cache.stats()
+        if self._legacy_stats_backend is not None:
+            return self._legacy_stats_backend.stats()
         stats = self._cache_service.stats()
         result = dict(stats.get("backends", {}).get("resolved", {}))
         result.update(stats.get("namespaces", {}).get("xml", {}))
         return result
 
     def clear(self):
-        if self._cache_service is not None:
-            self._cache_service.clear_namespace("xml")
-        elif self._resolved_cache is not None:
-            self._resolved_cache.clear()
+        self._cache_service.clear_namespace("xml")
 
     @staticmethod
     def overlay_for_xml(overlay):
-        """Оставить в overlay только XML-черновики, как в prebuild."""
-        if overlay is None:
-            return None
-        source_files = getattr(overlay, "source_files", None)
-        if source_files is None:
-            source_files = overlay if isinstance(overlay, dict) else {}
-        filtered = {
-            Path(path): str(text or "")
-            for path, text in source_files.items()
-            if Path(path).suffix.lower() == ".xml"
-        }
-        return filtered or None
+        """Оставить в overlay только XML-черновики."""
+        return xml_overlay_scope(overlay)
 
     def cache_key(self, path, config_dir, dxml=True, overlay=None):
         resolver = self._resolver(config_dir, dxml)
@@ -114,16 +107,21 @@ class XmlResolveService:
             overlay=self.overlay_for_xml(overlay),
         )
 
-    def has_resolved(self, path, config_dir, dxml=True, overlay=None):
+    def has_resolved(self, path, config_dir, dxml=True, overlay=None,
+                     snapshot_id=""):
         key = self.cache_key(path, config_dir, dxml, overlay=overlay)
-        if self._cache_service is not None:
-            return self._cache_service.has("xml", key)
-        return self._resolved_cache.has(key)
+        return self._cache_service.has(
+            "xml",
+            key,
+            snapshot_id=str(snapshot_id or ""),
+        )
 
-    def has_resolved_by_key(self, key):
-        if self._cache_service is not None:
-            return self._cache_service.has("xml", key)
-        return self._resolved_cache.has(key)
+    def has_resolved_by_key(self, key, snapshot_id=""):
+        return self._cache_service.has(
+            "xml",
+            key,
+            snapshot_id=str(snapshot_id or ""),
+        )
 
     def get_cached_output(
         self,
@@ -131,6 +129,7 @@ class XmlResolveService:
         config_dir,
         dxml=True,
         overlay=None,
+        snapshot_id="",
     ):
         """Взять подготовленный XML-результат без вычисления."""
         key = self.cache_key(
@@ -139,12 +138,14 @@ class XmlResolveService:
             dxml=dxml,
             overlay=overlay,
         )
-        if self._cache_service is not None:
-            return self._cache_service.get("xml", key)
-        return self._resolved_cache.get(key)
+        return self._cache_service.get(
+            "xml",
+            key,
+            snapshot_id=str(snapshot_id or ""),
+        )
 
     def store_output(self, path, config_dir, value, dxml=True, key=None,
-                     overlay=None):
+                     overlay=None, snapshot_id=""):
         if key is None:
             key = self.cache_key(
                 path,
@@ -152,27 +153,28 @@ class XmlResolveService:
                 dxml,
                 overlay=overlay,
             )
-        if self._cache_service is not None:
-            self._cache_service.set(
-                "xml",
-                key,
-                value,
-                deps=(path, config_dir),
-            )
-        else:
-            self._resolved_cache.set(key, value)
+        self._cache_service.set(
+            "xml",
+            key,
+            value,
+            deps=(path, config_dir),
+            snapshot_id=str(snapshot_id or ""),
+        )
         return key
 
-    def store_output_by_key(self, key, value):
-        if self._cache_service is not None:
-            deps = (key[2], key[1]) if len(key) > 2 else ()
-            self._cache_service.set("xml", key, value, deps=deps)
-        else:
-            self._resolved_cache.set(key, value)
+    def store_output_by_key(self, key, value, snapshot_id=""):
+        deps = (key[2], key[1]) if len(key) > 2 else ()
+        self._cache_service.set(
+            "xml",
+            key,
+            value,
+            deps=deps,
+            snapshot_id=str(snapshot_id or ""),
+        )
 
     # -------------------------------------------------- резолв
     def resolve_output(self, path, config_dir, log=None, dxml=True,
-                       key=None, overlay=None):
+                       key=None, overlay=None, snapshot_id=""):
         resolver = self._resolver(config_dir, dxml)
         if key is None:
             started = time.perf_counter()
@@ -184,84 +186,43 @@ class XmlResolveService:
                     key_elapsed,
                     Path(path).name,
                 )
-        if self._cache_service is not None:
-            return self._cache_service.get_or_compute(
-                "xml",
-                key,
-                lambda: resolver.resolve_output(
-                    path,
-                    dxml=dxml,
-                    overlay=overlay,
-                ),
-                deps=(path, config_dir),
-            )
-
+        snapshot_id = str(snapshot_id or "")
         name = Path(path).name
-        previous = None
-        if isinstance(key, tuple) and len(key) > 3:
-            with self._lock:
-                previous = self._last_keys.get(key[2])
-                self._last_keys[key[2]] = key
 
-        started = time.perf_counter()
-        cached = self._resolved_cache.get(key)
-        load_elapsed = time.perf_counter() - started
-        if load_elapsed >= _SLOW_XML_SECONDS:
-            logger.warning(
-                "xml cache: %.2f s на чтение %s",
-                load_elapsed,
-                name,
-            )
-        if cached is not None:
+        def compute():
             if log:
-                log("xml cache: hit %s" % name)
-            return cached
-
-        with self._lock:
-            key_lock = self._inflight.get(key)
-            if key_lock is None:
-                key_lock = threading.Lock()
-                self._inflight[key] = key_lock
-
-        with key_lock:
-            try:
-                cached = self._resolved_cache.get(key, count_miss=False)
-                if cached is not None:
-                    if log:
-                        log("xml cache: hit %s" % name)
-                    return cached
-
-                value = resolver.resolve_output(
-                    path,
-                    dxml=dxml,
-                    overlay=overlay,
-                )
-                self._resolved_cache.set(key, value)
-                if log:
-                    log(
-                        "xml cache: miss %s (%s)"
-                        % (
-                            name,
-                            miss_reason(
-                                previous,
-                                key,
-                                (
-                                    "version",
-                                    "config",
-                                    "path",
-                                    "include/deps",
-                                    "overlay",
-                                    "scripts",
-                                    "dxml",
-                                ),
+                log(
+                    "xml cache: miss %s (%s)"
+                    % (
+                        name,
+                        miss_reason(
+                            None,
+                            key,
+                            (
+                                "version",
+                                "config",
+                                "path",
+                                "include/deps",
+                                "overlay",
+                                "scripts",
+                                "dxml",
                             ),
-                        )
+                        ),
                     )
-                return value
-            finally:
-                with self._lock:
-                    if self._inflight.get(key) is key_lock:
-                        self._inflight.pop(key, None)
+                )
+            return resolver.resolve_output(
+                path,
+                dxml=dxml,
+                overlay=overlay,
+            )
+
+        return self._cache_service.get_or_compute(
+            "xml",
+            key,
+            compute,
+            deps=(path, config_dir),
+            snapshot_id=snapshot_id,
+        )
 
     def resolve_with_virtual_xml_patch(
         self,

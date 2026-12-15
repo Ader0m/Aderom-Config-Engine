@@ -19,7 +19,7 @@ from pathlib import Path
 from sdk import ModuleBase
 from sdk.contracts.events import Events
 
-from .actions import is_ltx_path, is_xml_path
+from .actions import is_ltx_or_xml_path, is_ltx_path, is_xml_path
 from .ltx_open import LtxFileOpener, ResolvedLtxHandler
 from .section_graph import SectionGraphFeature
 from .session import ModuleSession
@@ -50,36 +50,6 @@ class _SectionGraphProvider:
         )
 
 
-class _LtxViewerProvider:
-    def __init__(self, opener):
-        self._opener = opener
-
-    def open_document(self, path, line_number=None) -> bool:
-        return bool(self._opener.open(path))
-
-    def open_raw_document(self, path, line_number=None) -> bool:
-        return bool(self._opener.open_raw(path, line_number))
-
-    def open_resolved_document(self, path, line_number=None) -> bool:
-        return bool(
-            self._opener.open_resolved_at_line(path, line_number or 0)
-        )
-
-
-class _XmlViewerProvider:
-    def __init__(self, opener):
-        self._opener = opener
-
-    def open_document(self, path, line_number=None) -> bool:
-        return bool(self._opener.open_default(path))
-
-    def open_raw_document(self, path, line_number=None) -> bool:
-        return bool(self._opener.open_raw(path))
-
-    def open_resolved_document(self, path, line_number=None) -> bool:
-        return bool(self._opener.open_resolved(path, line_number))
-
-
 class BaseModule(ModuleBase):
     # -------------------------------------------------- жизненный цикл
     def init(self, ctx):
@@ -91,7 +61,7 @@ class BaseModule(ModuleBase):
         self._section_graph = SectionGraphFeature(
             ctx,
             self.session,
-            open_raw=self._ltx_opener.open_raw,
+            open_raw=self._open_raw_at_line,
         )
         self._config_sub = ctx.events.subscribe(
             Events.CLEAN_RUN_STARTED,
@@ -123,16 +93,6 @@ class BaseModule(ModuleBase):
             "1.0.0",
             _SectionGraphProvider(ctx, self._section_graph),
         )
-        ctx.capabilities.provide(
-            "document.viewer.ltx",
-            "1.0.0",
-            _LtxViewerProvider(self._ltx_opener),
-        )
-        ctx.capabilities.provide(
-            "document.viewer.xml",
-            "1.0.0",
-            _XmlViewerProvider(self._xml_opener),
-        )
 
     def activate(self, ctx):
         ctx.log("Базовый модуль активирован.")
@@ -159,75 +119,41 @@ class BaseModule(ModuleBase):
         )
 
     def _register_commands(self, ctx):
-        commands = ctx.commands
-        commands.register("base.assemble_open", self._assemble_and_open)
-        commands.register(
-            "base.open_ltx_resolved_at_line",
-            self._ltx_opener.open_resolved_at_line,
+        ctx.commands.register(
+            "base.section_graph",
+            self._section_graph.show,
         )
-        commands.register(
-            "base.open_xml_resolved",
-            self._xml_opener.open_resolved,
-        )
-        commands.register(
-            "base.open_xml_resolved_at_line",
-            self._xml_opener.open_resolved_at_line,
-        )
-        commands.register(
-            "base.open_xml_resolved_notepad",
-            self._xml_opener.open_resolved_in_external_editor,
-        )
-        commands.register("base.section_graph", self._section_graph.show)
 
     def _register_open_handler(self, ctx):
         ctx.ui.register_open_handler(ResolvedLtxHandler(self._ltx_opener))
         ctx.ui.register_open_handler(XmlOpenHandler(self._xml_opener))
 
-    def _assemble_and_open(self, path):
-        forest = self.ctx.ui.workspace_forest()
-        if forest is None:
-            self.ctx.ui.show_error(
-                "Нет дерева: сначала выполните «Пересобрать VFS»."
-            )
-            return
+    def _open_document(self, path):
+        return self.ctx.ui.open_document(path, context="view")
 
-        path = Path(path)
-        self.ctx.ui.set_status("Сборка: %s…" % path.name)
-        self.ctx.ui.log("Сборка: %s" % path.name)
-
-        def work(log):
-            out = self.ctx.services.assemble_to_file(path, forest)
-            ok, message = self.ctx.services.open_external_editor(out)
-            if not ok:
-                raise RuntimeError(message)
-            return out
-
-        def done(out, err):
-            if err is not None:
-                self.ctx.ui.set_status("Ошибка")
-                self.ctx.ui.log("Ошибка сборки: %s" % err)
-                self.ctx.ui.show_error(str(err))
-                return
-            self.ctx.ui.set_status("Открыт: %s" % Path(out).name, 5000)
-            self.ctx.ui.log("Сборка открыта: %s" % Path(out).name)
-
-        self.ctx.tasks.run(
-            work,
-            on_done=done,
-            on_log=self.ctx.ui.log,
-            operation_key="base.assemble:%s" % self.ctx.paths.key(path),
-            title="Сборка: %s" % path.name,
+    def _open_raw_at_line(self, path, line_number=None):
+        return self.ctx.ui.open_document(
+            path,
+            context="edit",
+            raw=True,
+            line=line_number,
         )
+
+    def _assemble_and_open(self, path):
+        """Делегировать сборку и открытие единой платформенной команде."""
+        return self.ctx.commands.execute("platform.assemble_open", path)
+
+    def _open_resolved_in_notepad(self, path):
+        if is_xml_path(path):
+            return self._xml_opener.open_resolved_in_external_editor(path)
+        if is_ltx_path(path):
+            return self._assemble_and_open(path)
+        return False
 
     def _register_tree_actions(self, ctx):
         ui = ctx.ui
 
-        # LTX-путь: специфичные для формата действия.
-        ui.register_tree_context_action(
-            "Открыть исходный файл (без резолва)",
-            self._ltx_opener.open_raw,
-            predicate=is_ltx_path,
-        )
+        # LTX-путь: сборка resolved и открытие во внешнем редакторе.
         ui.register_tree_context_action(
             "Собрать и открыть в Notepad++",
             self._assemble_and_open,
@@ -236,13 +162,8 @@ class BaseModule(ModuleBase):
 
         # XML-путь: include-сборка + DXML.
         ui.register_tree_context_action(
-            "Открыть исходный XML",
-            self._xml_opener.open_raw,
-            predicate=is_xml_path,
-        )
-        ui.register_tree_context_action(
             "Открыть обработанный XML",
-            self._xml_opener.open_resolved,
+            self._open_document,
             predicate=is_xml_path,
         )
         ui.register_tree_context_action(
@@ -251,36 +172,17 @@ class BaseModule(ModuleBase):
             predicate=is_xml_path,
         )
 
-        # Действия для контекстного меню вкладок.
-        ui.register_file_action(
-            "Открыть исходный",
-            self._ltx_opener.open_raw,
-            predicate=is_ltx_path,
-        )
-        ui.register_file_action(
-            "Открыть исходный",
-            self._xml_opener.open_raw,
-            predicate=is_xml_path,
-        )
+        # Действия для контекстного меню вкладок. Исходный файл и
+        # исходный Notepad++ принадлежат платформе и не дублируются здесь.
         ui.register_file_action(
             "Открыть resolved",
-            self.ctx.ui.open_file,
-            predicate=is_ltx_path,
-        )
-        ui.register_file_action(
-            "Открыть resolved",
-            self._xml_opener.open_resolved,
-            predicate=is_xml_path,
+            self._open_document,
+            predicate=is_ltx_or_xml_path,
         )
         ui.register_file_action(
             "Открыть resolved в Notepad++",
-            self._assemble_and_open,
-            predicate=is_ltx_path,
-        )
-        ui.register_file_action(
-            "Открыть resolved в Notepad++",
-            self._xml_opener.open_resolved_in_external_editor,
-            predicate=is_xml_path,
+            self._open_resolved_in_notepad,
+            predicate=is_ltx_or_xml_path,
         )
 
 

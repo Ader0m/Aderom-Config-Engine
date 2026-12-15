@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 
 from core.tools.cache import (
     CACHE_FORMAT_VERSION,
+    DiskBackedLRUCache,
     ObjectCache,
     ResolvedCache,
 )
@@ -69,6 +70,9 @@ class CacheService:
         # Семантическая модель ссылается на объекты Resolver4 и не
         # сериализуется. Держим только несколько корней в памяти.
         self._semantic = ObjectCache(max_entries=4)
+        # Ключи резолва (подпись поддерева) — дорогие вычисления и тоже
+        # живут по снимку/overlay; отдельный ограниченный backend.
+        self._resolve_keys = ObjectCache(max_entries=512)
         self._backends = {}
         self._meta = OrderedDict()
         self._snapshot_keys = defaultdict(set)
@@ -111,6 +115,8 @@ class CacheService:
             return backend
         if namespace == "resolve.semantic":
             return self._semantic
+        if namespace == "resolve.key":
+            return self._resolve_keys
         if namespace in ("resolve.text", "xml"):
             return self._resolved
         return self._memory
@@ -122,6 +128,7 @@ class CacheService:
             "memory": self._memory.stats(),
             "resolved": self._resolved.stats(),
             "semantic": self._semantic.stats(),
+            "resolve.keys": self._resolve_keys.stats(),
         }
         for namespace, backend in registered.items():
             stats[namespace] = backend.stats()
@@ -313,16 +320,22 @@ class CacheService:
         """
         namespace = str(namespace)
         with self._lock:
-            backend = self._backends.get(namespace)
-            if backend is None:
-                if namespace == "resolve.semantic":
-                    backend = self._semantic
-                elif namespace in ("resolve.text", "xml"):
-                    backend = self._resolved
-                else:
-                    raise KeyError(
-                        "namespace %r не зарегистрирован" % namespace
-                    )
+            registered = self._backends.get(namespace)
+            if registered is not None:
+                backend = registered
+                dedicated = True
+            elif namespace == "resolve.semantic":
+                backend = self._semantic
+                dedicated = True
+            elif namespace == "resolve.key":
+                backend = self._resolve_keys
+                dedicated = True
+            elif namespace in ("resolve.text", "xml"):
+                backend = self._resolved
+                dedicated = True
+            else:
+                backend = self._memory
+                dedicated = False
             keys = [
                 entry_key
                 for entry_key in self._meta
@@ -340,7 +353,73 @@ class CacheService:
         for entry_key in keys:
             with self._lock:
                 self._drop_metadata_locked(entry_key)
-        backend.clear()
+        if dedicated:
+            backend.clear()
+        else:
+            backend.discard(
+                lambda entry_key: (
+                    isinstance(entry_key, tuple)
+                    and len(entry_key) >= 1
+                    and entry_key[0] == namespace
+                )
+            )
+
+    def discard_matching(self, namespace, predicate):
+        """Удалить записи namespace, для которых ``predicate(key)`` истинен.
+
+        ``key`` — логический ключ без namespace и снимка. Используется
+        владельцами namespace'ов для точечной инвалидации (например,
+        кэш предпросмотра по пути черновика).
+        """
+        namespace = str(namespace)
+        with self._lock:
+            matching = [
+                entry_key
+                for entry_key, entry in list(self._meta.items())
+                if entry_key[0] == namespace and predicate(entry.key)
+            ]
+        for entry_key in matching:
+            with self._lock:
+                self._forget_locked(entry_key)
+        backend = self._backend(namespace)
+        if isinstance(backend, DiskBackedLRUCache):
+            backend.discard(
+                lambda entry_key: (
+                    isinstance(entry_key, tuple)
+                    and len(entry_key) >= 3
+                    and entry_key[0] == namespace
+                    and predicate(entry_key[2])
+                )
+            )
+
+    def namespace_entry_count(self, namespace, snapshot_id=None):
+        """Число записей namespace (для диагностики и тестов)."""
+        namespace = str(namespace)
+        snapshot = None if snapshot_id is None else str(snapshot_id)
+        with self._lock:
+            return sum(
+                1
+                for entry_key, _entry in self._meta.items()
+                if entry_key[0] == namespace
+                and (snapshot is None or entry_key[1] == snapshot)
+            )
+
+    def namespace_items(self, namespace):
+        """Снимок записей namespace: ``(логический ключ, snapshot, значение)``."""
+        namespace = str(namespace)
+        with self._lock:
+            entries = [
+                (entry_key, entry.key, entry.snapshot_id)
+                for entry_key, entry in self._meta.items()
+                if entry_key[0] == namespace
+            ]
+        backend = self._backend(namespace)
+        result = []
+        for entry_key, key, snapshot_id in entries:
+            value = backend.get(entry_key)
+            if value is not None:
+                result.append((key, snapshot_id, value))
+        return result
 
     def clear(self):
         with self._lock:
@@ -359,6 +438,7 @@ class CacheService:
         self._memory.clear()
         self._resolved.clear()
         self._semantic.clear()
+        self._resolve_keys.clear()
         for backend in backends:
             backend.clear()
 

@@ -29,6 +29,7 @@ from core.patching.models import (
     VerificationResult,
 )
 from ui.controllers.project_controller import ProjectControllerMixin
+from ui.platform.operations import DONE, FAILED, RUNNING, OperationRegistry
 
 _app = qapp()
 
@@ -75,12 +76,35 @@ class _Tasks:
     def __init__(self):
         self.calls = []
         self.cancelled = []
+        self.operations = OperationRegistry()
 
     def run(self, fn, on_done=None, on_log=None, owner=None, **kwargs):
+        key = kwargs.get("operation_key")
+        title = kwargs.get("title") or ""
+        if key:
+            self.operations.upsert_external(
+                key,
+                owner=owner or "",
+                title=title,
+                state=RUNNING,
+            )
+
+        def finish(result, error):
+            if key:
+                self.operations.upsert_external(
+                    key,
+                    owner=owner or "",
+                    title=title,
+                    state=FAILED if error is not None else DONE,
+                    error="" if error is None else str(error),
+                )
+            if on_done is not None:
+                on_done(result, error)
+
         self.calls.append(
             {
                 "fn": fn,
-                "on_done": on_done,
+                "on_done": finish if on_done is not None else None,
                 "on_log": on_log,
                 "owner": owner,
             }
@@ -100,6 +124,7 @@ class _AssetTypes:
 class _Controller(ProjectControllerMixin):
     def __init__(self, tasks, services, project, forest):
         self.tasks = tasks
+        self.operations = tasks.operations
         self.services = services
         self.window = None
         self.project = SimpleNamespace(active=project)
@@ -107,7 +132,6 @@ class _Controller(ProjectControllerMixin):
         self._forest = forest
         self.asset_types = _AssetTypes()
         self.app_settings = AppSettings()
-        self._patch_write_running = False
         self._patch_preview_stale = False
         self._patch_preview_token = "TOKEN"
         self._patch_preview_dialog = None
@@ -169,7 +193,7 @@ class PatchWriteAsyncTest(unittest.TestCase):
                 started = controller.write_preview(preview)
 
                 self.assertTrue(started)
-                self.assertTrue(controller._patch_write_running)
+                self.assertTrue(controller._patch_write_active())
                 self.assertEqual(use_case.call_count, 0)
                 self.assertEqual(len(controller.tasks.calls), 1)
                 call = controller.tasks.calls[0]
@@ -179,7 +203,7 @@ class PatchWriteAsyncTest(unittest.TestCase):
                 use_case.assert_called_once()
                 call["on_done"](background, None)
 
-            self.assertFalse(controller._patch_write_running)
+            self.assertFalse(controller._patch_write_active())
             self.assertTrue(controller._patch_preview_stale)
             self.assertEqual(controller._patch_preview_token, "")
             self.assertTrue(controller.statuses)
@@ -219,7 +243,7 @@ class PatchWriteAsyncTest(unittest.TestCase):
                     call["fn"](lambda _message: None)
                 call["on_done"](None, ctx.exception)
 
-            self.assertFalse(controller._patch_write_running)
+            self.assertFalse(controller._patch_write_active())
             self.assertTrue(controller._patch_preview_stale)
             self.assertEqual(controller._patch_preview_token, "")
             self.assertTrue(finish_calls)
@@ -357,10 +381,19 @@ class PatchWriteAsyncTest(unittest.TestCase):
             self.assertTrue(started)
             self.assertEqual(len(controller.tasks.calls), 1)
 
+    def _mark_patch_write_running(self, controller):
+        project = controller.project.active
+        controller.operations.upsert_external(
+            "project.patch_write:%s" % project.id,
+            owner=project.id,
+            title="Запись патча",
+            state=RUNNING,
+        )
+
     def test_second_write_is_rejected_while_running(self):
         with tempfile.TemporaryDirectory() as d:
             project, _forest, _services, controller = self._controller(d)
-            controller._patch_write_running = True
+            self._mark_patch_write_running(controller)
 
             with patch(
                 "ui.controllers.project_controller.patch_write_enabled",
@@ -375,7 +408,7 @@ class PatchWriteAsyncTest(unittest.TestCase):
     def test_cancel_action_requests_owner_cancellation(self):
         with tempfile.TemporaryDirectory() as d:
             _project, _forest, _services, controller = self._controller(d)
-            controller._patch_write_running = True
+            self._mark_patch_write_running(controller)
 
             started = controller.cancel_patch_write()
 
@@ -426,11 +459,22 @@ class PatchWriteAsyncTest(unittest.TestCase):
     def test_task_error_resets_running_state(self):
         with tempfile.TemporaryDirectory() as d:
             project, _forest, _services, controller = self._controller(d)
-            controller._patch_write_running = True
+            with patch(
+                "ui.controllers.project_controller.patch_write_enabled",
+                return_value=True,
+            ), patch(
+                "ui.controllers.project_controller."
+                "QFileDialog.getExistingDirectory",
+                return_value=d,
+            ):
+                self.assertTrue(
+                    controller.write_preview(_preview(project))
+                )
+                call = controller.tasks.calls[-1]
+                self.assertTrue(controller._patch_write_active())
+                call["on_done"](None, RuntimeError("disk"))
 
-            controller._on_patch_write_done(None, RuntimeError("disk"))
-
-            self.assertFalse(controller._patch_write_running)
+            self.assertFalse(controller._patch_write_active())
             self.assertTrue(controller.errors)
             self.assertIn("disk", controller.errors[0])
 

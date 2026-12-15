@@ -18,11 +18,12 @@ ResolverService — сервис ядра для оркестрации рабо
 
 import inspect
 import logging
-import threading
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
+from runtime_guard import heavy_operation
+
+from core.cache.service import CacheService
 from core.resolver.attribution import build_source_map
 from core.resolver.base import miss_reason
 from core.resolver.ltx import LtxResolverAdapter
@@ -38,6 +39,8 @@ from core.tools.cache import (
     resolver_signature,
 )
 from core.tools.paths import path_key
+
+RESOLVE_KEY_CACHE_VERSION = "resolve-key-v1"
 
 logger = logging.getLogger(__name__)
 
@@ -70,18 +73,8 @@ def _filter_overlay(forest, root_path, overlay):
     if overlay is None:
         return None
 
-    has_attrs = hasattr(overlay, "source_files") or hasattr(
-        overlay,
-        "resolved_edits",
-    )
-    source_files = getattr(overlay, "source_files", None)
-    if source_files is None and not has_attrs:
-        # Плоский словарь {path: text} (overlay сборки/тестов).
-        source_files = overlay
-        resolved = {}
-    else:
-        source_files = source_files or {}
-        resolved = getattr(overlay, "resolved_edits", None) or {}
+    source_files = overlay.source_files
+    resolved = overlay.resolved_edits
 
     root_key = path_key(root_path)
     include_parents = getattr(forest, "include_parents", {}) or {}
@@ -140,90 +133,64 @@ def _filter_overlay(forest, root_path, overlay):
     if not filtered_sources and not filtered_resolved:
         return None
 
-    if not has_attrs:
-        return filtered_sources
-
-    filtered = SimpleNamespace(
+    return overlay.scoped(
         source_files=filtered_sources,
         resolved_edits=filtered_resolved,
+        new_files=frozenset(),
+        asset_files={},
+        new_assets=frozenset(),
     )
-    # Фильтрация детерминирована: для того же исходного overlay и корня
-    # подпись не нужно пересчитывать по 40-МБ текстам.
-    revision = getattr(overlay, "revision", None)
-    if revision is not None:
-        filtered.revision = "%s:%s" % (revision, root_key)
-    return filtered
 
 
 class ResolverService:
     """Сервис ядра для оркестрации работы с внешним резолвером."""
 
-    def __init__(self, cache=None, resolved_cache=None, cache_service=None):
+    def __init__(
+        self,
+        cache=None,
+        resolved_cache=None,
+        cache_service=None,
+        process_executor=None,
+    ):
         """
         Args:
-            cache: FileCacheSystem — legacy fallback для standalone/тестов.
-            resolved_cache: ResolvedCache — legacy fallback для
-                standalone/тестов; в production принадлежит CacheService.
+            cache: FileCacheSystem — legacy параметр standalone/тестов
+                (резолвер создаёт адаптер с ``use_cache=False``).
+            resolved_cache: ResolvedCache — backend для standalone/тестов;
+                в production backend'ом владеет ``CacheService``.
+            process_executor: ProcessExecutor для CPU-heavy резолва в spawn.
         """
         self._cache = cache
-        if resolved_cache is None and cache_service is None:
-            resolved_cache = ResolvedCache()
-        self._resolved_cache = resolved_cache
+        self._process_executor = process_executor
+        if cache_service is None:
+            if resolved_cache is None:
+                resolved_cache = ResolvedCache()
+            cache_service = CacheService(resolved_cache=resolved_cache)
+            self._legacy_stats_backend = resolved_cache
+        else:
+            self._legacy_stats_backend = None
+        self._resolved_cache = None
         self._cache_service = cache_service
         self._adapter = None
         self._adapter_context = None
         self._adapter_signature = None
-        self._inflight_lock = threading.RLock()
-        self._inflight = {}
-        self._last_keys = {}
-
-        # Ключ резолва содержит подпись всего поддерева (stat всех
-        # include/DLTX-файлов). Для system.ltx это тысячи файлов, поэтому
-        # повторно считать подпись при каждом открытии нельзя: кэшируем
-        # готовый ключ на время жизни дерева. Сбрасывается вместе с
-        # ResolvedCache при «Пересборке VFS».
-        self._key_cache = {}
-        self._key_lock = threading.RLock()
 
     def invalidate_cache(self):
         """Сбросить кэш резолва (вызывается при «Пересборке VFS»)."""
-        if self._cache_service is not None:
-            # В production backend'ом владеет CacheService; явные
-            # namespace'ы — контракт инвалидации, а не побочный эффект
-            # очистки XML-кэша.
-            self._cache_service.clear_namespace("resolve.text")
-            self._cache_service.clear_namespace("resolve.semantic")
-        if self._resolved_cache is not None:
-            self._resolved_cache.clear()
-        with self._key_lock:
-            self._key_cache.clear()
+        self._cache_service.clear_namespace("resolve.text")
+        self._cache_service.clear_namespace("resolve.semantic")
+        self._cache_service.clear_namespace("resolve.key")
 
     def invalidate_roots(self, roots):
         """Точечно сбросить ключи/значения для набора корней."""
         wanted = {path_key(path) for path in (roots or ())}
         if not wanted:
             return
-        with self._key_lock:
-            for identity in list(self._key_cache):
-                # identity = (snapshot, kind, root_key, overlay_key)
-                if len(identity) > 2 and identity[2] in wanted:
-                    self._key_cache.pop(identity, None)
-        if self._cache_service is not None:
-            self._cache_service.invalidate_deps(roots)
-            return
-        discard = getattr(self._resolved_cache, "discard", None)
-        if callable(discard):
-            discard(
-                lambda key: (
-                    isinstance(key, tuple)
-                    and len(key) > 3
-                    and key[3] in wanted
-                )
-            )
+        self._cache_service.invalidate_deps(roots)
 
     def cache_stats(self):
-        if self._cache_service is None:
-            return self._resolved_cache.stats()
+        if self._legacy_stats_backend is not None:
+            return self._legacy_stats_backend.stats()
         stats = self._cache_service.stats()
         result = dict(stats.get("backends", {}).get("resolved", {}))
         result.update(
@@ -272,7 +239,11 @@ class ResolverService:
         ):
             return self._adapter
 
-        self._adapter = LtxResolverAdapter(script, cache=self._cache)
+        self._adapter = LtxResolverAdapter(
+            script,
+            cache=self._cache,
+            cache_service=self._cache_service,
+        )
         self._adapter_context = context
         self._adapter_signature = signature
         logger.info("Resolver4 подключён: %s", self._adapter.resolver_script)
@@ -309,43 +280,43 @@ class ResolverService:
         overlay_key = project_overlay_signature(overlay)
         snapshot_id = str(getattr(forest, "cache_id", "") or "")
         identity = (
-            snapshot_id,
+            RESOLVE_KEY_CACHE_VERSION,
             kind,
             root_key,
             overlay_key,
         )
 
-        with self._key_lock:
-            cached = self._key_cache.get(identity)
-        if cached is not None:
-            return cached
-
-        started = time.perf_counter()
-        key = (
-            # v5: ключ включает снимок VFS. Старые записи (v4 и ниже)
-            # не читаются: кэш пересобирается после смены версии.
-            "resolve-v5",
-            kind,
-            snapshot_id,
-            root_key,
-            file_subtree_signature(forest, root_path),
-            resolver_signature(
-                getattr(self._adapter, "resolver_script", None)
-            ),
-            overlay_key,
-        )
-
-        with self._key_lock:
-            self._key_cache[identity] = key
-
-        elapsed = time.perf_counter() - started
-        if elapsed >= _SLOW_KEY_SECONDS:
-            logger.warning(
-                "resolver key: %.2f s для %s (подпись поддерева)",
-                elapsed,
-                Path(root_path).name,
+        def compute_key():
+            started = time.perf_counter()
+            key = (
+                # v5: ключ включает снимок VFS. Старые записи (v4 и ниже)
+                # не читаются: кэш пересобирается после смены версии.
+                "resolve-v5",
+                kind,
+                snapshot_id,
+                root_key,
+                file_subtree_signature(forest, root_path),
+                resolver_signature(
+                    getattr(self._adapter, "resolver_script", None)
+                ),
+                overlay_key,
             )
-        return key
+            elapsed = time.perf_counter() - started
+            if elapsed >= _SLOW_KEY_SECONDS:
+                logger.warning(
+                    "resolver key: %.2f s для %s (подпись поддерева)",
+                    elapsed,
+                    Path(root_path).name,
+                )
+            return key
+
+        return self._cache_service.get_or_compute(
+            "resolve.key",
+            identity,
+            compute_key,
+            deps=(root_path,),
+            snapshot_id=snapshot_id,
+        )
 
     def _cache_call(self, kind, root_path, forest, config_dir,
                     compute, log=None, overlay=None,
@@ -371,121 +342,78 @@ class ResolverService:
             namespace=namespace,
         )
 
+    @staticmethod
+    def _key_snapshot_id(key):
+        """Идентификатор снимка из канонического ключа резолва."""
+        if isinstance(key, tuple) and len(key) > 2:
+            return str(key[2] or "")
+        return ""
+
+    @classmethod
+    def _key_with_kind(cls, key, kind):
+        """Тот же ключ с другим видом результата (text/resolved/semantic)."""
+        if isinstance(key, tuple) and len(key) >= 3:
+            return (key[0], kind) + tuple(key[2:])
+        return None
+
     def _cache_call_key(self, key, root_path, compute, log=None,
                         namespace="resolve.text"):
         """То же, но ключ уже посчитан (предсборка не делает stat дважды)."""
-        identity = None
-        previous = None
-        if isinstance(key, tuple) and len(key) >= 4:
-            identity = (key[1], key[3])
-            with self._inflight_lock:
-                previous = self._last_keys.get(identity)
-                self._last_keys[identity] = key
+        snapshot_id = self._key_snapshot_id(key)
 
-        if self._cache_service is None and namespace != "resolve.text":
-            # Семантическая модель ссылается на объекты Resolver4 и не
-            # сериализуется в дисковый кэш. Без CacheService не создаём
-            # второй кэш: считаем результат напрямую.
-            return compute()
-
-        if self._cache_service is not None:
-            snapshot_id = str(key[2] or "") if len(key) > 2 else ""
-
-            def compute_with_log():
-                if log:
-                    log(
-                        "resolver cache: miss %s (%s)"
-                        % (
-                            Path(root_path).name,
-                            miss_reason(
-                                previous,
-                                key,
-                                (
-                                    "version",
-                                    "kind",
-                                    "snapshot",
-                                    "path",
-                                    "signature",
-                                    "resolver",
-                                    "overlay",
-                                ),
-                            ),
-                        )
-                    )
-                started = time.perf_counter()
-                value = compute()
-                elapsed = time.perf_counter() - started
-                if elapsed >= _SLOW_CACHE_SECONDS:
-                    logger.warning(
-                        "resolver compute: %.2f s для %s",
-                        elapsed,
-                        Path(root_path).name,
-                    )
-                return value
-
-            return self._cache_service.get_or_compute(
-                namespace,
-                key,
-                compute_with_log,
-                deps=(root_path,),
-                snapshot_id=snapshot_id,
+        if log and self._cache_service.has(
+            namespace,
+            key,
+            snapshot_id=snapshot_id,
+        ):
+            log(
+                "resolver cache: hit %s/%s (snapshot=%s)"
+                % (
+                    namespace,
+                    Path(root_path).name,
+                    snapshot_id[:8] or "—",
+                )
             )
 
-        started = time.perf_counter()
-        cached = self._resolved_cache.get(key)
-        load_elapsed = time.perf_counter() - started
-        if load_elapsed >= _SLOW_CACHE_SECONDS:
-            logger.warning(
-                "resolver cache: %.2f s на чтение %s",
-                load_elapsed,
-                Path(root_path).name,
-            )
-        if cached is not None:
+        def compute_with_log():
             if log:
-                log("resolver cache: hit %s" % Path(root_path).name)
-            return cached
-
-        with self._inflight_lock:
-            key_lock = self._inflight.get(key)
-            if key_lock is None:
-                key_lock = threading.Lock()
-                self._inflight[key] = key_lock
-
-        with key_lock:
-            try:
-                cached = self._resolved_cache.get(key, count_miss=False)
-                if cached is not None:
-                    if log:
-                        log("resolver cache: hit %s" % Path(root_path).name)
-                    return cached
-
-                if log:
-                    log(
-                        "resolver cache: miss %s (%s)"
-                        % (
-                            Path(root_path).name,
-                            miss_reason(
-                                previous,
-                                key,
-                                ("version", "kind", "path", "signature", "resolver"),
-                            ),
-                        )
-                    )
-                started = time.perf_counter()
-                value = compute()
-                compute_elapsed = time.perf_counter() - started
-                if compute_elapsed >= _SLOW_CACHE_SECONDS:
-                    logger.warning(
-                        "resolver compute: %.2f s для %s",
-                        compute_elapsed,
+                log(
+                    "resolver cache: miss %s (%s)"
+                    % (
                         Path(root_path).name,
+                        miss_reason(
+                            None,
+                            key,
+                            (
+                                "version",
+                                "kind",
+                                "snapshot",
+                                "path",
+                                "signature",
+                                "resolver",
+                                "overlay",
+                            ),
+                        ),
                     )
-                self._resolved_cache.set(key, value)
-                return value
-            finally:
-                with self._inflight_lock:
-                    if self._inflight.get(key) is key_lock:
-                        self._inflight.pop(key, None)
+                )
+            started = time.perf_counter()
+            value = compute()
+            elapsed = time.perf_counter() - started
+            if elapsed >= _SLOW_CACHE_SECONDS:
+                logger.warning(
+                    "resolver compute: %.2f s для %s",
+                    elapsed,
+                    Path(root_path).name,
+                )
+            return value
+
+        return self._cache_service.get_or_compute(
+            namespace,
+            key,
+            compute_with_log,
+            deps=(root_path,),
+            snapshot_id=snapshot_id,
+        )
 
     # -------------------------------------------------- предсборка
     def source_maps(self, forest):
@@ -522,14 +450,12 @@ class ResolverService:
 
     def has_resolved_key(self, key):
         """Проверка готовности по уже посчитанному ключу."""
-        if self._cache_service is not None:
-            snapshot_id = str(key[2] or "") if len(key) > 2 else ""
-            return self._cache_service.has(
-                "resolve.text",
-                key,
-                snapshot_id=snapshot_id,
-            )
-        return self._resolved_cache.has(key)
+        snapshot_id = self._key_snapshot_id(key)
+        return self._cache_service.has(
+            "resolve.text",
+            key,
+            snapshot_id=snapshot_id,
+        )
 
     def get_cached_resolved(
         self,
@@ -550,14 +476,12 @@ class ResolverService:
             config_dir,
             overlay=overlay,
         )
-        if self._cache_service is not None:
-            snapshot_id = str(key[2] or "") if len(key) > 2 else ""
-            return self._cache_service.get(
-                "resolve.text",
-                key,
-                snapshot_id=snapshot_id,
-            )
-        return self._resolved_cache.get(key)
+        snapshot_id = self._key_snapshot_id(key)
+        return self._cache_service.get(
+            "resolve.text",
+            key,
+            snapshot_id=snapshot_id,
+        )
 
     def resolved_key(self, root_path, forest, config_dir, overlay=None):
         """Публичный ключ resolved-кэша для предсборки."""
@@ -579,17 +503,14 @@ class ResolverService:
                 config_dir,
                 overlay=overlay,
             )
-        if self._cache_service is not None:
-            snapshot_id = str(key[2] or "") if len(key) > 2 else ""
-            self._cache_service.set(
-                "resolve.text",
-                key,
-                value,
-                deps=(root_path,),
-                snapshot_id=snapshot_id,
-            )
-            return
-        self._resolved_cache.set(key, value)
+        snapshot_id = self._key_snapshot_id(key)
+        self._cache_service.set(
+            "resolve.text",
+            key,
+            value,
+            deps=(root_path,),
+            snapshot_id=snapshot_id,
+        )
 
     # -------------------------------------------------- проход резолвера
 
@@ -625,8 +546,34 @@ class ResolverService:
 
         return count
 
+    def _should_use_process(self, root_path, forest=None) -> bool:
+        """Крупный resolved-LTX считать в ProcessExecutor, не в потоке."""
+        executor = self._process_executor
+        if executor is None or executor.workers() <= 1:
+            return False
+        from core.api.parallel import can_spawn_processes
+
+        if not can_spawn_processes():
+            return False
+        try:
+            size = Path(root_path).stat().st_size
+        except OSError:
+            size = 0
+        if size >= 256 * 1024:
+            return True
+        if size >= 64 * 1024:
+            count = 0
+            if forest is not None:
+                count = len(getattr(forest, "files", ()) or ()) + len(
+                    getattr(forest, "xml_files", ()) or ()
+                )
+            if count >= 2000:
+                return True
+        return False
+
     # -------------------------------------------------- сборка текста
 
+    @heavy_operation("ResolverService.assemble_text")
     def assemble_text(self, root_path, forest, config_dir, log=None,
                       overlay=None):
         """
@@ -681,6 +628,7 @@ class ResolverService:
             overlay=overlay,
         )[0]
 
+    @heavy_operation("ResolverService.assemble_resolved")
     def assemble_resolved(self, root_path, forest, config_dir, log=None,
                           key=None, overlay=None):
         adapter = self._ensure_adapter(forest, config_dir)
@@ -694,6 +642,22 @@ class ResolverService:
 
         def compute():
             sm, abs_map = self.source_maps(forest)
+            if self._should_use_process(root_path, forest):
+                from core.resolver.jobs import assemble_resolved_job
+
+                results = self._process_executor.map(
+                    assemble_resolved_job,
+                    [(
+                        str(root_path),
+                        str(adapter.resolver_script),
+                        sm,
+                        abs_map,
+                        overlay,
+                    )],
+                    chunksize=1,
+                    label="Резолв LTX",
+                )
+                return results[0]
             kwargs = {}
             if supports_overlay:
                 kwargs["overlay"] = overlay
@@ -754,9 +718,8 @@ class ResolverService:
 
         if snapshot_id is None:
             snapshot_id = (
-                str(key[2] or "")
-                if isinstance(key, tuple) and len(key) > 2
-                else str(getattr(forest, "cache_id", "") or "")
+                self._key_snapshot_id(key)
+                or str(getattr(forest, "cache_id", "") or "")
             )
         snapshot_id = str(snapshot_id or "")
 
@@ -767,26 +730,21 @@ class ResolverService:
                 kwargs["overlay"] = overlay
                 kwargs["log"] = log
 
-            cached_text = None
-            resolved_key = None
-            if self._cache_service is not None:
-                # Ключ текста отличается от ключа модели только kind.
-                # Не считаем подпись поддерева второй раз.
-                if isinstance(key, tuple) and len(key) >= 3:
-                    resolved_key = (key[0], "resolved") + tuple(key[2:])
-                else:
-                    resolved_key = self._resolved_key(
-                        "resolved",
-                        root_path,
-                        forest,
-                        config_dir,
-                        overlay=overlay,
-                    )
-                cached_text = self._cache_service.get(
-                    "resolve.text",
-                    resolved_key,
-                    snapshot_id=snapshot_id,
+            # Ключ текста отличается от ключа модели только kind.
+            # Не считаем подпись поддерева второй раз.
+            resolved_key = self._key_with_kind(key, "resolved")
+            if resolved_key is None:
+                resolved_key = self.resolved_key(
+                    root_path,
+                    forest,
+                    config_dir,
+                    overlay=overlay,
                 )
+            cached_text = self._cache_service.get(
+                "resolve.text",
+                resolved_key,
+                snapshot_id=snapshot_id,
+            )
 
             if cached_text is not None:
                 text, _cached_sources = cached_text
@@ -802,7 +760,7 @@ class ResolverService:
                 **kwargs,
             )
 
-            if cached_text is None and self._cache_service is not None:
+            if cached_text is None:
                 # Один текст на корень: следующий открытый редактор берёт
                 # его из resolve.text, а не создаёт вторую копию.
                 self.store_resolved(

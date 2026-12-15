@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional
 
+from runtime_guard import heavy_operation
+
 from core.patching.ltx.document import parse_ltx_document, split_csv
 from core.patching.models import (
     GeneratedPatch,
@@ -76,6 +78,7 @@ def _virtual_patch_files(root_path, generated: GeneratedPatch):
     return files
 
 
+@heavy_operation("generated_fingerprint")
 def generated_fingerprint(generated: GeneratedPatch) -> str:
     """Fingerprint патча, плана и корня, для которого он проверен."""
     digest = hashlib.sha1()

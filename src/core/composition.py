@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from core.cache.service import CacheService
 from core.localization import LocalizationService
 from core.semantic.query import SectionQueryService
 
@@ -43,12 +44,25 @@ class CoreComposition:
         snapshot_service=None,
         process_budget=None,
     ):
+        if cache_service is None:
+            cache_service = CacheService()
         self.cache_service = cache_service
+        from core.patching.targets import (
+            configure_cache_service as configure_patch_names_cache,
+        )
+        from core.tools.vfs import (
+            configure_cache_service as configure_vfs_cache,
+        )
+
+        configure_vfs_cache(cache_service)
+        configure_patch_names_cache(cache_service)
         self.snapshot_service = snapshot_service
         self.generated_dir = Path(generated_dir)
         self.section_graph_contributors = []
 
-        xml_resolve_service = xml_resolve_service or _default_xml_service()
+        xml_resolve_service = xml_resolve_service or _default_xml_service(
+            cache_service,
+        )
 
         localization_cache_dir = (
             self.generated_dir / "cache-v2" / "localization"
@@ -65,7 +79,10 @@ class CoreComposition:
             xml_resolve_service,
             SectionQueryService(resolver_service),
         )
-        self.data = DataServices(localization)
+        self.data = DataServices(
+            localization,
+            cache_service=cache_service,
+        )
         self.prebuild = PrebuildServices(
             resolver_service,
             xml_resolve_service,
@@ -97,10 +114,10 @@ class CoreComposition:
         )
 
 
-def _default_xml_service():
+def _default_xml_service(cache_service=None):
     from core.xml.service import XmlResolveService
 
-    return XmlResolveService()
+    return XmlResolveService(cache_service=cache_service)
 
 
 __all__ = ["CoreComposition"]

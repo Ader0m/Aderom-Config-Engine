@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from sdk.contracts.events import PLATFORM_OWNER
 from sdk.contracts.forest import forest_ref
 from sdk.ui.windows import DockSpec, TabSpec, WindowSpec
 
@@ -158,8 +159,30 @@ class UiApiAdapter:
     def save_project_now(self):
         return self._platform.save_project_now()
 
-    def open_file_with_search(self, path, search_text):
-        self._platform.commands.execute("ui.open_file_with_search", path, search_text)
+    def open_document(
+        self,
+        path,
+        *,
+        context,
+        line=None,
+        search=None,
+        raw=False,
+        quiet=False,
+        request_id=None,
+        owner=None,
+    ) -> bool:
+        return bool(
+            self._platform.open_document(
+                path,
+                context=context,
+                line=line,
+                search=search,
+                raw=raw,
+                quiet=quiet,
+                request_id=request_id,
+                owner=self._owner if owner is None else owner,
+            )
+        )
 
     def log(self, message):
         self._platform.log(message)
@@ -179,25 +202,48 @@ class UiApiAdapter:
     def ask_text(self, prompt, initial=""):
         return self._platform.ask_text(prompt, initial)
 
-    def show_text(self, text, label, readonly=True, source_path=None,
-                  line_number=None, syntax=True, notice=None,
-                  request_id=None, tab_id=None):
-        return self._platform.show_text(
-            text,
-            label,
-            readonly=readonly,
-            source_path=source_path,
-            line_number=line_number,
-            syntax=syntax,
-            notice=notice,
-            request_id=request_id,
-            tab_id=tab_id,
-            owner=self._owner,
+    def show_raw_text(
+        self,
+        text,
+        label,
+        *,
+        source_path=None,
+        tab_id=None,
+        readonly=True,
+        notice=None,
+        line_number=None,
+        request_id=None,
+        owner=None,
+    ):
+        return bool(
+            self._platform.show_raw_text(
+                text,
+                label,
+                source_path=source_path,
+                tab_id=tab_id,
+                readonly=readonly,
+                notice=notice,
+                line_number=line_number,
+                request_id=request_id,
+                owner=self._owner if owner is None else owner,
+            )
         )
+
+    def _check_window_namespace(self, key):
+        if (
+            self._owner
+            and self._owner != PLATFORM_OWNER
+            and not str(key).startswith(self._owner + ".")
+        ):
+            raise ValueError(
+                "Окно/док модуля %s должно начинаться с '%s.': %s"
+                % (self._owner, self._owner, key)
+            )
 
     def open_window(self, spec, widget):
         if not isinstance(spec, WindowSpec):
             raise TypeError("open_window ожидает WindowSpec")
+        self._check_window_namespace(spec.key)
         return self._platform.open_window(
             spec,
             widget,
@@ -216,6 +262,7 @@ class UiApiAdapter:
     def open_dock(self, spec, widget):
         if not isinstance(spec, DockSpec):
             raise TypeError("open_dock ожидает DockSpec")
+        self._check_window_namespace(spec.key)
         return self._platform.open_dock(
             spec,
             widget,
@@ -266,15 +313,6 @@ class UiApiAdapter:
     def request_tab(self, tab_id):
         return self._platform.request_tab(tab_id)
 
-    def request_file_open(self, path):
-        return self._platform.request_file_open(path)
-
-    def open_file(self, path):
-        self._platform.commands.execute("ui.open_file", path)
-
-    def open_raw(self, path):
-        self._platform.commands.execute("ui.open_file_raw", path)
-
     def notify_file_open_failed(self, path, reason="", request_id=None):
         return self._platform.notify_file_open_failed(
             path,
@@ -284,20 +322,6 @@ class UiApiAdapter:
 
     def current_file_request_id(self):
         return int(self._platform.current_file_request_id() or 0)
-
-    def open_at_line(self, path, line_number):
-        self._platform.commands.execute(
-            "ui.open_file_at_line",
-            path,
-            int(line_number),
-        )
-
-    def open_raw_at_line(self, path, line_number):
-        self._platform.commands.execute(
-            "ui.open_file_raw_at_line",
-            path,
-            int(line_number),
-        )
 
     def undo(self):
         self._platform.commands.execute("ui.editor_undo")

@@ -9,17 +9,20 @@
 
 from __future__ import annotations
 
-import hashlib
 import os
 import re
 from pathlib import Path
 from typing import Iterable, Optional, Sequence, Tuple
 
-from core.tools.fs import normalize_path
+from core.cache.service import CacheService
+from core.tools.cache import ObjectCache, project_overlay_signature
+from core.tools.fs import forest_config_dir, normalize_path
+from core.tools.paths import path_key
+from core.tools.text import safe_filename_component
 from core.patching.models import PatchTarget
+from core.xml.overlay import xml_overlay_scope
 
 
-_SAFE_NAME_RE = re.compile(r"[^0-9a-zA-Zа-яА-ЯёЁ_.~-]+")
 _DRIVE_RE = re.compile(r"^[a-zA-Z]:")
 
 
@@ -28,8 +31,8 @@ def _as_path(value) -> Path:
 
 
 def forest_scan_dir(forest) -> Optional[Path]:
-    scan_dir = getattr(forest, "scan_dir", None)
-    if not scan_dir:
+    scan_dir = forest_config_dir(forest)
+    if scan_dir is None:
         return None
     return _as_path(scan_dir)
 
@@ -77,15 +80,19 @@ def _forest_index(forest):
             if Path(p).suffix.lower() == ".ltx"
         ]
 
-    normalized_files = frozenset(_as_path(p) for p in files)
+    normalized_files = tuple(_as_path(p) for p in files)
+    file_keys = frozenset(path_key(p) for p in normalized_files)
 
     parents = {}
     for path, values in (
         getattr(forest, "include_parents", {}) or {}
     ).items():
-        parents[_as_path(path)] = tuple(_as_path(p) for p in values)
+        parent_path = _as_path(path)
+        parents[path_key(parent_path)] = tuple(
+            _as_path(p) for p in values
+        )
 
-    index = (normalized_files, parents)
+    index = (normalized_files, file_keys, parents)
 
     try:
         setattr(forest, _INDEX_ATTR, index)
@@ -110,10 +117,11 @@ def _root_from_patch_name(path, files) -> Optional[Path]:
 
     remainder = name[4:]
     best = None
+    parent_key = path_key(path.parent)
 
     for candidate in files:
         candidate = _as_path(candidate)
-        if candidate.parent != path.parent:
+        if path_key(candidate.parent) != parent_key:
             continue
         if candidate.name.lower().startswith("mod_"):
             continue
@@ -131,21 +139,23 @@ def _root_from_patch_name(path, files) -> Optional[Path]:
 def root_candidates(forest, source_path) -> Tuple[Path, ...]:
     """Вернуть все корни загрузки, к которым относится файл."""
     source = _as_path(source_path)
-    files, parents = _forest_index(forest)
+    source_key = path_key(source)
+    files, file_keys, parents = _forest_index(forest)
 
-    if source not in files and source not in parents:
+    if source_key not in file_keys and source_key not in parents:
         return (source,)
 
-    if not parents.get(source) and source.name.lower().startswith("mod_"):
+    if not parents.get(source_key) and source.name.lower().startswith("mod_"):
         base = _root_from_patch_name(source, files)
-        if base is not None and base != source:
+        if base is not None and path_key(base) != source_key:
             return root_candidates(forest, base)
 
     def walk(node: Path, trail: frozenset) -> set:
-        if node in trail:
+        node_key = path_key(node)
+        if node_key in trail:
             return {node}
 
-        node_parents = parents.get(node, ())
+        node_parents = parents.get(node_key, ())
 
         if not node_parents:
             return {node}
@@ -157,11 +167,11 @@ def root_candidates(forest, source_path) -> Tuple[Path, ...]:
                 # но и настоящего корня у него нет.
                 roots.add(parent)
                 continue
-            roots.update(walk(parent, trail | {node}))
+            roots.update(walk(parent, trail | {node_key}))
         return roots
 
     found = walk(source, frozenset())
-    return tuple(sorted(found, key=lambda p: str(p).lower()))
+    return tuple(sorted(found, key=path_key))
 
 
 def resolve_patch_target(
@@ -212,13 +222,6 @@ def resolve_patch_target(
     )
 
 
-def sanitize_name(value: str, fallback: str = "patch") -> str:
-    value = (value or "").strip().lower()
-    value = _SAFE_NAME_RE.sub("_", value)
-    value = value.strip("._-")
-    return value or fallback
-
-
 def _load_last_tail(suffix: str) -> str:
     """Суффикс, который сортируется после обычных имён модов.
 
@@ -227,7 +230,7 @@ def _load_last_tail(suffix: str) -> str:
     латинских букв, цифр и точки с запятой, которые обычно встречаются
     в именах модов.
     """
-    tail = sanitize_name(suffix, "ace")
+    tail = safe_filename_component(suffix, "ace")
     if not tail.startswith("~"):
         tail = "~" + tail
     return tail
@@ -236,32 +239,113 @@ def _load_last_tail(suffix: str) -> str:
 def patch_file_name(root_path, suffix: str = "ace") -> str:
     """Имя DLTX-файла для корня: ``mod_<root>_~<suffix>.ltx``."""
     root = Path(root_path)
-    stem = sanitize_name(root.stem, "root")
+    stem = safe_filename_component(root.stem, "root")
     tail = _load_last_tail(suffix)
     return "mod_%s_%s.ltx" % (stem, tail)
 
 
 def _mod_prefix(root_path) -> str:
-    return "mod_%s_" % sanitize_name(Path(root_path).stem, "root")
+    return "mod_%s_" % safe_filename_component(Path(root_path).stem, "root")
 
 
 # Кэш списка mod_*.ltx в каталоге корня. Планирование вызывается для
 # каждого изменённого файла, а каталог gamedata/configs может содержать
 # тысячи файлов; повторный listdir на каждый план не нужен.
-_PATCH_NAMES_CACHE = {}
+PATCH_NAMES_CACHE_VERSION = "patch-names-v1"
+PATCH_NAMES_NAMESPACE = "patching.names"
+PATCH_NAMES_CACHE_MAX_ENTRIES = 256
+
+_names_cache_service = None
 
 
-def existing_patch_names(root_path) -> list:
+class _PatchNamesCacheView:
+    """Диагностическое представление namespace'а ``patching.names``."""
+
+    def __len__(self):
+        stats = _names_cache().backend_stats().get(
+            PATCH_NAMES_NAMESPACE,
+            {},
+        )
+        return int(stats.get("entries", 0))
+
+    def clear(self):
+        _names_cache().clear_namespace(PATCH_NAMES_NAMESPACE)
+
+    def _mapping(self):
+        result = {}
+        for key, _snapshot_id, value in _names_cache().namespace_items(
+            PATCH_NAMES_NAMESPACE
+        ):
+            logical = key[-1] if isinstance(key, tuple) else key
+            result[logical] = value
+        return result
+
+    def __iter__(self):
+        return iter(self._mapping())
+
+    def __getitem__(self, key):
+        return self._mapping()[key]
+
+    def __bool__(self):
+        return len(self) > 0
+
+    def keys(self):
+        return self._mapping().keys()
+
+    def update(self, mapping):
+        service = _names_cache()
+        for logical, value in dict(mapping).items():
+            service.set(
+                PATCH_NAMES_NAMESPACE,
+                (PATCH_NAMES_CACHE_VERSION, logical),
+                value,
+                snapshot_id="",
+            )
+
+
+def configure_cache_service(cache_service):
+    """Назначить общий ``CacheService`` для кэша имён патчей."""
+    global _names_cache_service
+    _names_cache_service = cache_service
+    if cache_service is not None:
+        cache_service.register_backend(
+            PATCH_NAMES_NAMESPACE,
+            ObjectCache(max_entries=PATCH_NAMES_CACHE_MAX_ENTRIES),
+        )
+
+
+def _names_cache():
+    global _names_cache_service
+    if _names_cache_service is None:
+        _names_cache_service = CacheService()
+        _names_cache_service.register_backend(
+            PATCH_NAMES_NAMESPACE,
+            ObjectCache(max_entries=PATCH_NAMES_CACHE_MAX_ENTRIES),
+        )
+    return _names_cache_service
+
+
+_PATCH_NAMES_CACHE = _PatchNamesCacheView()
+
+
+def existing_patch_names(root_path, snapshot_id="") -> list:
     """Имена ``mod_*`` в каталоге корня с кэшем по mtime каталога."""
     parent = Path(root_path).parent
-    key = str(parent).lower()
+    parent_key = path_key(parent)
 
     try:
         mtime = parent.stat().st_mtime_ns
     except OSError:
         return []
 
-    cached = _PATCH_NAMES_CACHE.get(key)
+    cache = _names_cache()
+    cache_key = (PATCH_NAMES_CACHE_VERSION, parent_key)
+    snapshot = str(snapshot_id or "")
+    cached = cache.get(
+        PATCH_NAMES_NAMESPACE,
+        cache_key,
+        snapshot_id=snapshot,
+    )
     if cached is not None and cached[0] == mtime:
         return list(cached[1])
 
@@ -274,7 +358,13 @@ def existing_patch_names(root_path) -> list:
     except OSError:
         return []
 
-    _PATCH_NAMES_CACHE[key] = (mtime, tuple(names))
+    cache.set(
+        PATCH_NAMES_NAMESPACE,
+        cache_key,
+        (mtime, tuple(names)),
+        deps=(parent,),
+        snapshot_id=snapshot,
+    )
     return names
 
 
@@ -366,7 +456,11 @@ def is_under(path: Path, parent: Path) -> bool:
     try:
         path = _as_path(path)
         parent = _as_path(parent)
-        return os.path.commonpath([str(path), str(parent)]) == str(parent)
+        path_key_value = path_key(path)
+        parent_key_value = path_key(parent)
+        return os.path.commonpath(
+            [path_key_value, parent_key_value]
+        ) == parent_key_value
     except (ValueError, OSError):
         return False
 
@@ -494,6 +588,7 @@ _XML_INCLUDE_RE = re.compile(r'"([^"]*)"')
 def xml_relative_path(forest, source_path) -> Path:
     """Путь XML-файла относительно ``gamedata/configs``."""
     source = _as_path(source_path)
+    source_key = path_key(source)
     rel_paths = getattr(forest, "rel_paths", None) or {}
     value = rel_paths.get(source)
     if value is None:
@@ -501,7 +596,7 @@ def xml_relative_path(forest, source_path) -> Path:
     if value is not None:
         return Path(str(value).replace("/", "\\"))
     for path, candidate in rel_paths.items():
-        if _as_path(path) == source:
+        if path_key(path) == source_key:
             return Path(str(candidate).replace("/", "\\"))
     scan_dir = forest_scan_dir(forest)
     if scan_dir is not None:
@@ -528,7 +623,7 @@ def _xml_include_targets(
     include: str,
     config_dir: Path,
     files: Sequence[Path],
-    by_norm=None,
+    by_key=None,
     virtual_names=None,
 ):
     from core.tools.fs import pattern_match
@@ -548,20 +643,19 @@ def _xml_include_targets(
         return result
 
     target = config_dir / include.replace("\\", "/")
-    if by_norm is not None:
-        found = by_norm.get(
-            os.path.normcase(os.path.abspath(str(target)))
-        )
+    if by_key is not None:
+        found = by_key.get(path_key(target))
         return [found] if found is not None else []
 
+    target_key = path_key(target)
     for path in files:
-        if _as_path(path) == _as_path(target):
+        if path_key(path) == target_key:
             return [path]
     return []
 
 
 def _xml_overlay_texts(overlay):
-    """XML-черновики проекта: ``{нормализованный путь: текст}``."""
+    """XML-черновики проекта: ``{path_key: (путь, текст)}``."""
     if overlay is None:
         return {}
     source_files = getattr(overlay, "source_files", None) or {}
@@ -570,44 +664,13 @@ def _xml_overlay_texts(overlay):
         path = _as_path(path)
         if path.suffix.lower() != ".xml":
             continue
-        result[path] = str(text)
+        result[path_key(path)] = (path, str(text))
     return result
 
 
 def _xml_overlay_key(overlay):
     """Подпись XML-части overlay для кэша индекса."""
-    if overlay is None:
-        return ""
-
-    revision = getattr(overlay, "revision", None)
-    if revision:
-        return "revision:%s" % revision
-
-    texts = _xml_overlay_texts(overlay)
-    new_files = sorted(
-        (
-            _as_path(path)
-            for path in (getattr(overlay, "new_files", None) or ())
-            if _as_path(path).suffix.lower() == ".xml"
-        ),
-        key=lambda item: str(item).lower(),
-    )
-    if not texts and not new_files:
-        return ""
-
-    digest = hashlib.sha1()
-    for path, text in sorted(
-        texts.items(),
-        key=lambda item: str(item[0]).lower(),
-    ):
-        digest.update(str(path).lower().encode("utf-8", "replace"))
-        digest.update(b"\0")
-        digest.update(text.encode("utf-8", "replace"))
-        digest.update(b"\1")
-    for path in new_files:
-        digest.update(str(path).lower().encode("utf-8", "replace"))
-        digest.update(b"\2")
-    return "sha1:%s" % digest.hexdigest()
+    return project_overlay_signature(xml_overlay_scope(overlay))
 
 
 def _xml_target_index(forest, overlay=None):
@@ -615,44 +678,46 @@ def _xml_target_index(forest, overlay=None):
     cached = getattr(forest, _XML_INDEX_ATTR, None)
     if (
         isinstance(cached, tuple)
-        and len(cached) == 4
-        and cached[2] == overlay_key
+        and len(cached) == 5
+        and cached[3] == overlay_key
     ):
         return cached
 
     from core.tools.fs import read_xml_text
 
     overlay_texts = _xml_overlay_texts(overlay)
-    file_set = {
-        _as_path(path)
-        for path in (getattr(forest, "xml_files", None) or ())
-    }
-    file_set.update(overlay_texts)
+    file_by_key = {}
+    for path in (getattr(forest, "xml_files", None) or ()):
+        path = _as_path(path)
+        file_by_key[path_key(path)] = path
+    for key, (path, _text) in overlay_texts.items():
+        file_by_key[key] = path
     for path in (getattr(overlay, "new_files", None) or ()):
         path = _as_path(path)
         if path.suffix.lower() == ".xml":
-            file_set.add(path)
-    files = sorted(file_set, key=lambda item: str(item).lower())
+            file_by_key[path_key(path)] = path
+    files = sorted(file_by_key.values(), key=path_key)
 
     config_dir = forest_scan_dir(forest)
     parents = {}
 
     if config_dir is not None:
-        by_norm = {
-            os.path.normcase(os.path.abspath(str(path))): path
-            for path in files
+        by_key = {
+            key: path for key, path in file_by_key.items()
         }
         virtual_names = {
             path: xml_virtual_name(config_dir, path)
             for path in files
         }
         for path in files:
-            text = overlay_texts.get(path)
-            if text is None:
+            entry = overlay_texts.get(path_key(path))
+            if entry is None:
                 try:
                     text = read_xml_text(path)
                 except Exception:
                     continue
+            else:
+                text = entry[1]
             for line in text.splitlines():
                 stripped = line.strip()
                 if not (stripped.startswith("#") and "#include" in stripped):
@@ -664,12 +729,18 @@ def _xml_target_index(forest, overlay=None):
                     match.group(1),
                     config_dir,
                     files,
-                    by_norm=by_norm,
+                    by_key=by_key,
                     virtual_names=virtual_names,
                 ):
-                    parents.setdefault(child, set()).add(path)
+                    parents.setdefault(path_key(child), set()).add(path)
 
-    index = (frozenset(files), config_dir, overlay_key, parents)
+    index = (
+        frozenset(files),
+        frozenset(file_by_key),
+        config_dir,
+        overlay_key,
+        parents,
+    )
     try:
         setattr(forest, _XML_INDEX_ATTR, index)
     except Exception:
@@ -686,27 +757,31 @@ def xml_root_candidates(forest, source_path,
     правка ``#include`` в черновике сразу меняла цель патча.
     """
     source = _as_path(source_path)
-    files, _config_parts, _overlay_key, parents = _xml_target_index(
-        forest,
-        overlay=overlay,
+    source_key = path_key(source)
+    files, file_keys, _config_parts, _overlay_key, parents = (
+        _xml_target_index(
+            forest,
+            overlay=overlay,
+        )
     )
 
-    if source not in files and source not in parents:
+    if source_key not in file_keys and source_key not in parents:
         return (source,)
 
     def walk(node: Path, trail: frozenset) -> set:
-        if node in trail:
+        node_key = path_key(node)
+        if node_key in trail:
             return {node}
-        node_parents = parents.get(node, ())
+        node_parents = parents.get(node_key, ())
         if not node_parents:
             return {node}
         roots = set()
         for parent in node_parents:
-            roots.update(walk(parent, trail | {node}))
+            roots.update(walk(parent, trail | {node_key}))
         return roots
 
     found = walk(source, frozenset())
-    return tuple(sorted(found, key=lambda p: str(p).lower()))
+    return tuple(sorted(found, key=path_key))
 
 
 def xml_root_virtual_names(config_dir, roots) -> Tuple[str, ...]:
@@ -718,7 +793,7 @@ def xml_root_virtual_names(config_dir, roots) -> Tuple[str, ...]:
 
 def xml_patch_file_rel(forest, suffix: str = "ace") -> Path:
     """Имя DXML-скрипта в ``gamedata/scripts``."""
-    tail = sanitize_name(suffix, "ace")
+    tail = safe_filename_component(suffix, "ace")
     if not tail.startswith("~"):
         tail = "~" + tail
     return Path("modxml_%s.script" % tail)

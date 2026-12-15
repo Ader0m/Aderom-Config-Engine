@@ -142,6 +142,23 @@ class MainWindowThemeTest(unittest.TestCase):
                 )
             self.assertEqual(chosen, "key-two")
 
+    def test_tree_open_uses_canonical_open_document(self):
+        with tempfile.TemporaryDirectory() as d:
+            window = self._window(d)
+            calls = []
+
+            def open_document(path, **kwargs):
+                calls.append((Path(path), kwargs))
+                return True
+
+            window.api.open_document = open_document
+            path = Path(d) / "a.ltx"
+            window.file_tree.file_opened.emit(str(path))
+
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][0], path)
+            self.assertEqual(calls[0][1], {"context": "view"})
+
     def test_router_chooser_uses_unique_labels(self):
         with tempfile.TemporaryDirectory() as d:
             window = self._window(d)

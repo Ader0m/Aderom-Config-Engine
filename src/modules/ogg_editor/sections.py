@@ -8,9 +8,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, List, Optional, Tuple
 
+from sdk.features.documents import parse_ltx_document
 
-_SECTION_RE = re.compile(r"^\[([^\]]+)\](?::.*)?$")
-_KEY_RE = re.compile(r"^([^=]+?)\s*=\s*(.*)$")
+
 _SPLIT_RE = re.compile(r"[\s,;|]+")
 
 
@@ -53,62 +53,34 @@ class SoundReference:
     source_path: Optional[Path] = None
 
 
-def _parse_document(text: str):
-    """Разобрать все секции документа: поля, строки и родителей."""
-    sections = {}
-    current = None
-
-    for line_number, line in enumerate(str(text or "").splitlines(), 1):
-        stripped = line.strip()
-        if not stripped or stripped.startswith((";", "//")):
+def _section_fields(model):
+    """Поля модели секции с номерами строк в порядке первого появления."""
+    present = model.view().present
+    winners = {}
+    for entry in model.entries:
+        if entry.operation == "set":
+            winners[entry.key] = entry
+    fields = []
+    for key in present:
+        entry = winners.get(key)
+        if entry is None:
             continue
-
-        if stripped.startswith("["):
-            match = _SECTION_RE.match(stripped)
-            if match is None:
-                current = None
-                continue
-
-            name = match.group(1).strip().lower()
-            parents = ()
-            if "]:" in stripped:
-                raw_parents = stripped.split("]:", 1)[1]
-                parents = tuple(
-                    parent.strip().lower()
-                    for parent in raw_parents.split(",")
-                    if parent.strip()
-                )
-            data = sections.setdefault(
-                name,
-                {"parents": (), "fields": []},
-            )
-            if parents:
-                data["parents"] = parents
-            current = name
-            continue
-
-        if current is None:
-            continue
-
-        match = _KEY_RE.match(line)
-        if match is None:
-            continue
-        sections[current]["fields"].append(
+        fields.append(
             (
-                match.group(1).strip(),
-                match.group(2).strip(),
-                line_number,
-                line.strip(),
+                entry.key,
+                "" if entry.value is None else str(entry.value),
+                entry.line_number,
+                entry.raw,
             )
         )
+    return fields
 
-    return sections
 
-
-def _section_field_refs(sections, section: str):
+def _section_field_refs(document, section: str):
     """Поля уже разобранного документа с номерами строк."""
     target = normalize_section_name(section).lower()
-    if not target or target not in sections:
+    models = document.sections
+    if not target or target not in models:
         return []
 
     merged = {}
@@ -117,12 +89,12 @@ def _section_field_refs(sections, section: str):
     def add(name, stack):
         if name in stack:
             return
-        data = sections.get(name)
-        if data is None:
+        model = models.get(name)
+        if model is None:
             return
-        for parent in data["parents"]:
+        for parent in model.effective_parents():
             add(parent, stack | {name})
-        for key, value, line_number, line_text in data["fields"]:
+        for key, value, line_number, line_text in _section_fields(model):
             if key not in merged:
                 order.append(key)
             merged[key] = (value, line_number, line_text)
@@ -136,7 +108,7 @@ def _section_field_refs(sections, section: str):
 
 def parse_section_field_refs(text: str, section: str):
     """Поля секции с номерами строк и учётом наследования."""
-    return _section_field_refs(_parse_document(text), section)
+    return _section_field_refs(parse_ltx_document(text), section)
 
 
 def make_section_resolver(text: str):
@@ -146,15 +118,15 @@ def make_section_resolver(text: str):
     ссылаются на другие секции (``snd_shoot = wpn_snd_shoot``) и
     приходится разрешать их рекурсивно.
     """
-    sections = _parse_document(text)
+    document = parse_ltx_document(text)
 
     def resolve(section):
-        return _section_field_refs(sections, section)
+        return _section_field_refs(document, section)
 
     # Тот же разбор без повторного парсинга текста: пригодится,
     # когда из документа нужны и поля, и номера строк.
     resolve.field_refs = lambda section: _section_field_refs(
-        sections,
+        document,
         section,
     )
     return resolve

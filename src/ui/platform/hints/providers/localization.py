@@ -7,16 +7,13 @@ from sdk.features.documents.engine_text import engine_text_lines
 from sdk.ui.hints import (
     KIND_LOCALIZATION,
     LANGUAGE_LTX,
-    SURFACE_RAW,
-    SURFACE_RESOLVED,
     HintItem,
     HintResult,
 )
+from ui.platform.hints.helpers import LTX_SURFACES
 from ui.platform.hints.triggers import localization_trigger
 
 from .flags import LTX_HINTS_ENABLED
-
-_SURFACES = frozenset({SURFACE_RAW, SURFACE_RESOLVED})
 
 
 def _preview(text, limit=90):
@@ -33,7 +30,7 @@ def _preview(text, limit=90):
 class LocalizationKeyProvider:
     id = "ui.localization_key"
     priority = 90
-    surfaces = _SURFACES
+    surfaces = LTX_SURFACES
     languages = frozenset({LANGUAGE_LTX})
     allow_in_comment = False
     enabled = LTX_HINTS_ENABLED

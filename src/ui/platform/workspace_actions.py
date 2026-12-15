@@ -10,67 +10,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from app.paths import config_dir_candidates
 from sdk.contracts.events import Events, PLATFORM_OWNER
+from ui.platform.task_runner import TaskRunnerMixin
 from ui.platform.tree_summary import summarize_forest
 
-UPSTREAM_GAME_DIR = Path("Anomaly 1.5.3 up") / "gamedata"
-MO2_GAMEDATA_DIR = Path("gamedata")
 
-
-def _app_root(app_dir: Path) -> Path:
-    app_dir = Path(app_dir)
-    if app_dir.name.lower() == "src":
-        return app_dir.parent
-    return app_dir
-
-
-def config_dir_candidates(app_dir) -> list[Path]:
-    """Каталоги, где может лежать игровая VFS с ``system.ltx``."""
-    app_dir = Path(app_dir).resolve()
-    cwd = Path.cwd()
-    app_root = _app_root(app_dir)
-
-    candidates = [
-        cwd / MO2_GAMEDATA_DIR,
-        cwd,
-        app_root / MO2_GAMEDATA_DIR,
-        app_root,
-        app_root.parent / UPSTREAM_GAME_DIR,
-        app_root.parent / UPSTREAM_GAME_DIR.parent,
-        app_dir,
-        app_dir.parent,
-        app_dir.parent.parent,
-    ]
-
-    for base in (cwd, app_root, app_root.parent):
-        if base == base.parent:
-            continue
-        try:
-            entries = list(base.iterdir())
-        except OSError:
-            continue
-        for child in entries:
-            try:
-                if (
-                    child.is_dir()
-                    and (child / "gamedata" / "configs" / "system.ltx").is_file()
-                ):
-                    candidates.append(child)
-            except OSError:
-                continue
-
-    result = []
-    seen = set()
-    for candidate in candidates:
-        key = str(candidate).lower()
-        if key in seen:
-            continue
-        seen.add(key)
-        result.append(candidate)
-    return result
-
-
-class WorkspaceActions:
+class WorkspaceActions(TaskRunnerMixin):
     """Выбор каталога игры и пересборка VFS на платформе."""
 
     def __init__(self, api, services, tasks, events):
@@ -117,6 +63,7 @@ class WorkspaceActions:
 
         overlay = self.api.project_overlay()
         self._overlay = overlay
+        overlay_revision = str(self.api.project.content_revision)
         draft_count = len(getattr(overlay, "source_files", None) or {})
         if draft_count:
             self.api.log(
@@ -124,16 +71,19 @@ class WorkspaceActions:
                 % draft_count
             )
 
-        self.tasks.run(
-            lambda log: self._scan(log, overlay),
-            on_done=self._on_scan_done,
+        self._run_task(
+            lambda log: self._scan(log, overlay, overlay_revision),
+            self._on_scan_done,
             on_log=self.api.log,
             operation_key="vfs.rebuild",
             title="Пересборка VFS",
             owner=PLATFORM_OWNER,
+            on_error=lambda exc: self.api.log(
+                "Не удалось запустить пересборку VFS: %s" % exc
+            ),
         )
 
-    def _scan(self, log, overlay=None):
+    def _scan(self, log, overlay=None, overlay_revision=None):
         selected = self.config_dir
         system = self.services.tree.find_system_ltx(selected)
         if system is None:
@@ -150,6 +100,7 @@ class WorkspaceActions:
             log=log,
             clean=True,
             overlay=overlay,
+            overlay_revision=overlay_revision,
         )
         self.services.resolve.run_resolver(forest, selected, log=log)
         return forest

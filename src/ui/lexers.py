@@ -41,10 +41,6 @@ except ImportError:  # запуск как пакета
     from .platform.theme import theme_service
 
 
-def _palette():
-    return theme_service().palette
-
-
 # ---------------------------------------------------------------- LTX styles
 # Единственный построчный разбор LTX/DLTX живёт в core. Здесь остаётся
 # только сопоставление токенов со стилями Scintilla и палитрой.
@@ -96,7 +92,7 @@ _STYLE_TOKENS = {
 
 def _style_color(style):
     token = _STYLE_TOKENS.get(style, "syn_default")
-    return getattr(_palette(), token, "")
+    return theme_service().token(token, "")
 
 _BOLD_STYLES = {
     STYLE_DIRECTIVE,
@@ -138,16 +134,16 @@ class LtxLexer(QsciLexerCustom):
         self._passing = False
         self._front = 0
 
-        self.setDefaultColor(QColor(_palette().syn_default))
-        self.setDefaultPaper(QColor(_palette().bg_main))
+        self.setDefaultColor(QColor(theme_service().palette.syn_default))
+        self.setDefaultPaper(QColor(theme_service().palette.bg_main))
         self.setDefaultFont(self._font(STYLE_DEFAULT))
 
         for style, token in _STYLE_TOKENS.items():
             self.setColor(
-                QColor(getattr(_palette(), token, "")),
+                QColor(theme_service().token(token, "")),
                 style,
             )
-            self.setPaper(QColor(_palette().bg_main), style)
+            self.setPaper(QColor(theme_service().palette.bg_main), style)
             self.setFont(self._font(style), style)
 
     # -------------------------------------------------- QsciLexerCustom API
@@ -181,7 +177,7 @@ class LtxLexer(QsciLexerCustom):
         return QColor(_style_color(style))
 
     def defaultPaper(self, style):
-        return QColor(_palette().bg_main)
+        return QColor(theme_service().palette.bg_main)
 
     def defaultFont(self, style):
         return self._font(style)
@@ -461,7 +457,7 @@ class LtxLexer(QsciLexerCustom):
     # -------------------------------------------------- служебное
     @staticmethod
     def _font(style):
-        font = QFont(_palette().editor_font_family, _palette().editor_font_size_pt)
+        font = QFont(theme_service().palette.editor_font_family, theme_service().palette.editor_font_size_pt)
         if style in _BOLD_STYLES:
             font.setBold(True)
         return font
@@ -470,9 +466,9 @@ class LtxLexer(QsciLexerCustom):
 # ---------------------------------------------------------------- настройка
 def _base_lexer(lexer):
     """Общие настройки встроенного лексера: шрифт, фон, дефолтный цвет."""
-    font = QFont(_palette().editor_font_family, _palette().editor_font_size_pt)
-    paper = QColor(_palette().bg_main)
-    fg = QColor(_palette().syn_default)
+    font = QFont(theme_service().palette.editor_font_family, theme_service().palette.editor_font_size_pt)
+    paper = QColor(theme_service().palette.bg_main)
+    fg = QColor(theme_service().palette.syn_default)
 
     lexer.setDefaultFont(font)
     lexer.setDefaultColor(fg)
@@ -488,51 +484,51 @@ def _base_lexer(lexer):
 
 def _configure_xml(lexer):
     _base_lexer(lexer)
-    lexer.setColor(QColor(_palette().syn_section), QsciLexerXML.Tag)
-    lexer.setColor(QColor(_palette().syn_section), QsciLexerXML.XMLTagEnd)
-    lexer.setColor(QColor(_palette().syn_key), QsciLexerXML.Attribute)
+    lexer.setColor(QColor(theme_service().palette.syn_section), QsciLexerXML.Tag)
+    lexer.setColor(QColor(theme_service().palette.syn_section), QsciLexerXML.XMLTagEnd)
+    lexer.setColor(QColor(theme_service().palette.syn_key), QsciLexerXML.Attribute)
     lexer.setColor(
-        QColor(_palette().syn_value),
+        QColor(theme_service().palette.syn_value),
         QsciLexerXML.HTMLDoubleQuotedString,
     )
     lexer.setColor(
-        QColor(_palette().syn_value),
+        QColor(theme_service().palette.syn_value),
         QsciLexerXML.HTMLSingleQuotedString,
     )
-    lexer.setColor(QColor(_palette().syn_comment), QsciLexerXML.HTMLComment)
-    lexer.setColor(QColor(_palette().syn_comment), QsciLexerXML.CDATA)
-    lexer.setColor(QColor(_palette().syn_number), QsciLexerXML.HTMLNumber)
-    lexer.setColor(QColor(_palette().syn_constant), QsciLexerXML.Entity)
-    lexer.setColor(QColor(_palette().syn_directive), QsciLexerXML.SGMLCommand)
+    lexer.setColor(QColor(theme_service().palette.syn_comment), QsciLexerXML.HTMLComment)
+    lexer.setColor(QColor(theme_service().palette.syn_comment), QsciLexerXML.CDATA)
+    lexer.setColor(QColor(theme_service().palette.syn_number), QsciLexerXML.HTMLNumber)
+    lexer.setColor(QColor(theme_service().palette.syn_constant), QsciLexerXML.Entity)
+    lexer.setColor(QColor(theme_service().palette.syn_directive), QsciLexerXML.SGMLCommand)
     return lexer
 
 
 def _configure_lua(lexer):
     _base_lexer(lexer)
 
-    lexer.setColor(QColor(_palette().syn_comment), QsciLexerLua.Comment)
-    lexer.setColor(QColor(_palette().syn_comment), QsciLexerLua.LineComment)
-    lexer.setColor(QColor(_palette().syn_number), QsciLexerLua.Number)
-    lexer.setColor(QColor(_palette().syn_directive), QsciLexerLua.Keyword)
-    lexer.setColor(QColor(_palette().syn_directive), QsciLexerLua.KeywordSet5)
-    lexer.setColor(QColor(_palette().syn_directive), QsciLexerLua.KeywordSet6)
-    lexer.setColor(QColor(_palette().syn_directive), QsciLexerLua.KeywordSet7)
-    lexer.setColor(QColor(_palette().syn_directive), QsciLexerLua.KeywordSet8)
-    lexer.setColor(QColor(_palette().syn_value), QsciLexerLua.String)
-    lexer.setColor(QColor(_palette().syn_value), QsciLexerLua.LiteralString)
-    lexer.setColor(QColor(_palette().syn_value), QsciLexerLua.Character)
-    lexer.setColor(QColor(_palette().syn_deleted), QsciLexerLua.UnclosedString)
-    lexer.setColor(QColor(_palette().syn_assign), QsciLexerLua.Operator)
-    lexer.setColor(QColor(_palette().syn_key), QsciLexerLua.Identifier)
-    lexer.setColor(QColor(_palette().syn_directive), QsciLexerLua.Preprocessor)
-    lexer.setColor(QColor(_palette().syn_constant), QsciLexerLua.Label)
-    lexer.setColor(QColor(_palette().syn_section), QsciLexerLua.BasicFunctions)
+    lexer.setColor(QColor(theme_service().palette.syn_comment), QsciLexerLua.Comment)
+    lexer.setColor(QColor(theme_service().palette.syn_comment), QsciLexerLua.LineComment)
+    lexer.setColor(QColor(theme_service().palette.syn_number), QsciLexerLua.Number)
+    lexer.setColor(QColor(theme_service().palette.syn_directive), QsciLexerLua.Keyword)
+    lexer.setColor(QColor(theme_service().palette.syn_directive), QsciLexerLua.KeywordSet5)
+    lexer.setColor(QColor(theme_service().palette.syn_directive), QsciLexerLua.KeywordSet6)
+    lexer.setColor(QColor(theme_service().palette.syn_directive), QsciLexerLua.KeywordSet7)
+    lexer.setColor(QColor(theme_service().palette.syn_directive), QsciLexerLua.KeywordSet8)
+    lexer.setColor(QColor(theme_service().palette.syn_value), QsciLexerLua.String)
+    lexer.setColor(QColor(theme_service().palette.syn_value), QsciLexerLua.LiteralString)
+    lexer.setColor(QColor(theme_service().palette.syn_value), QsciLexerLua.Character)
+    lexer.setColor(QColor(theme_service().palette.syn_deleted), QsciLexerLua.UnclosedString)
+    lexer.setColor(QColor(theme_service().palette.syn_assign), QsciLexerLua.Operator)
+    lexer.setColor(QColor(theme_service().palette.syn_key), QsciLexerLua.Identifier)
+    lexer.setColor(QColor(theme_service().palette.syn_directive), QsciLexerLua.Preprocessor)
+    lexer.setColor(QColor(theme_service().palette.syn_constant), QsciLexerLua.Label)
+    lexer.setColor(QColor(theme_service().palette.syn_section), QsciLexerLua.BasicFunctions)
     lexer.setColor(
-        QColor(_palette().syn_section),
+        QColor(theme_service().palette.syn_section),
         QsciLexerLua.StringTableMathsFunctions,
     )
     lexer.setColor(
-        QColor(_palette().syn_section),
+        QColor(theme_service().palette.syn_section),
         QsciLexerLua.CoroutinesIOSystemFacilities,
     )
     return lexer

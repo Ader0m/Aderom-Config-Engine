@@ -13,6 +13,7 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
+from core.api.cache import project_overlay_signature
 from core.api.paths import path_key
 from core.api.vfs import file_index_signature, normalize_path
 from sdk.contracts.forest import ForestRef, unwrap_forest
@@ -348,20 +349,22 @@ class WorkspaceSession:
         forest = self._forest
         if forest is None:
             return None
+        node_parent = getattr(forest, "node_parent", {}) or {}
+        parents_by_key = {}
+        for node, parent in node_parent.items():
+            if parent is not None:
+                parents_by_key[path_key(node)] = Path(parent)
         current = Path(path)
         seen = set()
         while True:
-            key = str(current)
+            key = path_key(current)
             if key in seen:
                 return current
             seen.add(key)
-            parents = getattr(forest, "node_parent", {}) or {}
-            parent = parents.get(current)
-            if parent is None:
-                parent = parents.get(str(current))
+            parent = parents_by_key.get(key)
             if parent is None:
                 return current
-            current = Path(parent)
+            current = parent
 
     def roots_for(self, paths):
         """Уникальные корни, в чьи поддеревья входят заданные файлы.
@@ -381,9 +384,20 @@ class WorkspaceSession:
 
         parents_map = getattr(forest, "include_parents", {}) or {}
         node_parent = getattr(forest, "node_parent", {}) or {}
-        forest_roots = {
-            Path(root) for root in (getattr(forest, "roots", ()) or ())
-        }
+        roots_by_key = {}
+        for root in (getattr(forest, "roots", ()) or ()):
+            root_path = Path(root)
+            roots_by_key[path_key(root_path)] = root_path
+
+        parents_by_key = {}
+        for node, parents in parents_map.items():
+            key = path_key(node)
+            bucket = parents_by_key.setdefault(key, [])
+            bucket.extend(Path(parent) for parent in (parents or ()))
+        node_parents_by_key = {}
+        for node, parent in node_parent.items():
+            if parent is not None:
+                node_parents_by_key[path_key(node)] = Path(parent)
 
         roots = set()
         for path in paths or ():
@@ -391,27 +405,21 @@ class WorkspaceSession:
             seen = set()
             while stack:
                 node = stack.pop()
-                key = str(node)
+                key = path_key(node)
                 if key in seen:
                     continue
                 seen.add(key)
 
-                parents = parents_map.get(node)
+                parents = list(parents_by_key.get(key, ()))
                 if not parents:
-                    parents = parents_map.get(key)
-                parents = [Path(parent) for parent in (parents or ())]
-
-                if not parents:
-                    parent = node_parent.get(node)
-                    if parent is None:
-                        parent = node_parent.get(key)
+                    parent = node_parents_by_key.get(key)
                     if parent is not None:
-                        parents = [Path(parent)]
+                        parents = [parent]
 
                 if parents:
                     stack.extend(parents)
-                elif node in forest_roots:
-                    roots.add(node)
+                elif key in roots_by_key:
+                    roots.add(roots_by_key[key])
 
         return roots
 
@@ -426,18 +434,24 @@ class WorkspaceSession:
         self._generation += 1
 
     # -------------------------------------------------- VFS проекта
-    def apply_overlay(self, overlay, services=None):
+    def apply_overlay(self, overlay, services=None, overlay_revision=None):
         """Привести виртуальные файлы леса в соответствие с overlay.
 
         Возвращает ``(added, removed)``. Оригинальные файлы на диске не
         изменяются: только ``forest.files``/``forest.xml_files``.
+        ``overlay_revision`` позволяет UI передать монотонную ревизию
+        проекта и не считать полный SHA1 overlay в UI-потоке; без него
+        используется каноническая подпись overlay.
         """
         forest = self._forest
         services = services if services is not None else self._services
         if forest is None or services is None:
             return 0, 0
 
-        overlay_revision = str(getattr(overlay, "revision", "") or "")
+        if overlay_revision is None:
+            overlay_revision = project_overlay_signature(overlay)
+        else:
+            overlay_revision = str(overlay_revision or "")
         had_current = self._snapshot_service.current is not None
         self.update_overlay(overlay_revision)
 

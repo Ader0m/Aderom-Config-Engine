@@ -8,11 +8,11 @@ from pathlib import Path
 
 from tests.support import SRC  # noqa: F401
 
+from app.json_io import write_json_atomic
 from app.projects import PROJECT_SCHEMA_VERSION, Project, ProjectError
 from app.projects.repository import (
     LEGACY_SCHEMA_VERSION,
     ProjectRepository,
-    write_json_atomic,
 )
 
 

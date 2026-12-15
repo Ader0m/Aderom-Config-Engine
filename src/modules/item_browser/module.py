@@ -177,7 +177,6 @@ class _ItemSectionDropProvider:
 
 class ItemBrowserModule(ModuleBase):
     ITEM_VIEWER_COMMAND = "item_browser.item_viewer"
-    OPEN_ITEM_CARD_COMMAND = "item_browser.open_item_card"
     ITEMS_CATALOG_VERSION = "1.2.0"
     ITEM_SECTION_DRAGDROP_VERSION = "1.0.0"
 
@@ -236,10 +235,6 @@ class ItemBrowserModule(ModuleBase):
         ctx.commands.register(
             self.ITEM_VIEWER_COMMAND,
             self._item_viewer.show,
-        )
-        ctx.commands.register(
-            self.OPEN_ITEM_CARD_COMMAND,
-            self._open_item_card_at_cursor,
         )
 
     def activate(self, ctx):

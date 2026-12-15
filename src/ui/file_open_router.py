@@ -4,7 +4,7 @@
 import logging
 from pathlib import Path
 
-from sdk.ui import FileOpenHandler
+from sdk.ui import FileOpenHandler, RawTextMetadata
 from sdk.contracts.events import PLATFORM_OWNER
 from sdk.kernel.registrations import RegistrationHandle, remove_identity
 
@@ -13,7 +13,7 @@ from .platform.file_open_preferences import FileOpenPreferences
 log = logging.getLogger(__name__)
 
 
-def _normalize_context(context):
+def normalize_context(context):
     value = str(context or "view").strip().lower()
     if value not in FileOpenHandler.CONTEXTS:
         raise ValueError(
@@ -36,36 +36,77 @@ class TextEditorHandler(FileOpenHandler):
     def __init__(self, editor):
         self.editor = editor
 
+    def can_open(self, path):
+        return True
+
+    def raw_metadata(self, path):
+        """Метаданные generic raw-представления файла без формата."""
+        path = Path(path)
+        return RawTextMetadata(
+            title=str(path),
+            tab_id=None,
+            readonly=False,
+            notice="",
+        )
+
     def open(self, path, api):
         api.log("Открытие файла: %s" % Path(path).name)
         path = Path(path)
+        # request_id захватывается до запуска задачи: при асинхронном
+        # завершении активный запрос уже снят, и событие открытия
+        # должно нести id именно этого запроса.
+        request_id = int(api.current_file_request_id() or 0)
+        owner = str(api.current_file_owner() or PLATFORM_OWNER)
 
         def work(_log):
-            return api.document_text(path)
+            return api.read_effective_text(path).text
+
+        def failed(error):
+            api.notify_file_open_failed(
+                path,
+                reason=str(error),
+                request_id=request_id,
+            )
+            api.show_error(
+                "Не удалось прочитать %s: %s" % (path.name, error)
+            )
 
         def done(text, error):
             if error is not None:
-                api.show_error(
-                    "Не удалось прочитать %s: %s" % (path.name, error)
-                )
+                failed(error)
                 return
             if not api.can_edit_documents():
                 api.set_status(
                     "Проект не создан: файл открыт только для чтения",
                     5000,
                 )
-            request_id = int(api.current_file_request_id() or 0)
-            self.editor.open_file(
-                str(path),
-                text=text,
-                request_id=request_id,
-                baseline_text=api.document_original_text(path),
-                change_ranges=api.document_change_ranges(path),
-            )
+            try:
+                opened = self.editor.open_file(
+                    str(path),
+                    text=text,
+                    request_id=request_id,
+                    baseline_text=api.document_original_text(path),
+                    change_ranges=api.document_change_ranges(path),
+                )
+            except Exception as exc:
+                api.notify_file_open_failed(
+                    path,
+                    reason=str(exc),
+                    request_id=request_id,
+                )
+                api.show_error(
+                    "Не удалось открыть %s: %s" % (path.name, exc)
+                )
+                return
+            if not opened:
+                api.notify_file_open_failed(
+                    path,
+                    reason="Файл не показан в редакторе",
+                    request_id=request_id,
+                )
 
-        tasks = getattr(api, "tasks", None)
-        run = getattr(tasks, "run", None) if tasks is not None else None
-        if not callable(run):
+        tasks = api.tasks
+        if tasks is None:
             try:
                 text = work(None)
             except Exception as exc:
@@ -77,12 +118,12 @@ class TextEditorHandler(FileOpenHandler):
             return True
 
         try:
-            run(
+            tasks.run(
                 work,
                 on_done=done,
-                operation_key="ui.open_text:%s" % str(path).lower(),
+                operation_key="ui.open_text:%s" % api.paths.key(path),
                 title="Открытие файла: %s" % path.name,
-                owner=PLATFORM_OWNER,
+                owner=owner,
             )
         except Exception as exc:
             api.show_error(
@@ -113,6 +154,22 @@ class _HandlerEntry:
         except Exception:
             log.exception(
                 "supports_context обработчика открытия упал: %r",
+                self.handler,
+            )
+            return False
+
+    def supports_context_raw(self):
+        """Участвует ли валидный обработчик в raw-метаданных."""
+        return bool(self.valid)
+
+    def can_open(self, path):
+        if not self.valid:
+            return False
+        try:
+            return bool(self.handler.can_open(path))
+        except Exception:
+            log.exception(
+                "can_open обработчика открытия упал: %r",
                 self.handler,
             )
             return False
@@ -163,7 +220,7 @@ def _handler_valid(handler):
 
 def _priority(handler):
     try:
-        return int(getattr(handler, "priority", 0) or 0)
+        return int(handler.priority or 0)
     except (TypeError, ValueError):
         return 0
 
@@ -251,6 +308,11 @@ class FileOpenRouter:
         return remove_identity(self._handlers, entry)
 
     def set_default(self, handler):
+        if handler is not None and not isinstance(handler, FileOpenHandler):
+            raise TypeError(
+                "Обработчик открытия по умолчанию должен наследовать "
+                "FileOpenHandler"
+            )
         self.default = handler
 
     def set_chooser(self, chooser):
@@ -266,24 +328,83 @@ class FileOpenRouter:
     def set_preference(self, suffix, context, handler_key):
         self.preferences.set(
             str(suffix or "").lower(),
-            _normalize_context(context),
+            normalize_context(context),
             handler_key,
         )
 
     def preference(self, suffix, context):
         return self.preferences.get(
             str(suffix or "").lower(),
-            _normalize_context(context),
+            normalize_context(context),
         )
 
     def clear_preference(self, suffix, context):
         return self.preferences.clear(
             str(suffix or "").lower(),
-            _normalize_context(context),
+            normalize_context(context),
         )
 
+    def raw_metadata(self, path, api, context="view"):
+        """Метаданные raw-представления от форматного обработчика.
+
+        Форматные обработчики отдают только метаданные (заголовок,
+        ``tab_id``, ``readonly``, ``notice``); чтение и показ выполняет
+        платформенный raw-presenter. Обработчики проверяются по
+        приоритету; обработчик, вернувший ``None``, не участвует в raw.
+        Если форматного raw-обработчика нет, используется
+        ``raw_metadata`` обработчика по умолчанию.
+        """
+        normalize_context(context)
+        p = Path(path)
+        entries = sorted(
+            (
+                entry
+                for entry in tuple(self._handlers)
+                if entry.supports_context_raw() and entry.can_open(p)
+            ),
+            key=lambda item: -_priority(item.handler),
+        )
+        for entry in entries:
+            try:
+                metadata = entry.handler.raw_metadata(p)
+            except Exception:
+                log.exception(
+                    "raw_metadata обработчика открытия упал: %r",
+                    entry.handler,
+                )
+                continue
+            if metadata is None:
+                continue
+            if not isinstance(metadata, RawTextMetadata):
+                log.warning(
+                    "raw_metadata обработчика %r вернул не "
+                    "RawTextMetadata: %r",
+                    entry.handler,
+                    type(metadata).__name__,
+                )
+                continue
+            return metadata
+
+        if self.default is not None:
+            try:
+                metadata = self.default.raw_metadata(p)
+            except Exception:
+                log.exception(
+                    "raw_metadata обработчика по умолчанию упал"
+                )
+                return None
+            if isinstance(metadata, RawTextMetadata):
+                return metadata
+            if metadata is not None:
+                log.warning(
+                    "raw_metadata обработчика по умолчанию вернул не "
+                    "RawTextMetadata: %r",
+                    type(metadata).__name__,
+                )
+        return None
+
     def open(self, path, api, context="view"):
-        context = _normalize_context(context)
+        context = normalize_context(context)
         p = Path(path)
         entries = sorted(
             (
@@ -387,7 +508,7 @@ class FileOpenRouter:
 
     def open_default(self, path, api, context="view"):
         """Открыть в обработчике по умолчанию, минуя зарегистрированные."""
-        _normalize_context(context)
+        normalize_context(context)
         p = Path(path)
         if self.default is None:
             return False

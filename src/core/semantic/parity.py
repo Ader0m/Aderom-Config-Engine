@@ -18,6 +18,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Optional
 
+from core.tools.paths import path_key
+
 
 SUMMARY_HEADER = "section\tkey_count"
 PROPERTY_HEADER = (
@@ -218,7 +220,7 @@ def _normalize_source(value) -> str:
     text = str(value or "").strip()
     if not text:
         return ""
-    return os.path.normcase(os.path.normpath(text))
+    return path_key(text)
 
 
 def parse_property_dump(text: str, source_root=None) -> dict:

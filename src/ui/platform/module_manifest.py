@@ -41,7 +41,6 @@ _TOP_LEVEL_KEYS = frozenset({
     "entrypoint",
     "sdk",
     "requires",
-    "optional_requires",
     "needs",
     "optional_needs",
     "provides",
@@ -182,11 +181,6 @@ def read_module_manifest(package_dir, warn=None) -> ModuleManifest:
     author = _optional_text(data, "author", MANIFEST_NAME)
 
     requires = _read_requirements(data, "requires", warn)
-    optional_requires = _read_requirements(
-        data,
-        "optional_requires",
-        warn,
-    )
     needs = _read_capability_requirements(data, "needs", warn)
     optional_needs = _read_capability_requirements(
         data,
@@ -230,7 +224,6 @@ def read_module_manifest(package_dir, warn=None) -> ModuleManifest:
         description=description,
         author=author,
         requires=requires,
-        optional_requires=optional_requires,
         provides=provides,
         needs=needs,
         optional_needs=optional_needs,

@@ -13,9 +13,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from pathlib import Path
 
+from core.cache.service import CacheService
 from core.xml.slaxml import (
     SlaxmlParser,
     SourceRef,
@@ -860,16 +862,20 @@ _BUILTIN_PATCHES = {
 
 # ---------------------------------------------------------------- COnXmlRead
 
+DXML_CACHE_VERSION = "dxml-v1"
+DXML_NAMESPACE = "xml.dxml"
+
+
 class DxmlProcessor:
     """Порт _G.COnXmlRead и диспетчера on_xml_read."""
 
     def __init__(self, include_loader=None, log=None, scripts_dir=None,
-                 builtin_patches=True):
+                 builtin_patches=True, cache_service=None):
         self._include_loader = include_loader
         self._log = log or (lambda msg: None)
         self._scripts_dir = Path(scripts_dir) if scripts_dir is not None else None
         self._callbacks = []
-        self._cache = {}
+        self._cache_service = cache_service or CacheService()
         self.unsupported_scripts = []
 
         if builtin_patches:
@@ -930,8 +936,17 @@ class DxmlProcessor:
         if xml_file_name == "gameplay\\character_desc_general.xml":
             return xml_string, None
 
-        if xml_file_name in self._cache:
-            return self._cache[xml_file_name]
+        content_digest = hashlib.sha1(
+            str(xml_string or "").encode("utf-8", "replace")
+        ).hexdigest()
+        cache_key = (DXML_CACHE_VERSION, str(xml_file_name), content_digest)
+        cached = self._cache_service.get(
+            DXML_NAMESPACE,
+            cache_key,
+            snapshot_id=content_digest,
+        )
+        if cached is not None:
+            return cached
 
         parser = SlaxmlParser(include_loader=self._include_loader)
         try:
@@ -971,6 +986,11 @@ class DxmlProcessor:
         result = simple_xml(xml_table)
 
         if flags.get("cache"):
-            self._cache[xml_file_name] = (result, xml_obj)
+            self._cache_service.set(
+                DXML_NAMESPACE,
+                cache_key,
+                (result, xml_obj),
+                snapshot_id=content_digest,
+            )
 
         return result, xml_obj

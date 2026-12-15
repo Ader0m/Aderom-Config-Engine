@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional, Protocol  # noqa: F401
+from typing import Callable, Optional, Protocol  # noqa: F401
 
 from sdk.features.documents.models import FileView
 from sdk.features.projects.models import (
@@ -69,18 +69,29 @@ class ProjectApi(Protocol):
     ) -> Optional[FileView]:
         """Получить представление файла от первого подходящего читателя."""
 
-    def read_project_asset(self, path: Path) -> Optional[bytes]:
-        """Текущие байты двоичного черновика или ``None``."""
-
     def update_project_asset(self, path: Path, data: bytes) -> bool:
-        """Обновить двоичный черновик в памяти (без записи в проект)."""
+        """Обновить двоичный черновик в памяти (без записи в проект).
+
+        Это не сохранение: запись черновика идёт только через
+        :meth:`save_project_asset`.
+        """
 
     def save_project_asset(
         self,
         path: Path,
         data: Optional[bytes] = None,
+        *,
+        on_done: Optional[Callable[[bool, Optional[str]], None]] = None,
     ) -> bool:
-        """Записать двоичный черновик в каталог проекта сейчас."""
+        """Единственный вход сохранения asset-черновика (async).
+
+        Один вызов обновляет черновик переданными ``data`` (или берёт
+        уже обновлённый черновик) и ставит его запись в общую очередь
+        сохранения проекта. ``on_done(ok, error)`` вызывается в
+        UI-потоке после фактической записи или ошибки; без callback
+        запись всё равно ставится в очередь. Повторное сохранение того
+        же содержимого (no-op) не увеличивает ``revision``.
+        """
 
     def project_asset_drafts(self) -> tuple[AssetDraftInfo, ...]:
         """Двоичные черновики активного проекта."""
@@ -101,15 +112,19 @@ class ProjectAssetsApi(Protocol):
     def project_asset_types(self) -> tuple[ProjectAssetType, ...]:
         """Все зарегистрированные типы ресурсов."""
 
-    def read_project_asset(self, path: Path) -> Optional[bytes]:
-        """Текущие байты двоичного черновика или ``None``."""
-
     def update_project_asset(self, path: Path, data: bytes) -> bool:
-        """Обновить двоичный черновик в памяти."""
+        """Обновить двоичный черновик в памяти (без записи в проект)."""
 
     def save_project_asset(
         self,
         path: Path,
         data: Optional[bytes] = None,
+        *,
+        on_done: Optional[Callable[[bool, Optional[str]], None]] = None,
     ) -> bool:
-        """Записать двоичный черновик в каталог проекта."""
+        """Единственный вход сохранения asset-черновика (async).
+
+        Один вызов обновляет и пишет черновик через общую очередь
+        сохранения проекта; ``on_done(ok, error)`` сообщает результат в
+        UI-потоке.
+        """

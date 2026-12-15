@@ -59,6 +59,7 @@ SDK_PUBLIC_NAMES = frozenset({
     'MissingCapability',
     'NullHintsHandle',
     'ProjectOverlay',
+    'RawTextMetadata',
     'RegistrationHandle',
     'RegistrationScope',
     'SDK_VERSION',

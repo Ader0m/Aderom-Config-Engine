@@ -8,12 +8,20 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Optional, Tuple
 
+from runtime_guard import heavy_operation
+
+from core.cache.service import CacheService
+from core.tools.fs import forest_config_dir
+from core.tools.paths import path_key
+
 CATALOG_VERSION = "1"
+INCLUDES_CATALOG_NAMESPACE = "catalog.includes"
 
 
 @dataclass(frozen=True)
@@ -83,17 +91,12 @@ def _overlay_paths(overlay) -> Iterable:
 
 
 class IncludeCatalog:
-    def __init__(self):
-        self._key = None
-        self._value = EMPTY_INCLUDES
+    def __init__(self, cache_service=None):
+        self._cache_service = cache_service or CacheService()
 
-    @staticmethod
-    def _base(forest) -> Optional[Path]:
-        value = getattr(forest, "scan_dir", None)
-        return Path(value) if value else None
-
+    @heavy_operation("IncludeCatalog.load")
     def load(self, forest, overlay=None) -> IncludeSet:
-        base = self._base(forest)
+        base = forest_config_dir(forest)
         if base is None:
             return EMPTY_INCLUDES
 
@@ -111,37 +114,50 @@ class IncludeCatalog:
             if rel:
                 paths[rel] = False
 
-        directories = set()
-        for rel in paths:
-            parts = rel.split("/")
-            for index in range(1, len(parts)):
-                directories.add("/".join(parts[:index]))
-
-        entries = []
-        for rel in sorted(directories, key=str.lower):
-            entries.append(IncludeEntry(rel_path=rel + "/", is_dir=True))
-        file_entries = []
-        for rel in paths:
-            suffix = Path(rel).suffix.lower()
-            file_entries.append(
-                IncludeEntry(rel_path=rel, is_dir=False, suffix=suffix)
-            )
-        file_entries.sort(key=lambda item: item.rel_path.lower())
-        entries.extend(file_entries)
-
+        snapshot_id = str(getattr(forest, "cache_id", "") or "")
+        digest = hashlib.sha1()
+        for rel in sorted(paths, key=str.lower):
+            digest.update(rel.encode("utf-8", "replace"))
+            digest.update(b"\0")
+        paths_digest = digest.hexdigest()
         key = (
             CATALOG_VERSION,
-            str(getattr(forest, "cache_id", "") or ""),
-            str(base).lower(),
-            hash(tuple(sorted(paths))),
+            path_key(base),
+            paths_digest,
         )
-        if key == self._key:
-            return self._value
-        value = IncludeSet(entries=tuple(entries), signature=str(key))
-        self._key = key
-        self._value = value
-        return value
+
+        def compute():
+            directories = set()
+            for rel in paths:
+                parts = rel.split("/")
+                for index in range(1, len(parts)):
+                    directories.add("/".join(parts[:index]))
+
+            entries = []
+            for rel in sorted(directories, key=str.lower):
+                entries.append(IncludeEntry(rel_path=rel + "/", is_dir=True))
+            file_entries = []
+            for rel in paths:
+                suffix = Path(rel).suffix.lower()
+                file_entries.append(
+                    IncludeEntry(rel_path=rel, is_dir=False, suffix=suffix)
+                )
+            file_entries.sort(key=lambda item: item.rel_path.lower())
+            entries.extend(file_entries)
+            return IncludeSet(
+                entries=tuple(entries),
+                signature=str(
+                    (CATALOG_VERSION, snapshot_id, path_key(base), paths_digest)
+                ),
+            )
+
+        return self._cache_service.get_or_compute(
+            INCLUDES_CATALOG_NAMESPACE,
+            key,
+            compute,
+            deps=(base,),
+            snapshot_id=snapshot_id,
+        )
 
     def clear(self):
-        self._key = None
-        self._value = EMPTY_INCLUDES
+        self._cache_service.clear_namespace(INCLUDES_CATALOG_NAMESPACE)

@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from core.cache.service import CacheService
+from core.tools.fs import forest_config_dir
 from core.catalogs import (
     ColorCatalog,
     IncludeCatalog,
@@ -21,12 +23,17 @@ class DataServices:
         colors=None,
         sections=None,
         includes=None,
+        cache_service=None,
     ):
+        shared_cache = cache_service or CacheService()
+        self._cache_service = shared_cache
         self.localization = localization
-        self.localization_index = localization_index or LocalizationIndex()
-        self.colors = colors or ColorCatalog()
-        self.sections = sections or SectionCatalog()
-        self.includes = includes or IncludeCatalog()
+        self.localization_index = localization_index or LocalizationIndex(
+            cache_service=shared_cache,
+        )
+        self.colors = colors or ColorCatalog(cache_service=shared_cache)
+        self.sections = sections or SectionCatalog(cache_service=shared_cache)
+        self.includes = includes or IncludeCatalog(cache_service=shared_cache)
 
     def color_definitions(self, forest, overlay=None, config_dir=None):
         """Цвета ``%c[name]`` как ``{name: (r, g, b, a)}``."""
@@ -57,7 +64,7 @@ class DataServices:
     def localization_set(self, forest, overlay=None, log=None):
         table = self.localization.load(
             forest,
-            config_dir=(getattr(forest, "scan_dir", None) if forest else None),
+            config_dir=forest_config_dir(forest),
             overlay=overlay,
             log=log,
         )
@@ -65,18 +72,14 @@ class DataServices:
 
     def clear_memory(self):
         """Очистить память каталогов и таблицы локализации."""
-        clear = getattr(self.localization, "clear_memory", None)
-        if callable(clear):
-            clear()
+        self.localization.clear_memory()
         for catalog in (
             self.colors,
             self.sections,
             self.includes,
             self.localization_index,
         ):
-            clear = getattr(catalog, "clear", None)
-            if callable(clear):
-                clear()
+            catalog.clear()
 
 
 __all__ = ["DataServices"]

@@ -103,6 +103,20 @@ class _Documents:
         self.pending.append((section, key, value, on_done))
         return True
 
+    def apply_resolved_line_edit_async(
+        self,
+        tab_id,
+        action,
+        line_number,
+        text="",
+        section="",
+        on_done=None,
+    ):
+        self.started.append(("line", section, line_number, text))
+        if on_done is not None:
+            on_done(True, None)
+        return True
+
     def rename_resolved_field_async(
         self,
         tab_id,
@@ -257,8 +271,35 @@ class AsyncFieldQueueTest(unittest.TestCase):
         self.assertEqual(len(self.card.entries), 1)
         self.assertEqual(self.card.entries[0].field("kind"), "i_med")
 
-    def test_pending_same_field_edits_are_coalesced(self):
-        self.feature._field_job_active = True
+    def test_known_field_line_goes_through_targeted_line_edit(self):
+        self.feature._entry_by_section["item"] = ItemEntry(
+            section="item",
+            fields=(ItemField("kind", "i_food", 2),),
+        )
+
+        self.assertTrue(
+            self.feature._apply_field("tab", "item", "kind", "i_med")
+        )
+        self.assertTrue(
+            self.feature._rename_field(
+                "tab",
+                "item",
+                "kind",
+                "item_kind",
+                "i_heavy",
+            )
+        )
+
+        self.assertEqual(
+            self.documents.started,
+            [
+                ("line", "item", 2, "kind = i_med"),
+                ("line", "item", 2, "item_kind = i_heavy"),
+            ],
+        )
+
+    def test_module_has_no_local_field_queue_and_delegates_platform(self):
+        self.assertFalse(hasattr(self.feature, "_field_jobs"))
         self.assertTrue(
             self.feature._apply_field("tab", "item", "kind", "i_med")
         )
@@ -266,15 +307,14 @@ class AsyncFieldQueueTest(unittest.TestCase):
             self.feature._apply_field("tab", "item", "kind", "i_food")
         )
 
-        self.assertEqual(len(self.feature._field_jobs), 1)
-        self.assertEqual(self.documents.started, [])
-
-        self.feature._field_job_active = False
-        self.feature._pump_field_jobs()
-
+        # Модуль не держит очередь и не сериализует правки сам:
+        # обе транзакции переданы платформенному ctx.documents.
         self.assertEqual(
             self.documents.started,
-            [("field", "item", "kind", "i_food")],
+            [
+                ("field", "item", "kind", "i_med"),
+                ("field", "item", "kind", "i_food"),
+            ],
         )
 
     def test_failed_edit_reports_error_and_refreshes(self):
@@ -338,7 +378,7 @@ class AsyncQueueBackendTest(unittest.TestCase):
         self.tasks.flush()
         self.assertEqual(len(self.card.entries), 1)
 
-    def test_next_transaction_waits_for_previous(self):
+    def test_next_transaction_is_delegated_to_platform_queue(self):
         self.assertTrue(
             self.feature._apply_field("tab", "item", "kind", "i_med")
         )
@@ -346,20 +386,15 @@ class AsyncQueueBackendTest(unittest.TestCase):
             self.feature._apply_field("tab", "item", "cost", "10")
         )
 
-        # Вторая правка не уходит в платформу, пока первая не завершена.
-        self.assertEqual(len(self.documents.pending), 1)
-        self.assertEqual(
-            [item[2] for item in self.documents.started],
-            ["kind"],
-        )
-
-        self.documents.complete_next(True)
-        self.feature._pump_field_jobs()
-
+        # Порядок и сериализацию обеспечивает платформенная очередь
+        # ctx.documents; модуль лишь передаёт обе транзакции.
         self.assertEqual(
             [item[2] for item in self.documents.started],
             ["kind", "cost"],
         )
+        self.assertEqual(len(self.documents.pending), 2)
+        self.documents.complete_next(True)
+        self.documents.complete_next(True)
 
     def test_failed_enqueue_does_not_fall_back_to_sync(self):
         def fail_enqueue(
@@ -373,7 +408,7 @@ class AsyncQueueBackendTest(unittest.TestCase):
 
         self.documents.apply_resolved_field_edit_async = fail_enqueue
 
-        self.assertTrue(
+        self.assertFalse(
             self.feature._apply_field("tab", "item", "kind", "i_med")
         )
 

@@ -6,16 +6,14 @@ from __future__ import annotations
 from sdk.ui.hints import (
     KIND_KEY,
     LANGUAGE_LTX,
-    SURFACE_RAW,
-    SURFACE_RESOLVED,
     HintItem,
     HintResult,
 )
+from ui.platform.hints.helpers import LTX_SURFACES
 from ui.platform.hints.triggers import key_trigger
 
 from .flags import LTX_HINTS_ENABLED
 
-_SURFACES = frozenset({SURFACE_RAW, SURFACE_RESOLVED})
 _MAX_DEPTH = 5
 
 
@@ -37,7 +35,7 @@ def _parent_keys(catalog, section, depth=0, seen=None):
 class KeyProvider:
     id = "ui.ltx_key"
     priority = 70
-    surfaces = _SURFACES
+    surfaces = LTX_SURFACES
     languages = frozenset({LANGUAGE_LTX})
     allow_in_comment = False
     enabled = LTX_HINTS_ENABLED

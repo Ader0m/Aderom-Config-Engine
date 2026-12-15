@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """Порт SLAXML из gamedata/scripts/slaxml.script (xray-monolith).
 
 Оставлены наблюдаемые особенности оригинала:
@@ -16,7 +16,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from core.xml.text import escape_attr
+from core.xml.text import escape_attr, unescape_text
 
 
 class SlaxmlError(Exception):
@@ -62,16 +62,7 @@ _RE_ELEMENT_CLOSE_PREFIX = re.compile(
     r"</([A-Za-z_][A-Za-z0-9_.-]*):([A-Za-z_][A-Za-z0-9_.-]*)\s*>"
 )
 _RE_TEXT = re.compile(r"[^<]+", re.DOTALL)
-_RE_ENTITY = re.compile(r"&(#?)([0-9A-Za-z]+);")
 _RE_INCLUDE_LINE = re.compile(r'"([^"]*)"')
-
-_ENTITY_MAP = {
-    "lt": "<",
-    "gt": ">",
-    "amp": "&",
-    "quot": '"',
-    "apos": "'",
-}
 
 def _one_space(s: str) -> str:
     """Аналог one_space из _g.script: схлопнуть пробелы и обрезать края."""
@@ -80,27 +71,6 @@ def _one_space(s: str) -> str:
 
 def _trim(s: str) -> str:
     return s.strip()
-
-
-def _unescape(text: str) -> str:
-    def repl(m):
-        marker, body = m.group(1), m.group(2)
-        if marker == "#":
-            try:
-                if body[:1].lower() == "x":
-                    code = int(body[1:], 16)
-                else:
-                    code = int(body, 10)
-            except ValueError:
-                return m.group(0)
-            return chr(code)
-        return _ENTITY_MAP.get(body, m.group(0))
-
-    return _RE_ENTITY.sub(repl, text)
-
-
-def _esc(text: str) -> str:
-    return escape_attr(text)
 
 
 def sanitize(xml: str) -> str:
@@ -197,7 +167,7 @@ class SlaxmlParser:
                     text = text.strip()
                 if text:
                     push_text(
-                        _unescape(text),
+                        unescape_text(text),
                         line=line_of(state["text_start"]),
                     )
 
@@ -287,12 +257,12 @@ class SlaxmlParser:
             value = None
             m2 = _RE_ATTR_DQ.match(xml, pos2)
             if m2:
-                value = _unescape(m2.group(1))
+                value = unescape_text(m2.group(1))
                 state["pos"] = m2.end()
             else:
                 m2 = _RE_ATTR_SQ.match(xml, pos2)
                 if m2:
-                    value = _unescape(m2.group(1))
+                    value = unescape_text(m2.group(1))
                     state["pos"] = m2.end()
 
             if value is None:
@@ -409,7 +379,7 @@ def simple_xml(node) -> str:
                 tag_name = tag.split(" ", 1)[0]
                 out.append("</" + tag_name + ">")
         elif kind == "#":
-            out.append(_esc(el[1:]))
+            out.append(escape_attr(el[1:]))
 
     ser(node)
     return "".join(out)
@@ -483,7 +453,7 @@ def pretty_dom(dom, indent: str = "    "):
         if kind == "?":
             return "<?" + el[1:] + "?>"
         if kind == "#":
-            return _esc(el[1:])
+            return escape_attr(el[1:])
         if kind == "<":
             tag = _sanitize_attr_list(el[1:])
             kids = n.get("kids") or []
@@ -504,7 +474,7 @@ def pretty_dom(dom, indent: str = "    "):
             add(pad + "<?" + el[1:] + "?>", source_of(n, inherited))
             return
         if kind == "#":
-            add(pad + _esc(el[1:]), source_of(n, inherited))
+            add(pad + escape_attr(el[1:]), source_of(n, inherited))
             return
 
         tag = _sanitize_attr_list(el[1:])

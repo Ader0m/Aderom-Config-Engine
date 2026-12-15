@@ -7,7 +7,8 @@ from pathlib import Path
 
 from tests.support import SRC  # noqa: F401
 
-from main import _application_root, _migrate_generated_dir
+from app.paths import application_root
+from main import _migrate_generated_dir
 
 
 class PortablePathsTest(unittest.TestCase):
@@ -17,7 +18,7 @@ class PortablePathsTest(unittest.TestCase):
             src = root / "src"
             src.mkdir(parents=True)
 
-            self.assertEqual(_application_root(src), root.resolve())
+            self.assertEqual(application_root(src), root.resolve())
 
     def test_generated_moves_from_src_once(self):
         with tempfile.TemporaryDirectory() as d:

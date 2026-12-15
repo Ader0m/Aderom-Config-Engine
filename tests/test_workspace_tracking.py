@@ -35,7 +35,10 @@ class WorkspaceTrackingTest(unittest.TestCase):
                 cfg,
                 system,
                 use_cache=False,
-                overlay={new_path: new_text},
+                overlay=ProjectOverlay(
+                    source_files={new_path: new_text},
+                    new_files=frozenset({new_path}),
+                ),
             )
             self.assertIn(new_path, forest.files)
 
@@ -99,7 +102,6 @@ class WorkspaceTrackingTest(unittest.TestCase):
             overlay = ProjectOverlay(
                 source_files={new_path: new_text},
                 new_files=frozenset({new_path}),
-                revision_token="r1",
             )
             added, removed = workspace.apply_overlay(
                 overlay,
@@ -138,7 +140,6 @@ class WorkspaceTrackingTest(unittest.TestCase):
                     new_path: "[new_item]\ncost = 1\n",
                 },
                 new_files=frozenset({new_path}),
-                revision_token="r1",
             )
 
             added, removed = workspace.apply_overlay(
@@ -174,7 +175,6 @@ class WorkspaceTrackingTest(unittest.TestCase):
             overlay = ProjectOverlay(
                 source_files={new_path: new_text},
                 new_files=frozenset({new_path}),
-                revision_token="r2",
             )
 
             added, removed = workspace.apply_overlay(
@@ -188,6 +188,46 @@ class WorkspaceTrackingTest(unittest.TestCase):
             self.assertEqual(forest.cache_id, "built-r1")
             self.assertEqual(forest.overlay_revision, "r1")
             self.assertTrue(workspace.is_stale)
+
+    def test_content_revision_matches_forest_and_apply_overlay_is_not_stale(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / "gamedata" / "configs"
+            system = write_text(cfg / "system.ltx", "[system]\n")
+            new_path = cfg / "items" / "new_item.ltx"
+            new_text = "[new_item]\ncost = 1\n"
+
+            snapshot_service = SnapshotService()
+            snapshot = snapshot_service.ensure(
+                cfg,
+                system,
+                overlay_revision="content-revision-5",
+            )
+            forest = TreeBuilder(FileCacheSystem()).build(
+                cfg,
+                system,
+                use_cache=False,
+            )
+            forest.cache_id = snapshot.id
+            forest.overlay_revision = "content-revision-5"
+
+            workspace = WorkspaceSession(
+                snapshot_service=snapshot_service,
+            )
+            workspace.set_forest(forest)
+            self.assertFalse(workspace.is_stale)
+
+            overlay = ProjectOverlay(
+                source_files={new_path: new_text},
+                new_files=frozenset({new_path}),
+            )
+            added, removed = workspace.apply_overlay(
+                overlay,
+                services=_ForestServices,
+                overlay_revision="content-revision-5",
+            )
+            self.assertEqual((added, removed), (1, 0))
+            self.assertIn(new_path, forest.files)
+            self.assertIn(new_path, workspace.virtual_paths)
 
     def test_apply_overlay_without_file_changes_keeps_tree_revision(self):
         with tempfile.TemporaryDirectory() as d:
@@ -203,7 +243,7 @@ class WorkspaceTrackingTest(unittest.TestCase):
 
             workspace = WorkspaceSession()
             workspace.set_forest(forest)
-            overlay = ProjectOverlay(revision_token="r2")
+            overlay = ProjectOverlay()
 
             added, removed = workspace.apply_overlay(
                 overlay,

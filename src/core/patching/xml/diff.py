@@ -23,6 +23,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
+from runtime_guard import heavy_operation
+
 from core.patching.xml.document import (
     XmlDocument,
     XmlModelError,
@@ -520,6 +522,7 @@ class _VirtualContainer(XmlNode):
         self.children = list(nodes)
 
 
+@heavy_operation("diff_xml_texts")
 def diff_xml_texts(
     before_text: str,
     after_text: str,

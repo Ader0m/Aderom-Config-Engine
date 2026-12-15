@@ -23,7 +23,7 @@ TEXT_FILE_SUFFIXES = frozenset({".ltx", ".xml", ".script", ".lua"})
 # ------------------------------------------------------------ пути и маски
 
 def normalize_path(p) -> Path:
-    """
+    r"""
     Нормализация пути БЕЗ разыменования ссылок/junction.
 
     ВАЖНО: resolve() здесь запрещён. VFS MO2 может быть собрана
@@ -80,6 +80,14 @@ def canonical_config_dir(config_dir):
     return normalize_path(config_dir)
 
 
+def forest_config_dir(forest, config_dir=None) -> Optional[Path]:
+    """Каталог конфигов снимка: явный ``config_dir`` или ``forest.scan_dir``."""
+    value = config_dir
+    if value is None and forest is not None:
+        value = getattr(forest, "scan_dir", None)
+    return Path(value) if value else None
+
+
 def rel_path(p, base) -> str:
     try:
         return os.path.relpath(str(p), str(base))
@@ -100,11 +108,16 @@ def pattern_match(name: str, mask: str) -> bool:
     return re.match(rx, str(name).lower()) is not None
 
 
+def read_bytes(path) -> bytes:
+    """Единое чтение исходных байтов файла в ядре."""
+    return Path(path).read_bytes()
+
+
 def read_text_safe(path) -> str:
     """
     Читает текст с поддержкой UTF-8 BOM и fallback на windows-1251.
     """
-    raw = Path(path).read_bytes()
+    raw = read_bytes(path)
 
     if raw.startswith(b"\xef\xbb\xbf"):
         raw = raw[3:]
@@ -121,7 +134,7 @@ def read_xml_text(path) -> str:
     Конфиги X-Ray/Anomaly объявляют ``encoding="windows-1251"``.
     BOM, если он есть, отбрасывается; остальные байты декодируются 1:1.
     """
-    raw = Path(path).read_bytes()
+    raw = read_bytes(path)
 
     if raw.startswith(b"\xef\xbb\xbf"):
         raw = raw[3:]

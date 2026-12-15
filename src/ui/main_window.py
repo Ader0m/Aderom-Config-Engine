@@ -114,7 +114,7 @@ class MainWindow(QMainWindow):
         # Дерево + строка поиска в левой панели
         self.file_tree = FileTreeWidget(sort_fn=self.api.services.tree.tree_query.sort_nodes)
         self.file_tree.file_opened.connect(
-            lambda p: self.api.commands.execute("ui.open_file", p)
+            lambda p: self.api.open_document(p, context="view")
         )
         self.file_tree.setContextMenuPolicy(Qt.CustomContextMenu)
         self.file_tree.customContextMenuRequested.connect(self._on_tree_context)
@@ -139,7 +139,7 @@ class MainWindow(QMainWindow):
             can_edit=self.api.can_edit_documents,
             file_actions=lambda: self.api.file_actions,
             hint_attach=self.api.attach_text_hints,
-            text_reader=self.api.document_text,
+            text_reader=lambda path: self.api.read_effective_text(path).text,
             lexer_operation=self.api.on_lexer_operation,
         )
         self.api.router.set_default(TextEditorHandler(self.editor))

@@ -69,7 +69,9 @@ class VirtualOverlayTest(unittest.TestCase):
             self.cfg,
             self.system,
             use_cache=False,
-            overlay={self.mod_path: self.mod_text},
+            overlay=ProjectOverlay(
+                source_files={self.mod_path: self.mod_text},
+            ),
         )
 
         self.assertIn(self.mod_path, forest.files)
@@ -83,7 +85,9 @@ class VirtualOverlayTest(unittest.TestCase):
         )
 
     def test_virtual_mod_is_not_loaded_twice_for_its_root(self):
-        overlay = {self.mod_path: self.mod_text}
+        overlay = ProjectOverlay(
+            source_files={self.mod_path: self.mod_text},
+        )
         forest = TreeBuilder(FileCacheSystem()).build(
             self.cfg,
             self.system,
@@ -115,7 +119,9 @@ class VirtualOverlayTest(unittest.TestCase):
         )
 
     def test_extra_overlay_load_is_logged(self):
-        overlay = {self.mod_path: self.mod_text}
+        overlay = ProjectOverlay(
+            source_files={self.mod_path: self.mod_text},
+        )
         forest = TreeBuilder(FileCacheSystem()).build(
             self.cfg,
             self.system,
@@ -176,7 +182,9 @@ class VirtualOverlayTest(unittest.TestCase):
         self.assertEqual(forest.total_files, 2)
 
     def test_resolver_reads_virtual_file(self):
-        overlay = {self.mod_path: self.mod_text}
+        overlay = ProjectOverlay(
+            source_files={self.mod_path: self.mod_text},
+        )
         forest = TreeBuilder(FileCacheSystem()).build(
             self.cfg,
             self.system,
@@ -204,24 +212,30 @@ class VirtualOverlayTest(unittest.TestCase):
             self.cfg,
             self.system,
             use_cache=True,
-            overlay={self.mod_path: self.mod_text},
+            overlay=ProjectOverlay(
+                source_files={self.mod_path: self.mod_text},
+            ),
         )
         same = builder.build(
             self.cfg,
             self.system,
             use_cache=True,
-            overlay={self.mod_path: self.mod_text},
+            overlay=ProjectOverlay(
+                source_files={self.mod_path: self.mod_text},
+            ),
         )
         changed = builder.build(
             self.cfg,
             self.system,
             use_cache=True,
-            overlay={
-                self.mod_path: self.mod_text.replace(
-                    "kind =",
-                    "kind = i_med",
-                )
-            },
+            overlay=ProjectOverlay(
+                source_files={
+                    self.mod_path: self.mod_text.replace(
+                        "kind =",
+                        "kind = i_med",
+                    )
+                },
+            ),
         )
 
         self.assertIs(first, same)
@@ -312,7 +326,9 @@ class VirtualOverlayTest(unittest.TestCase):
         self.assertIn("kind = i_med", text)
 
     def test_overlay_content_changes_resolved_cache_key(self):
-        first_overlay = {self.mod_path: self.mod_text}
+        first_overlay = ProjectOverlay(
+            source_files={self.mod_path: self.mod_text},
+        )
         forest = TreeBuilder(FileCacheSystem()).build(
             self.cfg,
             self.system,
@@ -330,12 +346,14 @@ class VirtualOverlayTest(unittest.TestCase):
             overlay=first_overlay,
         )
 
-        second_overlay = {
-            self.mod_path: self.mod_text.replace(
-                "kind =",
-                "kind = i_med",
-            )
-        }
+        second_overlay = ProjectOverlay(
+            source_files={
+                self.mod_path: self.mod_text.replace(
+                    "kind =",
+                    "kind = i_med",
+                )
+            },
+        )
         second, _ = service.assemble_resolved(
             self.system,
             forest,

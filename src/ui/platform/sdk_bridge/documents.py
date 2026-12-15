@@ -35,18 +35,11 @@ class DocumentApiAdapter:
             self._scope.track(handle)
         return handle
 
-    def open(self, path, line_number=None):
-        if line_number:
-            self._platform.commands.execute(
-                "ui.open_file_at_line",
-                path,
-                int(line_number),
-            )
-        else:
-            self._platform.commands.execute("ui.open_file", path)
+    def read_effective_text(self, path):
+        return self._platform.read_effective_text(path)
 
-    def read(self, path):
-        return self._platform.document_text(path)
+    def read_effective_bytes(self, path):
+        return self._platform.read_effective_bytes(path)
 
     def apply(self, tab_id, edit: ResolvedLineEdit):
         return self._platform.apply_resolved_line_edit(
@@ -64,32 +57,21 @@ class DocumentApiAdapter:
             self._events.subscribe(Events.RESOLVED_DOCUMENT_CHANGED, handler)
         )
 
-    def read_project_text(self, path):
-        return self._platform.document_text(path)
-
-    def write_project_text(self, path, text):
-        return self._platform.write_project_text(path, text)
-
-    def write_project_text_async(
+    def save_text_draft(
         self,
         path,
-        text,
+        text=None,
+        *,
         on_done=None,
         original_text=None,
     ):
         return bool(
-            self._platform.write_project_text_async(
+            self._platform.save_text_draft(
                 path,
                 text,
                 on_done=on_done,
                 original_text=original_text,
             )
-        )
-
-    def write_project_texts_async(self, files, on_done=None):
-        return self._platform.write_project_texts_async(
-            files,
-            on_done=on_done,
         )
 
     def resolved_draft(self, tab_id):
@@ -249,46 +231,27 @@ class DocumentApiAdapter:
         )
 
     def open_resolved_tab(self, tab_id, title, text, line_sources, root_path,
-                          line_number=None, request_id=None):
-        self._platform.open_resolved_tab(
-            tab_id,
-            title,
-            text,
-            line_sources,
-            root_path,
-            line_number,
-            request_id=request_id,
-            owner=self._owner,
-        )
-
-    def ensure_resolved_document(self, tab_id, root_path, title="", text="",
-                                 line_sources=()):
-        return self._platform.ensure_resolved_document(
-            tab_id,
-            root_path,
-            title,
-            text,
-            line_sources,
-            owner=self._owner,
+                          line_number=None, request_id=None,
+                          document_format=None):
+        return bool(
+            self._platform.open_resolved_tab(
+                tab_id,
+                title,
+                text,
+                line_sources,
+                root_path,
+                line_number,
+                request_id=request_id,
+                document_format=document_format,
+                owner=self._owner,
+            )
         )
 
     def open_resolved_document(self, tab_id, line_number=None):
-        return self._platform.open_resolved_document(
-            tab_id,
-            line_number,
-            owner=self._owner,
-        )
-
-    def open_xml_resolved_tab(self, tab_id, title, text, root_path,
-                              line_sources=(), line_number=None,
-                              request_id=None):
-        self._platform.open_xml_resolved_tab(
-            tab_id,
-            title,
-            text,
-            root_path,
-            line_sources,
-            line_number,
-            request_id=request_id,
-            owner=self._owner,
+        return bool(
+            self._platform.open_resolved_document(
+                tab_id,
+                line_number,
+                owner=self._owner,
+            )
         )

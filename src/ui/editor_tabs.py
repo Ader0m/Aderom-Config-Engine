@@ -184,12 +184,15 @@ class EditorTabs(QTabWidget):
     def mark_tab_clean(self, tab_id, text=None):
         widget = self._tab_ids.get(tab_id)
         marker = getattr(widget, "mark_clean", None)
+        result = True
         if callable(marker):
             if text is None:
-                marker()
+                result = marker()
             else:
-                marker(text)
-        self.set_tab_dirty(tab_id, False)
+                result = marker(text)
+        if result is not False:
+            self.set_tab_dirty(tab_id, False)
+        return result is not False
 
     def set_editable(self, editable):
         """Применить режим редактирования ко всем текстовым вкладкам."""
@@ -445,6 +448,35 @@ class EditorTabs(QTabWidget):
     def current_editor(self):
         widget = self.currentWidget()
         return widget if isinstance(widget, CodeEditor) else None
+
+    def baseline_for_path(self, path, key=None):
+        """Оригинальный текст вкладки для файла (без чтения с диска)."""
+        if path is None:
+            return None
+        try:
+            wanted = key(path) if key is not None else str(path)
+        except Exception:
+            wanted = str(path)
+        for index in range(self.count()):
+            source_path = self._tab_path(index)
+            if source_path is None:
+                continue
+            try:
+                actual = (
+                    key(source_path)
+                    if key is not None
+                    else str(source_path)
+                )
+            except Exception:
+                actual = str(source_path)
+            if actual != wanted:
+                continue
+            widget = self.widget(index)
+            try:
+                return str(widget.change_baseline_text)
+            except AttributeError:
+                continue
+        return None
 
     def open_paths(self):
         """Пути, открытые в текстовых вкладках."""

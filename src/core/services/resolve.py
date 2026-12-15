@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from runtime_guard import heavy_operation
+
 from core.tools.external import open_in_notepad_pp, open_with_shell
 from core.tools.fs import detect_config_dir
 
@@ -34,6 +36,7 @@ class ResolveServices:
         """Выполнить проход Resolver4."""
         return self.resolver.run_pass(forest, config_dir, log=log)
 
+    @heavy_operation("ResolveServices.assemble_text")
     def assemble_text(self, root_path, forest, config_dir, log=None,
                       overlay=None):
         """Собрать текст конфигурации."""
@@ -45,6 +48,7 @@ class ResolveServices:
             overlay=overlay,
         )
 
+    @heavy_operation("ResolveServices.assemble_resolved")
     def assemble_resolved(self, root_path, forest, config_dir, log=None,
                           overlay=None):
         """Чистый резолв + построчный маппинг владельцев."""
@@ -94,18 +98,21 @@ class ResolveServices:
         return self.assembly.write_generated_xml(path, result.text)
 
     # -------------------------------------------------- LTX-разбор
+    @heavy_operation("ResolveServices.ltx_section_at_line")
     def ltx_section_at_line(self, text, line_number):
         """Секция, в которой находится строка (1-based), или None."""
         from core.patching.ltx.document import parse_ltx_document
 
         return parse_ltx_document(text).section_at_line(line_number)
 
+    @heavy_operation("ResolveServices.ltx_section_bounds")
     def ltx_section_bounds(self, text, section):
         """Границы секции (start, end) в 1-based нумерации."""
         from core.patching.ltx.document import parse_ltx_document
 
         return parse_ltx_document(text).section_bounds(section)
 
+    @heavy_operation("ResolveServices.ltx_field_line")
     def ltx_field_line(self, text, section, key):
         """Номер строки поля (последнее set-вхождение) или 0."""
         from core.patching.ltx.document import parse_ltx_document
@@ -128,6 +135,7 @@ class ResolveServices:
 
         return declared_sections(text)
 
+    @heavy_operation("ResolveServices.ltx_edit_section")
     def ltx_edit_section(
         self,
         text,
@@ -138,9 +146,9 @@ class ResolveServices:
         after_key=None,
     ):
         """Точечно изменить строку секции, сохранив переводы строк."""
-        from core.patching.ltx.document import edit_section_text
+        from core.patching.ltx.document import edit_ltx_section_text
 
-        return edit_section_text(
+        return edit_ltx_section_text(
             text,
             section,
             key,
@@ -155,20 +163,20 @@ class ResolveServices:
         self._project_active = callback
 
     def _project_readonly(self):
-        getter = self._project_active
-        if getter is None:
-            return False
-        try:
-            return not bool(getter())
-        except Exception:
-            return False
+        """Внешний редактор всегда открывает файлы только для чтения.
+
+        Оригиналы и сгенерированные файлы не являются черновиками
+        проекта: правка из Notepad++ не должна сохраняться в них ни при
+        активном проекте, ни без проекта.
+        """
+        return True
 
     def open_external_editor(self, path):
-        """Открыть файл во внешнем редакторе."""
+        """Открыть файл во внешнем редакторе только для чтения."""
         return self.open_notepad(path)
 
     def open_notepad(self, path):
-        """Открыть файл в Notepad++; без проекта — только для чтения."""
+        """Открыть файл в Notepad++ только для чтения."""
         return open_in_notepad_pp(
             path,
             readonly=self._project_readonly(),

@@ -27,7 +27,7 @@ from core.patching.xml.document import (
     serialize_xml_document,
 )
 from core.patching.models import GeneratedPatch, PatchFile, PatchPlan
-from core.patching.targets import sanitize_name
+from core.tools.text import safe_filename_component
 
 
 class XmlPatchGenerationError(Exception):
@@ -516,8 +516,11 @@ def render_full_xml(plan: PatchPlan) -> str:
 
 def default_new_xml_name(plan: PatchPlan, project_tag: str = "") -> str:
     source = Path(plan.source_path)
-    tag = sanitize_name(project_tag or "ace", "ace")
-    return "%s_ace_%s.xml" % (sanitize_name(source.stem, "xml"), tag)
+    tag = safe_filename_component(project_tag or "ace", "ace")
+    return "%s_ace_%s.xml" % (
+        safe_filename_component(source.stem, "xml"),
+        tag,
+    )
 
 
 # ---------------------------------------------------------------- класс

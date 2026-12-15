@@ -18,6 +18,34 @@ class LineSource(Protocol):
     open_raw: bool
 
 @dataclass(frozen=True)
+class EffectiveText:
+    """Итоговый текст документа с учётом черновика проекта.
+
+    ``has_draft`` различает отсутствие черновика (``False``) и
+    существующий пустой черновик (``True`` при ``text == ""``).
+    ``exists`` ложно, когда нет ни черновика, ни файла на диске.
+    """
+
+    text: str
+    has_draft: bool = False
+    exists: bool = True
+
+
+@dataclass(frozen=True)
+class EffectiveBytes:
+    """Итоговые байты ресурса с учётом двоичного черновика проекта.
+
+    ``has_draft`` различает отсутствие черновика (``False``) и
+    существующий пустой черновик (``True`` при ``data == b""``).
+    ``exists`` ложно, когда нет ни черновика, ни файла на диске.
+    """
+
+    data: bytes
+    has_draft: bool = False
+    exists: bool = True
+
+
+@dataclass(frozen=True)
 class FileView:
     """Представление файла для проекта (например, для предпросмотра).
 

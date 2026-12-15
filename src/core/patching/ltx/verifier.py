@@ -16,6 +16,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import List, Tuple
 
+from runtime_guard import heavy_operation
+
 from core.patching.ltx.document import (
     LtxDocument,
     LtxSectionModel,
@@ -269,6 +271,7 @@ class ModelPatchVerifier(BasePatchVerifier):
     allowed_configs = None
     allow_scripts = False
 
+    @heavy_operation("ModelPatchVerifier.verify")
     def verify(self, generated: GeneratedPatch) -> VerificationResult:
         plan = generated.plan
         checks, issues = self.common_checks(generated)
@@ -351,6 +354,7 @@ class ResolverPatchVerifier:
             return None
         return str(value)
 
+    @heavy_operation("ResolverPatchVerifier.verify")
     def verify(self, generated: GeneratedPatch) -> VerificationResult:
         checks: List[VerificationCheck] = []
         issues: List[PatchIssue] = []

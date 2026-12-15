@@ -24,18 +24,14 @@
 from __future__ import annotations
 
 import hashlib
-import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Optional, Tuple
 
-from core.api.documents import (
-    parse_ltx_document,
-    parse_section_header,
-)
+from runtime_guard import heavy_operation
+
 from core.api.localization import LocalizationEntry
 from core.api.vfs import read_text_safe, resolve_asset_path
-from core.api.documents import strip_comments
 from core.api.cache import (
     ObjectCache,
     file_subtree_signature,
@@ -43,6 +39,12 @@ from core.api.cache import (
 )
 from core.api.paths import path_key
 
+from sdk.features.documents import (
+    parse_ltx_document,
+    parse_section_header,
+    section_block,
+    strip_comments,
+)
 from sdk.features.items.models import ItemWeaponScopeGroup
 
 from .scope_variants import build_weapon_scope_model
@@ -367,6 +369,7 @@ def _collect(document, scan_dir, localization=None):
     return items, sections
 
 
+@heavy_operation("_collect_parent_names_from_files")
 def _collect_parent_names_from_files(files) -> Tuple[str, ...]:
     """Собрать имена родителей из исходных LTX-файлов.
 
@@ -611,6 +614,7 @@ class ItemCatalogService:
 
     # -------------------------------------------------- сборка
 
+    @heavy_operation("ItemCatalogService.build")
     def build(
         self,
         forest,
@@ -705,6 +709,7 @@ class ItemCatalogService:
             snapshot_id=snapshot_id,
         )
 
+    @heavy_operation("ItemCatalogService._build_catalog")
     def _build_catalog(
         self,
         forest,
@@ -817,7 +822,7 @@ class ItemCatalogService:
         секции, а не весь system.ltx.
         """
         text = str(resolved_text or "")
-        found = self._section_block(text, section)
+        found = section_block(text, section)
         if found is None:
             return None
 
@@ -831,6 +836,7 @@ class ItemCatalogService:
             overlay=overlay,
         )
 
+    @heavy_operation("ItemCatalogService.build_entry_from_block")
     def build_entry_from_block(
         self,
         forest,
@@ -885,37 +891,6 @@ class ItemCatalogService:
             ),
             fields=fields,
         )
-
-    @staticmethod
-    def _section_block(text, section):
-        """Вырезать блок секции из resolved-текста.
-
-        Возвращает ``(block_text, offset)``, где ``offset`` — число
-        строк перед блоком (для пересчёта номеров строк).
-        """
-        wanted = str(section or "").strip().lower()
-        if not wanted:
-            return None
-
-        text = str(text or "")
-        target_re = re.compile(
-            r"^[ \t]*(?:!!|!|@)?\[%s\]" % re.escape(wanted),
-            re.MULTILINE | re.IGNORECASE,
-        )
-        matches = list(target_re.finditer(text))
-        if not matches:
-            return None
-
-        # Последнее объявление секции — эффективное (как в каталоге).
-        match = matches[-1]
-        next_re = re.compile(
-            r"^[ \t]*(?:!!|!|@)?\[",
-            re.MULTILINE,
-        )
-        following = next_re.search(text, match.end())
-        end = following.start() if following is not None else len(text)
-        offset = text.count("\n", 0, match.start())
-        return text[match.start():end], offset
 
     def _load_localization(self, forest, cfg, log=None, overlay=None):
         if self._localization is None:

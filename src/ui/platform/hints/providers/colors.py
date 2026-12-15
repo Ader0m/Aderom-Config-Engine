@@ -10,14 +10,8 @@ from sdk.ui.hints import (
     HintItem,
     HintResult,
 )
+from ui.platform.hints.helpers import color_hex
 from ui.platform.hints.triggers import color_trigger
-
-
-def _hex(rgba):
-    r, g, b, a = rgba
-    if a >= 255:
-        return "#%02X%02X%02X" % (r, g, b)
-    return "#%02X%02X%02X%02X" % (a, r, g, b)
 
 
 class ColorTagProvider:
@@ -85,7 +79,7 @@ class ColorTagProvider:
                     HintItem(
                         label=entry.name,
                         insert_text=entry.name,
-                        description=_hex(swatch),
+                        description=color_hex(swatch),
                         kind=KIND_COLOR,
                         sort_key=entry.name.lower(),
                         swatch=swatch,

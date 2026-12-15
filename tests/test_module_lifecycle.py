@@ -82,7 +82,7 @@ class ManifestResolutionTest(unittest.TestCase):
             ),
             "optional": _Entry(
                 "optional",
-                optional_requires=("absent",),
+                optional_needs=("absent.cap",),
                 package="c_optional",
             ),
             "too_new": _Entry(

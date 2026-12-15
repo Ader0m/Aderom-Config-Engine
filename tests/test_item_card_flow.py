@@ -8,6 +8,8 @@ from types import SimpleNamespace
 
 from tests.support import SRC  # noqa: F401
 
+from sdk.features.documents import make_tab_id
+
 from tests.qt_support import qapp
 from sdk.features.items import ItemEntry, ItemField
 from ui.bus import EventBus
@@ -175,7 +177,7 @@ class ResolvedItemFlowTest(unittest.TestCase):
 
     def test_card_tab_reflects_document_edits(self):
         self.feature.open_card(self.tab_id, "item")
-        card_tab = self.feature._card_tab_id(self.tab_id, "item")
+        card_tab = make_tab_id("item", "item", parent=self.tab_id)
         card = self.window.editor.get_tab(card_tab)
         self.assertIsInstance(card, ItemCardView)
         card.refresh()
@@ -194,7 +196,7 @@ class ResolvedItemFlowTest(unittest.TestCase):
 
     def test_typing_uses_focus_line_to_refresh_card(self):
         self.feature.open_card(self.tab_id, "item")
-        card_tab = self.feature._card_tab_id(self.tab_id, "item")
+        card_tab = make_tab_id("item", "item", parent=self.tab_id)
         card = self.window.editor.get_tab(card_tab)
         card.refresh()
         self.assertEqual(card.fields_table.item(0, 1).text(), "i_food")
@@ -209,7 +211,7 @@ class ResolvedItemFlowTest(unittest.TestCase):
 
     def test_card_edit_updates_resolved_view(self):
         self.feature.open_card(self.tab_id, "item")
-        card_tab = self.feature._card_tab_id(self.tab_id, "item")
+        card_tab = make_tab_id("item", "item", parent=self.tab_id)
         card = self.window.editor.get_tab(card_tab)
         card.refresh()
 
@@ -221,7 +223,7 @@ class ResolvedItemFlowTest(unittest.TestCase):
         self.view.editor.setCursorPosition(0, 0)
         self.view.open_item_under_cursor()
 
-        card_tab = self.feature._card_tab_id(self.tab_id, "item")
+        card_tab = make_tab_id("item", "item", parent=self.tab_id)
         self.assertTrue(self.window.editor.has_tab(card_tab))
         self.assertEqual(
             self.window.editor.tabText(
@@ -289,7 +291,7 @@ class ResolvedItemFlowTest(unittest.TestCase):
         self.window.editor.close_tab(self.tab_id)
         self.assertIsNotNone(self.api.resolved_document(self.tab_id))
 
-        card_tab = self.feature._card_tab_id(self.tab_id, "item")
+        card_tab = make_tab_id("item", "item", parent=self.tab_id)
         self.window.editor.close_tab(card_tab)
         self.assertIsNone(self.api.resolved_document(self.tab_id))
 

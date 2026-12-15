@@ -74,7 +74,6 @@ def _manifest(module_id, provides=(), optional_needs=()):
         "entrypoint": "module:MODULE",
         "sdk": {"min": "0.12.0"},
         "requires": [],
-        "optional_requires": [],
         "needs": [],
         "optional_needs": list(optional_needs),
         "provides": list(provides),

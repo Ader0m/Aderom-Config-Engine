@@ -74,6 +74,7 @@ class TabSpec:
     busy: bool = False
     close_policy: str = "owner"
     source_path: Optional[Path] = None
+    request_id: Optional[int] = None
 
     def __post_init__(self):
         if not str(self.id or "").strip():
@@ -83,3 +84,6 @@ class TabSpec:
                 "Неизвестный TabSpec.close_policy: %s"
                 % self.close_policy
             )
+        if self.request_id is not None:
+            if int(self.request_id) < 0:
+                raise ValueError("TabSpec.request_id не может быть отрицательным")

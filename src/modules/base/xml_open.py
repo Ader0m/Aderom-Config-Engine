@@ -3,15 +3,13 @@
 
 from pathlib import Path
 
-from sdk import FileOpenHandler
+from sdk import FileOpenHandler, RawTextMetadata
+from sdk.features.documents import make_tab_id
+
+from .tasks import TaskRunnerMixin
 
 
-def xml_resolved_tab_id(relative_path) -> str:
-    """Единый id resolved-вкладки XML базового модуля."""
-    return "base.resolved_xml:%s" % relative_path
-
-
-class XmlFileOpener:
+class XmlFileOpener(TaskRunnerMixin):
     """Открывает .xml как сырой текст или как результат XmlResolver."""
 
     def __init__(self, ctx, session=None):
@@ -40,7 +38,12 @@ class XmlFileOpener:
             return False
 
         try:
-            activated = bool(ui.open_resolved_document(tab_id, line_number))
+            activated = bool(
+                self.ctx.documents.open_resolved_document(
+                    tab_id,
+                    line_number,
+                )
+            )
         except Exception as exc:
             ui.log("Не удалось активировать вкладку %s: %s" % (tab_id, exc))
             return False
@@ -49,7 +52,11 @@ class XmlFileOpener:
     def _activate_existing(self, path, line_number=None) -> bool:
         """Переключиться на уже открытую XML-вкладку, если она есть."""
         rel = self._relative(path)
-        tab_id = xml_resolved_tab_id(rel)
+        tab_id = make_tab_id(
+            "resolved",
+            rel,
+            document_format="xml",
+        )
         if not self._focus_open_tab(tab_id, line_number):
             return False
         self.ctx.ui.set_status("Файл уже открыт: %s" % rel, 3000)
@@ -57,6 +64,27 @@ class XmlFileOpener:
         return True
 
     # -------------------------------------------------- сырой текст
+    def raw_metadata(self, path) -> RawTextMetadata:
+        """Метаданные сырого XML; текст читает платформа."""
+        path = Path(path)
+        rel = self._relative(path)
+        header = [
+            "; ═══════════════════════════════════════════════════════════",
+            ";                СЫРОЙ XML (БЕЗ RESOLVE)",
+            "; ═══════════════════════════════════════════════════════════",
+            "; Файл: %s" % rel,
+            "; Это исходный XML без include и DXML.",
+            "; Обработанный XML откройте %s обычным открытием." % rel,
+            "; ═══════════════════════════════════════════════════════════",
+            "",
+        ]
+        return RawTextMetadata(
+            title="[Raw]%s" % rel,
+            tab_id=make_tab_id("raw", rel),
+            readonly=False,
+            notice="\n".join(header).strip(),
+        )
+
     def open_default(self, path) -> bool:
         """Открытие по умолчанию: резолв, если дерево/конфиги доступны."""
         if (
@@ -66,22 +94,23 @@ class XmlFileOpener:
         ):
             if self.open_resolved(path):
                 return True
-        return self.open_raw(path)
-
-    def open_raw(self, path) -> bool:
         path = Path(path)
-
+        request_id = self._current_request_id()
         self.ctx.ui.set_status("XML (без резолва): %s…" % path.name)
         self.ctx.ui.log("XML (без резолва): %s" % path.name)
-        self.ctx.ui.open_raw(path)
-        self.ctx.ui.set_status("Открыт XML: %s" % path.name, 5000)
-        return True
+        opened = bool(
+            self.ctx.ui.open_document(
+                path,
+                context="edit",
+                raw=True,
+                request_id=request_id or None,
+            )
+        )
+        if opened:
+            self.ctx.ui.set_status("Открыт XML: %s" % path.name, 5000)
+        return opened
 
     # -------------------------------------------------- XmlResolver
-    def open_resolved_at_line(self, path, line_number) -> bool:
-        """Открыть XML после резолва и перейти к строке (для графа)."""
-        return self.open_resolved(path, line_number=line_number)
-
     def open_resolved(self, path, line_number=None) -> bool:
         path = Path(path)
         request_id = self._current_request_id()
@@ -107,21 +136,7 @@ class XmlFileOpener:
                 overlay=overlay,
             )
 
-        try:
-            self.ctx.tasks.run(
-                work,
-                on_done=lambda result, err: self._on_resolved(
-                    path,
-                    result,
-                    err,
-                    line_number,
-                    request_id,
-                ),
-                on_log=self.ctx.ui.log,
-                operation_key="base.xml.resolve:%s" % self.ctx.paths.key(path),
-                title="XML-резолв: %s" % path.name,
-            )
-        except Exception as exc:
+        def start_error(exc):
             self._open_failed(
                 path,
                 "Не удалось запустить XML-резолв",
@@ -130,8 +145,22 @@ class XmlFileOpener:
             self.ctx.ui.show_error(
                 "Не удалось запустить XML-резолв %s:\n%s" % (path.name, exc)
             )
-            return False
-        return True
+
+        handle = self._run_task(
+            work,
+            lambda result, err: self._on_resolved(
+                path,
+                result,
+                err,
+                line_number,
+                request_id,
+            ),
+            operation_key="base.xml.resolve:%s" % self.ctx.paths.key(path),
+            title="XML-резолв: %s" % path.name,
+            on_log=self.ctx.ui.log,
+            on_error=start_error,
+        )
+        return handle is not False
 
     def open_resolved_in_external_editor(self, path) -> bool:
         path = Path(path)
@@ -157,20 +186,7 @@ class XmlFileOpener:
                 raise RuntimeError(message)
             return out
 
-        try:
-            self.ctx.tasks.run(
-                work,
-                on_done=lambda out, err: self._on_resolved_external(
-                    path,
-                    out,
-                    err,
-                    request_id,
-                ),
-                on_log=self.ctx.ui.log,
-                operation_key="base.xml.external:%s" % self.ctx.paths.key(path),
-                title="XML-резолв: %s" % path.name,
-            )
-        except Exception as exc:
+        def start_error(exc):
             self._open_failed(
                 path,
                 "Не удалось запустить XML-резолв",
@@ -179,8 +195,21 @@ class XmlFileOpener:
             self.ctx.ui.show_error(
                 "Не удалось запустить XML-резолв %s:\n%s" % (path.name, exc)
             )
-            return False
-        return True
+
+        handle = self._run_task(
+            work,
+            lambda out, err: self._on_resolved_external(
+                path,
+                out,
+                err,
+                request_id,
+            ),
+            operation_key="base.xml.external:%s" % self.ctx.paths.key(path),
+            title="XML-резолв: %s" % path.name,
+            on_log=self.ctx.ui.log,
+            on_error=start_error,
+        )
+        return handle is not False
 
     # -------------------------------------------------- служебное
     def _check_session(self, path, request_id=0):
@@ -237,16 +266,21 @@ class XmlFileOpener:
             self.ctx.ui.log("[xml-resolved] %s" % note)
 
         rel = self._relative(path)
-        tab_id = xml_resolved_tab_id(rel)
+        tab_id = make_tab_id(
+            "resolved",
+            rel,
+            document_format="xml",
+        )
         mode = " + DXML" if getattr(result, "dxml_applied", False) else ""
-        self.ctx.documents.open_xml_resolved_tab(
+        self.ctx.documents.open_resolved_tab(
             tab_id,
             "RESOLVED XML%s: %s" % (mode, rel),
             result.text,
+            getattr(result, "line_sources", ()) or (),
             str(path),
-            line_sources=getattr(result, "line_sources", ()) or (),
             line_number=line_number,
             request_id=request_id or None,
+            document_format="xml",
         )
         self.ctx.ui.set_status(
             "Открыт XML-резолв%s: %s" % (mode, rel),
@@ -282,3 +316,6 @@ class XmlOpenHandler(FileOpenHandler):
 
     def open(self, path, api):
         return self._opener.open_default(path)
+
+    def raw_metadata(self, path):
+        return self._opener.raw_metadata(path)

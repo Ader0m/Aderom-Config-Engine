@@ -14,12 +14,16 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Dict, Iterable, Optional, Tuple
 
+from runtime_guard import heavy_operation
+
+from core.cache.service import CacheService
 from core.patching.ltx.document import parse_key_line, parse_section_header
 from core.tools.cache import project_overlay_signature
 from core.tools.paths import path_key
-from core.tools.fs import read_text_safe
+from core.tools.fs import forest_config_dir, read_text_safe
 
 CATALOG_VERSION = "1"
+SECTIONS_CATALOG_NAMESPACE = "catalog.sections"
 
 _MAX_SECTIONS = 50_000
 _MAX_KEYS_PER_SECTION = 100
@@ -197,10 +201,10 @@ def _scan_text(path, text: str) -> Tuple[Dict[str, SectionInfo], set]:
 class SectionCatalog:
     """Сборщик и кэш снимка секций."""
 
-    def __init__(self):
-        self._key = None
-        self._value = EMPTY_SECTIONS
+    def __init__(self, cache_service=None):
+        self._cache_service = cache_service or CacheService()
 
+    @heavy_operation("SectionCatalog.build")
     def build(
         self,
         forest,
@@ -211,9 +215,9 @@ class SectionCatalog:
         if forest is None:
             return EMPTY_SECTIONS
 
-        base = getattr(forest, "scan_dir", None)
-        overlay_texts = _overlay_text_map(overlay)
+        base = forest_config_dir(forest)
         overlay_signature = project_overlay_signature(overlay)
+        snapshot_id = str(getattr(forest, "cache_id", "") or "")
 
         files = []
         seen_paths = set()
@@ -235,58 +239,69 @@ class SectionCatalog:
 
         key = (
             CATALOG_VERSION,
-            str(getattr(forest, "cache_id", "") or ""),
             overlay_signature,
-            str(base or "").lower(),
+            path_key(base) if base is not None else "",
             len(files),
         )
-        if key == self._key:
-            return self._value
 
-        merged: Dict[str, SectionInfo] = {}
-        unique_keys = set()
-        truncated = False
+        def compute():
+            overlay_texts = _overlay_text_map(overlay)
+            merged: Dict[str, SectionInfo] = {}
+            unique_keys = set()
+            truncated = False
 
-        for path in files:
-            if deadline is not None and time.monotonic() >= deadline:
-                truncated = True
-                break
-            text = overlay_texts.get(path_key(path))
-            if text is None:
-                try:
-                    text = read_text_safe(path)
-                except Exception:
-                    continue
-            found, _names = _scan_text(path, text)
-            for name, info in found.items():
-                existing = merged.get(name)
-                merged[name] = info if existing is None else _merge_info(
-                    existing,
-                    info,
-                )
-            for info in found.values():
-                for key_name in info.keys:
-                    if len(unique_keys) >= _MAX_TOTAL_KEYS:
-                        truncated = True
-                        break
-                    unique_keys.add(key_name)
-            if len(merged) >= int(max_sections):
-                truncated = True
-                break
+            for path in files:
+                if deadline is not None and time.monotonic() >= deadline:
+                    truncated = True
+                    break
+                text = overlay_texts.get(path_key(path))
+                if text is None:
+                    try:
+                        text = read_text_safe(path)
+                    except Exception:
+                        continue
+                found, _names = _scan_text(path, text)
+                for name, info in found.items():
+                    existing = merged.get(name)
+                    merged[name] = info if existing is None else _merge_info(
+                        existing,
+                        info,
+                    )
+                for info in found.values():
+                    for key_name in info.keys:
+                        if len(unique_keys) >= _MAX_TOTAL_KEYS:
+                            truncated = True
+                            break
+                        unique_keys.add(key_name)
+                if len(merged) >= int(max_sections):
+                    truncated = True
+                    break
 
-        names = tuple(sorted(merged))
-        value = SectionSet(
-            names=names,
-            by_name=merged,
-            unique_keys=tuple(sorted(unique_keys)),
-            signature=str(key),
-            truncated=truncated,
+            names = tuple(sorted(merged))
+            return SectionSet(
+                names=names,
+                by_name=merged,
+                unique_keys=tuple(sorted(unique_keys)),
+                signature=str(
+                    (
+                        key[0],
+                        snapshot_id,
+                        overlay_signature,
+                        key[2],
+                        len(files),
+                    )
+                ),
+                truncated=truncated,
+            )
+
+        return self._cache_service.get_or_compute(
+            SECTIONS_CATALOG_NAMESPACE,
+            key,
+            compute,
+            deps=(base,) if base is not None else (),
+            snapshot_id=snapshot_id,
+            cacheable=lambda value: not value.truncated,
         )
-        if not truncated:
-            self._key = key
-            self._value = value
-        return value
 
     def clear(self):
-        self._key = None
-        self._value = EMPTY_SECTIONS
+        self._cache_service.clear_namespace(SECTIONS_CATALOG_NAMESPACE)

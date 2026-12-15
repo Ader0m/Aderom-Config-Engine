@@ -19,7 +19,6 @@ from __future__ import annotations
 import base64
 import logging
 import re
-import threading
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -39,7 +38,13 @@ from sdk.features.items import (
     ItemEntry,
     encode_item_section,
 )
-from sdk.features.documents import engine_source_text, parse_engine_text
+from sdk.features.documents import (
+    engine_source_text,
+    make_tab_id,
+    parse_engine_text,
+    section_at_line,
+    section_block,
+)
 from sdk.contracts.events import Events
 
 from PyQt5.QtCore import (
@@ -99,8 +104,6 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-
-from .session import resolved_tab_id
 
 WINDOW_KEY = "item_browser.item_viewer"
 WEAPON_SCOPES_WINDOW_KEY = "item_browser.weapon_scopes"
@@ -164,6 +167,8 @@ KIND_ROLE = Qt.UserRole + 3
 
 _MISSING = object()
 _PENDING_FETCH = object()
+
+from .tasks import TaskRunnerMixin
 
 log = logging.getLogger(__name__)
 
@@ -603,6 +608,11 @@ class ItemListModel(QAbstractListModel):
             return False
         row = self._rows[row_index]
         old_section = str(row.entry.section)
+        old_label = row.label
+        old_tooltip = row.tooltip
+        old_search = row.search_text
+        old_kind = row.kind
+        old_icon_path = row.entry.icon_path
         row.entry = entry
         row.label = _item_label(entry)
         row.tooltip = _entry_tooltip(entry)
@@ -612,8 +622,20 @@ class ItemListModel(QAbstractListModel):
         if old_section.lower() != str(entry.section).lower():
             self._row_by_section.pop(old_section.lower(), None)
             self._row_by_section[str(entry.section).lower()] = row_index
-        model_index = self.index(row_index, 0)
-        self.dataChanged.emit(model_index, model_index)
+        roles = []
+        if row.label != old_label:
+            roles.append(Qt.DisplayRole)
+        if row.tooltip != old_tooltip:
+            roles.append(Qt.ToolTipRole)
+        if row.search_text != old_search:
+            roles.append(SEARCH_ROLE)
+        if row.kind != old_kind:
+            roles.append(KIND_ROLE)
+        if entry.icon_path != old_icon_path:
+            roles.append(Qt.DecorationRole)
+        if roles:
+            model_index = self.index(row_index, 0)
+            self.dataChanged.emit(model_index, model_index, roles)
         return True
 
     def append_entry(self, entry):
@@ -693,20 +715,6 @@ def _placeholder_pixmap(color: str, size: int = PLACEHOLDER_SIZE) -> QPixmap:
     painter.end()
 
     return pixmap
-
-
-def _call_async_text_save(
-    writer,
-    path,
-    text,
-    on_done,
-    original_text=None,
-):
-    """Вызвать асинхронную запись, передав необязательный original_text."""
-    kwargs = {"on_done": on_done}
-    if original_text is not None:
-        kwargs["original_text"] = original_text
-    return bool(writer(path, text, **kwargs))
 
 
 class CreateItemDialog(QDialog):
@@ -852,7 +860,7 @@ class CreateItemDialog(QDialog):
         super().reject()
 
 
-class ItemViewerFeature:
+class ItemViewerFeature(TaskRunnerMixin):
     """Запрашивает каталог у ядра и показывает окно модуля."""
 
     WINDOW_KEY = WINDOW_KEY
@@ -862,7 +870,6 @@ class ItemViewerFeature:
         self.session = session
         self._attach_hints = attach_hints
         self._window = None
-        self._request_seq = 0
         self._catalog = None
         self._images = {}
         self._entry_by_section = {}
@@ -877,7 +884,7 @@ class ItemViewerFeature:
         # окно остаётся живым, а данные обновляются при повторном
         # открытии или по кнопке «Обновить».
         self._catalog_stale = False
-        self._stale_seq = 0
+        self._project_id = ""
         self._show_on_done = False
 
         # Контекст редактирования system.ltx. Текст, источники и dirty
@@ -886,42 +893,20 @@ class ItemViewerFeature:
         self._root_path = None
         self._tab_id = ""
         self._title = ""
-        self._root_text = ""
-        self._root_sources = ()
 
         # Открытые карточки и удержанные документы.
         self._cards = {}
         self._card_retains = set()
         self._retained = set()
 
-        # Фоновые сохранения текста: не более одной задачи на файл.
-        self._text_save_jobs = {}
-        self._text_plan_inflight = set()
-        self._text_save_seq = 0
         # Недавние XML-сохранения этого окна. Их текст уже применён к
         # карточке точечно; PROJECT_SAVED не должен помечать весь
         # каталог устаревшим только из-за перевода.
         self._own_text_paths = {}
         self._disposed = False
 
-        # Очередь правок полей карточки. Пользователь может менять
-        # следующие поля, пока предыдущая транзакция применяется:
-        # документ обновляется по одному заданию, а тяжёлая пересборка
-        # проекции идёт в фоне.
-        self._field_jobs = []
-        self._field_job_active = False
-        self._field_pump_scheduled = False
-
-        # Пересборки карточки: не более одной задачи на (вкладка,
-        # секция) и всегда применяется результат последнего запроса.
-        self._entry_refresh_seq = 0
-        self._entry_refresh_tokens = {}
-        self._entry_refresh_inflight = set()
-        # Блоки секций текущего resolved-текста. Пересборка карточки
-        # после правки XML не должна заново искать секцию в 40 МБ.
-        self._entry_blocks = {}
-        self._entry_blocks_text = None
-        self._entry_blocks_lock = threading.Lock()
+        # Пересборки карточки: single-flight обеспечивает TaskService по
+        # operation_key; локальных in-flight-токенов и поколений нет.
 
         self._pending_sections = set()
         self._pending_cards = set()
@@ -970,6 +955,40 @@ class ItemViewerFeature:
     def _project_overlay(self):
         return self.ctx.ui.project_overlay()
 
+    def _root_snapshot(
+        self,
+        draft,
+        original_text,
+        sources,
+        overlay,
+        resolved=False,
+    ):
+        """Собрать снимок корневого system.ltx из черновика и резолва."""
+        has_overlay = bool(
+            getattr(overlay, "source_files", None)
+            or getattr(overlay, "resolved_edits", None)
+        )
+        if draft is not None:
+            text = draft.text
+            line_sources = tuple(draft.line_sources or sources or ())
+            original = draft.original_text or original_text
+            saved = draft.saved_text
+        else:
+            text = original_text
+            line_sources = tuple(sources or ())
+            original = original_text
+            saved = original_text
+
+        return {
+            "text": text,
+            "line_sources": tuple(line_sources),
+            "original_text": original,
+            "saved_text": saved,
+            "has_overlay": has_overlay,
+            "has_draft": draft is not None,
+            "resolved": resolved,
+        }
+
     def _color_definitions(self):
         """Уже прочитанные цвета ``%c[name]`` без I/O в UI-потоке."""
         return self._colors
@@ -1016,13 +1035,9 @@ class ItemViewerFeature:
                 self._show_on_done = False
             return
 
-        self._request_seq += 1
-        token = self._request_seq
-        stale_seq = self._stale_seq
-        waiting_for_vfs = self.ctx.tasks.operation_active("vfs.rebuild")
-        waiting_for_prebuild = self.ctx.tasks.operation_active(
-            "vfs.prebuild"
-        )
+        dependencies = self._vfs_dependencies()
+        waiting_for_vfs = "vfs.rebuild" in dependencies
+        waiting_for_prebuild = "vfs.prebuild" in dependencies
         if waiting_for_vfs:
             self.ctx.ui.set_status("Предметы: ожидание сборки VFS…")
             self.ctx.ui.log(
@@ -1039,32 +1054,57 @@ class ItemViewerFeature:
             )
             return
 
-        def depends_on():
-            keys = []
-            for key in ("vfs.rebuild", "vfs.prebuild"):
-                if self.ctx.tasks.operation_active(key):
-                    keys.append(key)
-            return tuple(keys)
-
         if not waiting_for_vfs and not waiting_for_prebuild:
             self.ctx.ui.set_status("Предметы: сборка каталога…")
             self.ctx.ui.log("Просмотр игровых предметов: сборка каталога…")
 
         overlay = self._project_overlay()
+        overlay_token = str(self.ctx.ui.workspace_generation())
+        project_id = self._project_id
+        self._catalog_stale = False
         config_dir = getattr(self.session, "config_dir", None)
+        build_started = time.perf_counter()
+        self.ctx.ui.log(
+            "Предметы: старт каталога (deps=%s, tree=%s)"
+            % (
+                ", ".join(dependencies) or "нет",
+                "есть" if self.session.has_tree else "нет",
+            )
+        )
+
+        def phase(log, label, started, details=""):
+            elapsed = time.perf_counter() - started
+            suffix = (": " + details) if details else ""
+            log(
+                "Предметы: %s — %.3f с%s"
+                % (label, elapsed, suffix)
+            )
 
         def work(log):
             forest = self.session.forest
+            ensure_started = time.perf_counter()
+            prebuild_started = False
             if forest is not None:
                 try:
-                    self.ctx.services.ensure_prebuild(
-                        forest,
-                        config_dir,
-                        overlay=overlay,
+                    prebuild_started = bool(
+                        self.ctx.services.ensure_prebuild(
+                            forest,
+                            config_dir,
+                            overlay=overlay,
+                        )
                     )
                 except Exception as exc:
                     log("Предметы: предсборка недоступна: %s" % exc)
+            phase(
+                log,
+                "prebuild ensure",
+                ensure_started,
+                "запуск=%s" % prebuild_started,
+            )
+
+            wait_started = time.perf_counter()
             self.ctx.services.wait_prebuild(log, timeout=300)
+            phase(log, "prebuild wait", wait_started)
 
             root = self.ctx.items.item_catalog_root(forest)
             rel = (
@@ -1072,7 +1112,7 @@ class ItemViewerFeature:
                 if root is not None
                 else ""
             )
-            tab_id = resolved_tab_id(rel) if rel else ""
+            tab_id = make_tab_id("resolved", rel) if rel else ""
             title = "[Res]%s" % rel if rel else ""
 
             draft = (
@@ -1080,15 +1120,11 @@ class ItemViewerFeature:
                 if tab_id
                 else None
             )
-            has_overlay = bool(
-                getattr(overlay, "source_files", None)
-                or getattr(overlay, "resolved_edits", None)
-            )
-
             original_text = ""
             sources = ()
-
-            if root is not None:
+            resolved = False
+            if root is not None and forest is not None:
+                assemble_started = time.perf_counter()
                 try:
                     original_text, sources = (
                         self.ctx.services.assemble_resolved(
@@ -1099,52 +1135,67 @@ class ItemViewerFeature:
                             overlay=overlay,
                         )
                     )
+                    resolved = True
                 except Exception as exc:
                     log("Предметы: резолв system.ltx недоступен: %s" % exc)
-
-            if draft is not None:
-                text = draft.text
-                line_sources = tuple(
-                    draft.line_sources or sources or ()
+                phase(
+                    log,
+                    "assemble_resolved",
+                    assemble_started,
+                    "root=%s, строк=%d"
+                    % (
+                        Path(root).name if root is not None else "—",
+                        str(original_text or "").count("\n") + 1,
+                    ),
                 )
-                original = draft.original_text or original_text
-                saved = draft.saved_text
+            snapshot = self._root_snapshot(
+                draft,
+                original_text,
+                sources,
+                overlay,
+                resolved=resolved,
+            )
+            text = snapshot["text"]
+            line_sources = snapshot["line_sources"]
+            original = snapshot["original_text"]
+            saved = snapshot["saved_text"]
+
+            catalog_started = time.perf_counter()
+            if snapshot["has_draft"]:
                 catalog = self.ctx.items.build_item_catalog(
                     forest,
                     log=log,
                     resolved_text=text,
                     overlay=overlay,
                 )
+            elif original:
+                catalog = self.ctx.items.build_item_catalog(
+                    forest,
+                    log=log,
+                    resolved_text=original,
+                    reuse_snapshot_cache=not snapshot["has_overlay"],
+                    overlay=overlay,
+                )
             else:
-                text = original_text
-                line_sources = tuple(sources or ())
-                original = original_text
-                saved = original_text
-                if original_text:
-                    catalog = self.ctx.items.build_item_catalog(
-                        forest,
-                        log=log,
-                        resolved_text=original_text,
-                        reuse_snapshot_cache=not has_overlay,
-                        overlay=overlay,
-                    )
-                else:
-                    catalog = self.ctx.items.build_item_catalog(
-                        forest,
-                        log=log,
-                        overlay=overlay,
-                    )
-
-            line_count = text.count("\n") + 1
-            fitted_sources = list(line_sources or ())
-            if len(fitted_sources) > line_count:
-                fitted_sources = fitted_sources[:line_count]
-            while len(fitted_sources) < line_count:
-                fitted_sources.append(None)
-            line_sources = tuple(fitted_sources)
+                catalog = self.ctx.items.build_item_catalog(
+                    forest,
+                    log=log,
+                    overlay=overlay,
+                )
+            phase(
+                log,
+                "build_item_catalog",
+                catalog_started,
+                "items=%d, sections=%d"
+                % (
+                    len(getattr(catalog, "items", ()) or ()),
+                    len(getattr(catalog, "sections", ()) or ()),
+                ),
+            )
 
             # Ядро декодирует иконки пакетно: кэш регионов + пул процессов.
             # Модуль только превращает готовые RGBA в QImage.
+            icons_started = time.perf_counter()
             icons = self.ctx.items.load_item_icons(
                 catalog,
                 log=log,
@@ -1154,14 +1205,14 @@ class ItemViewerFeature:
                 icon.section: _image_from_region(icon)
                 for icon in icons
             }
-
-            # Строки списка — обычные Python-объекты. Это позволяет
-            # UI-потоку не создавать по Qt-объекту на каждый предмет.
-            rows = build_item_rows(
-                catalog.items,
-                getattr(catalog, "scope_groups", ()),
+            phase(
+                log,
+                "icons",
+                icons_started,
+                "icons=%d" % len(images),
             )
 
+            colors_started = time.perf_counter()
             try:
                 colors = self.ctx.services.color_definitions(
                     forest,
@@ -1171,6 +1222,12 @@ class ItemViewerFeature:
             except Exception as exc:
                 log("Цвета движка недоступны: %s" % exc)
                 colors = {}
+            phase(
+                log,
+                "colors",
+                colors_started,
+                "colors=%d" % len(colors),
+            )
 
             context = {
                 "root_path": root,
@@ -1181,20 +1238,30 @@ class ItemViewerFeature:
                 "saved_text": saved,
                 "line_sources": line_sources,
             }
-            return catalog, images, rows, colors, context
+            phase(
+                log,
+                "catalog work",
+                build_started,
+                "tab=%s" % (tab_id or "—"),
+            )
+            # Строки списка строятся в ProcessExecutor (см. _on_done).
+            return catalog, images, colors, context
 
-        self.ctx.tasks.run(
+        self._run_task(
             work,
-            on_done=lambda result, err: self._on_done(
+            lambda result, err: self._on_done(
                 result,
                 err,
-                token,
-                stale_seq,
+                project_id,
+                overlay_token,
             ),
-            on_log=self._on_log,
             operation_key="items.catalog",
             title="Каталог предметов",
-            depends_on=depends_on,
+            on_log=self._on_log,
+            depends_on=self._vfs_dependencies,
+            on_error=lambda exc: self.ctx.ui.log(
+                "Предметы: не удалось запустить сборку каталога: %s" % exc
+            ),
         )
 
     def refresh_theme(self):
@@ -1217,7 +1284,6 @@ class ItemViewerFeature:
     def _mark_catalog_stale(self, reason=""):
         """Отметить каталог устаревшим без пересборки в UI-потоке."""
         self._catalog_stale = True
-        self._stale_seq += 1
         if self._window is not None:
             self._window.set_refresh_pending(True)
         if reason:
@@ -1234,17 +1300,6 @@ class ItemViewerFeature:
     def close(self):
         self._disposed = True
         self._show_on_done = False
-        self._field_jobs.clear()
-        self._field_job_active = False
-        self._field_pump_scheduled = False
-        self._entry_refresh_tokens.clear()
-        self._entry_refresh_inflight.clear()
-        with self._entry_blocks_lock:
-            self._entry_blocks.clear()
-            self._entry_blocks_text = None
-        for job in list(self._text_save_jobs.values()):
-            self._set_save_busy(job, False)
-        self._text_save_jobs.clear()
         self._own_text_paths.clear()
 
         if self._window is not None:
@@ -1299,11 +1354,25 @@ class ItemViewerFeature:
     def _on_log(self, message):
         self.ctx.ui.log(str(message))
 
-    def _on_done(self, result, err, token, stale_seq):
-        if token != self._request_seq:
+    def _on_done(self, result, err, project_id, overlay_token):
+        if self._disposed:
+            return
+        self._project_overlay()
+        current_overlay_token = str(self.ctx.ui.workspace_generation())
+        if (
+            project_id != self._project_id
+            or overlay_token != current_overlay_token
+        ):
+            # Результат собран для прежнего проекта/overlay: не создаём
+            # из него resolved-документ и каталог.
+            if self._window is None or self._show_on_done:
+                self._start_catalog_build()
+            else:
+                self._mark_catalog_stale("смена проекта")
             return
 
         if err is not None:
+            self._catalog_stale = True
             self._show_on_done = False
             self.ctx.ui.set_status("Ошибка")
             self.ctx.ui.log(
@@ -1314,7 +1383,88 @@ class ItemViewerFeature:
             )
             return
 
-        catalog, images, rows, colors, context = result
+        catalog, images, colors, context = result
+        self._start_catalog_rows(
+            catalog,
+            images,
+            colors,
+            context,
+            project_id,
+            overlay_token,
+        )
+
+    def _start_catalog_rows(
+        self,
+        catalog,
+        images,
+        colors,
+        context,
+        project_id,
+        overlay_token,
+    ):
+        """Построить строки каталога вне UI/потока TaskService."""
+        scope_groups = tuple(getattr(catalog, "scope_groups", ()) or ())
+        items = tuple(getattr(catalog, "items", ()) or ())
+        rows_started = time.perf_counter()
+
+        def done(rows, error):
+            if self._disposed:
+                return
+            self._project_overlay()
+            if (
+                project_id != self._project_id
+                or overlay_token != str(self.ctx.ui.workspace_generation())
+            ):
+                if self._window is None or self._show_on_done:
+                    self._start_catalog_build()
+                else:
+                    self._mark_catalog_stale("смена проекта")
+                return
+            if error is not None:
+                self.ctx.ui.log(
+                    "Предметы: не удалось построить строки каталога: %s"
+                    % error
+                )
+                rows = build_item_rows(items, scope_groups)
+            self.ctx.ui.log(
+                "Предметы: строки каталога — %.3f с (rows=%d)"
+                % (
+                    time.perf_counter() - rows_started,
+                    len(rows or ()),
+                )
+            )
+            self._apply_catalog_ready(
+                catalog,
+                images,
+                rows,
+                colors,
+                context,
+            )
+
+        launched = self._run_process(
+            build_item_rows,
+            items,
+            scope_groups,
+            on_done=done,
+            operation_key="items.catalog:rows",
+            title="Строки каталога предметов",
+            on_error=lambda exc: self.ctx.ui.log(
+                "Предметы: процессный сбор строк недоступен: %s" % exc
+            ),
+        )
+        if launched is not False:
+            return
+
+        # Хост без ProcessExecutor (standalone/тесты): строим строки
+        # здесь же, не создавая вторую задачу TaskService.
+        try:
+            rows = build_item_rows(items, scope_groups)
+        except Exception as exc:
+            done(None, exc)
+        else:
+            done(rows, None)
+
+    def _apply_catalog_ready(self, catalog, images, rows, colors, context):
         self._catalog = catalog
         self._images = images or {}
         self._colors = colors or {}
@@ -1422,9 +1572,9 @@ class ItemViewerFeature:
                 self.ctx.ui.log(
                     "Просмотр предметов: выбрана секция %s" % pending
                 )
-        # Инвалидация, пришедшая во время сборки, оставляет пометку:
-        # актуальные данные будут собраны при следующем открытии/обновлении.
-        self._catalog_stale = stale_seq != self._stale_seq
+        # Инвалидация, пришедшая во время сборки, уже выставила
+        # _catalog_stale; актуальные данные будут собраны при следующем
+        # открытии/обновлении.
         self._window.set_refresh_pending(self._catalog_stale)
         if self._show_on_done:
             self._show_on_done = False
@@ -1624,8 +1774,6 @@ class ItemViewerFeature:
         self._root_path = context.get("root_path")
         self._tab_id = str(context.get("tab_id") or "")
         self._title = str(context.get("title") or "")
-        self._root_text = str(context.get("text") or "")
-        self._root_sources = tuple(context.get("line_sources") or ())
 
     @staticmethod
     def _saved_event_invalidates_catalog(event):
@@ -1637,6 +1785,61 @@ class ItemViewerFeature:
         if path.name.lower() == "system.ltx":
             return True
         return path.suffix.lower() in (".ltx", ".xml")
+
+    def _saved_event_matches_root(self, saved) -> bool:
+        """Относится ли сохранение к текущему resolved-корню каталога."""
+        if not self._tab_id:
+            return False
+        if getattr(saved, "kind", "") == "resolved":
+            return str(getattr(saved, "key", "") or "") == self._tab_id
+        path = getattr(saved, "path", None)
+        if path is None or self._root_path is None:
+            return False
+        try:
+            return self._same_path(path, self._root_path)
+        except Exception:
+            return False
+
+    def _apply_saved_scope(self, saved_events):
+        """Применить ``SavedDraft.sections/full`` к открытым карточкам."""
+        root_events = [
+            saved
+            for saved in saved_events
+            if self._saved_event_matches_root(saved)
+        ]
+        if not root_events:
+            return
+        full = any(bool(getattr(saved, "full", True)) for saved in root_events)
+        sections = set()
+        if not full:
+            for saved in root_events:
+                for section in getattr(saved, "sections", ()) or ():
+                    section = str(section or "").strip().lower()
+                    if section:
+                        sections.add(section)
+        if full:
+            self._pending_full = True
+            self.ctx.ui.log(
+                "Предметы: сохранение требует полной пересборки"
+            )
+        elif sections:
+            self._pending_sections.update(sections)
+            self.ctx.ui.log(
+                "Предметы: сохранение затронуло секции: %s"
+                % ", ".join(sorted(sections))
+            )
+            for card_tab_id, record in list(self._cards.items()):
+                root_tab, section, _card = record
+                if root_tab == self._tab_id and section.lower() in sections:
+                    self._pending_cards.add(card_tab_id)
+        else:
+            return
+
+        if self._pending_sections or self._pending_full or self._pending_cards:
+            if self._refresh_timer is not None:
+                self._refresh_timer.start()
+            else:
+                self._flush_refresh()
 
     def _on_project_saved(self, event):
         """Отметить каталог устаревшим и обновить цвета после сохранения."""
@@ -1663,6 +1866,7 @@ class ItemViewerFeature:
                     # точечно через RESOLVED_DOCUMENT_CHANGED.
                     continue
             external.append(saved)
+        self._apply_saved_scope(external)
         if any(
             self._saved_event_invalidates_catalog(saved)
             for saved in external
@@ -1707,21 +1911,20 @@ class ItemViewerFeature:
             title="Цвета предметов",
         )
 
-    def _on_project_changed(self, _project):
-        """Перепривязать корневой документ каталога к новому проекту.
+    def _on_project_changed(self, project):
+        """Перерезолвить корневой документ каталога для нового проекта.
 
         Платформа освобождает все живые resolved-документы при смене
-        проекта. Окно и каталог при этом не пересобираются: карточки
-        проверяют право на правку в момент действия, поэтому достаточно
-        вернуть документ в реестр.
+        проекта. Модуль не хранит текст документа сам: он заново
+        резолвит system.ltx с overlay нового проекта в фоновой задаче и
+        передаёт свежий снимок в общий реестр документов. Если документ
+        уже восстановлен другим владельцем, второй не создаётся.
         """
         # Смена проекта меняет overlay, а значит и резолв system.ltx.
-        if self._window is not None:
-            self._mark_catalog_stale("смена проекта")
-        # Блоки секций относятся к старому resolved-тексту.
-        with self._entry_blocks_lock:
-            self._entry_blocks.clear()
-            self._entry_blocks_text = None
+        self._project_id = str(
+            getattr(project, "project_id", "") or ""
+        )
+        self._mark_catalog_stale("смена проекта")
         # Удержания относились к освобождённым документам.
         self._retained.clear()
         if self._disposed or not self._tab_id or self._root_path is None:
@@ -1730,15 +1933,108 @@ class ItemViewerFeature:
             return
         if self.ctx.documents.has_resolved_document(self._tab_id):
             return
-        self._ensure_root_document(
-            {
-                "root_path": self._root_path,
-                "tab_id": self._tab_id,
-                "title": self._title,
-                "text": self._root_text,
-                "line_sources": self._root_sources,
-            },
-            None,
+        self._reload_root_document(project)
+
+    def _reload_root_document(self, project):
+        """Перерезолвить корневой resolved-документ после смены проекта."""
+        tab_id = self._tab_id
+        root_path = self._root_path
+        title = self._title
+        session = self.session
+        forest = session.forest if session is not None else None
+        config_dir = (
+            getattr(session, "config_dir", None)
+            if session is not None
+            else None
+        )
+        overlay = self._project_overlay()
+        overlay_token = str(self.ctx.ui.workspace_generation())
+        project_id = str(getattr(project, "project_id", "") or "")
+
+        def work(log):
+            if root_path is None or forest is None:
+                return None
+            draft = (
+                self.ctx.documents.resolved_draft(tab_id)
+                if tab_id
+                else None
+            )
+            original_text = ""
+            sources = ()
+            resolved = False
+            try:
+                original_text, sources = self.ctx.services.assemble_resolved(
+                    root_path,
+                    forest,
+                    config_dir,
+                    log=log,
+                    overlay=overlay,
+                )
+                resolved = True
+            except Exception as exc:
+                log("Предметы: резолв system.ltx недоступен: %s" % exc)
+            snapshot = self._root_snapshot(
+                draft,
+                original_text,
+                sources,
+                overlay,
+                resolved=resolved,
+            )
+            if not snapshot["resolved"] and not snapshot["has_draft"]:
+                return None
+            return snapshot
+
+        def done(snapshot, error):
+            if self._disposed:
+                return
+            self._project_overlay()
+            current_overlay_token = str(
+                self.ctx.ui.workspace_generation()
+            )
+            if (
+                project_id != self._project_id
+                or overlay_token != current_overlay_token
+            ):
+                return
+            if error is not None:
+                self.ctx.ui.log(
+                    "Предметы: не удалось перерезолвить system.ltx: %s"
+                    % error
+                )
+                return
+            if snapshot is None or not self.ctx.ui.is_project_active():
+                return
+            if self.ctx.documents.has_resolved_document(tab_id):
+                # Документ уже восстановлен платформой/base: не создаём
+                # второго владельца и не перезаписываем его.
+                self._retain(tab_id)
+                return
+            self._ensure_root_document(
+                {
+                    "root_path": root_path,
+                    "tab_id": tab_id,
+                    "title": title,
+                    "text": snapshot["text"],
+                    "original_text": snapshot["original_text"],
+                    "line_sources": snapshot["line_sources"],
+                },
+                None,
+            )
+
+        operation_key = "items.root-resolve:%s:%s:%s" % (
+            self._path_key(root_path),
+            project_id,
+            overlay_token,
+        )
+        self._run_task(
+            work,
+            done,
+            operation_key=operation_key,
+            title="Резолв system.ltx",
+            on_error=lambda exc: self.ctx.ui.log(
+                "Предметы: не удалось запустить резолв system.ltx: %s"
+                % exc
+            ),
         )
 
     # -------------------------------------------------- документ и карточки
@@ -1747,14 +2043,21 @@ class ItemViewerFeature:
         root_path = context.get("root_path")
         if not tab_id or root_path is None:
             return
-        ensure = self.ctx.documents.ensure_resolved_document
-        ensure(
-            tab_id,
-            root_path,
-            self._title,
-            str(context.get("text") or ""),
-            tuple(context.get("line_sources") or ()),
-        )
+        if not self.ctx.documents.has_resolved_document(tab_id):
+            update_document = self.ctx.documents.update_resolved_draft
+            applied = update_document(
+                tab_id,
+                root_path,
+                self._title,
+                str(context.get("original_text") or ""),
+                str(context.get("text") or ""),
+                tuple(context.get("line_sources") or ()),
+            )
+            if not applied:
+                self.ctx.ui.log(
+                    "Предметы: не удалось применить resolved-документ %s"
+                    % tab_id
+                )
         if previous_tab and previous_tab != tab_id:
             self._release(previous_tab)
         self._retain(tab_id)
@@ -1776,23 +2079,6 @@ class ItemViewerFeature:
     def _background_available(self):
         """Есть ли штатный TaskService для фоновых пересборок."""
         return self.ctx.tasks is not None
-
-    def _run_task(self, work, on_done, operation_key, title):
-        """Выполнить доменную работу в фоне через ``ctx.tasks``."""
-        try:
-            self.ctx.tasks.run(
-                work,
-                on_done=on_done,
-                operation_key=operation_key,
-                title=title,
-            )
-            return True
-        except Exception as exc:
-            self.ctx.ui.log(
-                "Предметы: не удалось запустить задачу %s: %s"
-                % (title, exc)
-            )
-            return False
 
     def _path_key(self, path):
         return self.ctx.paths.key(path)
@@ -1837,75 +2123,19 @@ class ItemViewerFeature:
                 return True
         return False
 
-    @staticmethod
-    def _section_block(text, section):
-        """Вырезать блок секции из resolved-текста.
-
-        Быстрый поиск через ``str.find``: регулярное выражение по 40 МБ
-        занимает сотни миллисекунд и держит GIL. Для штатных секций
-        (нижний регистр) поиск занимает единицы миллисекунд.
-        """
-        wanted = str(section or "").strip().lower()
-        if not wanted:
-            return None
-        source = str(text or "")
-        needle = "[%s]" % wanted
-        index = source.find(needle)
-        if index < 0:
-            index = source.lower().find(needle)
-        if index < 0:
-            return None
-
-        last = -1
-        last_start = -1
-        while index >= 0:
-            line_start = source.rfind("\n", 0, index) + 1
-            prefix = source[line_start:index].strip()
-            if prefix in ("", "!", "!!", "@"):
-                last = index
-                last_start = line_start
-            index = source.find(needle, index + 1)
-        if last < 0:
-            return None
-
-        position = source.find("\n", last)
-        end = len(source)
-        while position != -1:
-            line_start = position + 1
-            line_end = source.find("\n", line_start)
-            if line_end == -1:
-                line_end = len(source)
-            line = source[line_start:line_end].lstrip(" \t")
-            if line.startswith(("[", "![", "@[", "!![")):
-                end = line_start
-                break
-            position = line_end if line_end < len(source) else -1
-
-        offset = source.count("\n", 0, last_start)
-        return source[last_start:end], offset
-
     def _request_entry_refresh(self, tab_id, section):
         """Пересобрать проекцию предмета без блокировки UI-потока.
 
-        На пару (вкладка, секция) одновременно выполняется не больше
-        одной фоновой сборки. Если за время неё запросили новую версию,
-        результат старой отбрасывается, а сборка повторяется по свежему
-        тексту документа.
+        Single-flight по ``operation_key`` выполняет ``TaskService``:
+        повторный запрос на ту же пару (вкладка, секция) не создаёт
+        дубль и подписывает свой ``on_done`` на активную операцию.
         """
         tab_id = str(tab_id or "")
         section = str(section or "")
         if not tab_id or not section or self._disposed:
             return
 
-        key = (tab_id, section.lower())
-        self._entry_refresh_seq += 1
-        token = self._entry_refresh_seq
-        self._entry_refresh_tokens[key] = token
-
-        if key in self._entry_refresh_inflight:
-            return
-
-        if self._start_entry_build(key, token, tab_id, section):
+        if self._start_entry_build(tab_id, section):
             return
 
         if self._background_available():
@@ -1915,43 +2145,91 @@ class ItemViewerFeature:
                 "Предметы: фоновая пересборка карточки [%s] недоступна"
                 % section
             )
-            self._entry_refresh_tokens.pop(key, None)
             entry = self._known_entry(tab_id, section)
             if entry is not None:
                 self._apply_entry_refresh(tab_id, section, entry)
             return
 
-        # Без TaskService синхронную сборку не выполняем: показываем
-        # последнюю известную проекцию.
-        self._entry_refresh_tokens.pop(key, None)
-
-    def _start_entry_build(self, key, token, tab_id, section):
+    def _start_entry_build(self, tab_id, section):
         forest = self.session.forest if self.session else None
         overlay = self._project_overlay()
+        project_id = self._project_id
+        snapshot = self.ctx.documents.resolved_draft(tab_id)
 
-        def work(_log):
-            snapshot = self.ctx.documents.resolved_draft(tab_id)
-            if snapshot is None:
-                return None
+        def finish(entry, error):
+            if self._disposed or project_id != self._project_id:
+                return
+            if error is not None:
+                self.ctx.ui.log(
+                    "Предметы: не удалось обновить карточку [%s]: %s"
+                    % (section, error)
+                )
+                entry = self._known_entry(tab_id, section)
+            self._apply_entry_refresh(tab_id, section, entry)
+
+        def build_from_block(block_text, offset):
+            def work(_log):
+                return self.ctx.items.build_item_entry_from_block(
+                    forest,
+                    block_text,
+                    section,
+                    offset,
+                    overlay=overlay,
+                )
+
+            return self._run_task(
+                work,
+                finish,
+                operation_key="items.entry-build:%s:%s" % (
+                    tab_id,
+                    section.lower(),
+                ),
+                title="Карточка предмета: %s" % section,
+                on_error=lambda exc: self.ctx.ui.log(
+                    "Предметы: фоновая пересборка карточки недоступна: %s"
+                    % exc
+                ),
+            )
+
+        if snapshot is not None:
             text = snapshot.text
 
-            with self._entry_blocks_lock:
-                if text is not self._entry_blocks_text:
-                    # Новый resolved-текст: старые блоки не должны
-                    # удерживать предыдущую 40-МБ строку в памяти.
-                    self._entry_blocks.clear()
-                    self._entry_blocks_text = text
-                cached = self._entry_blocks.get(key)
+            def section_done(found, error):
+                if self._disposed or project_id != self._project_id:
+                    return
+                if error is not None or found is None:
+                    if error is not None:
+                        self.ctx.ui.log(
+                            "Предметы: не удалось найти секцию [%s]: %s"
+                            % (section, error)
+                        )
+                    finish(None, error)
+                    return
+                build_from_block(found[0], found[1])
 
-            found = (
-                cached
-                if cached is not None
-                else self._section_block(text, section)
+            launched = self._run_process(
+                section_block,
+                text,
+                section,
+                on_done=section_done,
+                operation_key="items.entry:%s:%s" % (
+                    tab_id,
+                    section.lower(),
+                ),
+                title="Карточка предмета: %s" % section,
+                on_error=lambda exc: self.ctx.ui.log(
+                    "Предметы: процессный поиск секции недоступен: %s" % exc
+                ),
             )
+            if launched is not False:
+                return True
+
+        def work(_log):
+            if snapshot is None:
+                return None
+            found = section_block(snapshot.text, section)
             if found is None:
                 return None
-            with self._entry_blocks_lock:
-                self._entry_blocks[key] = (found[0], found[1])
             return self.ctx.items.build_item_entry_from_block(
                 forest,
                 found[0],
@@ -1960,64 +2238,20 @@ class ItemViewerFeature:
                 overlay=overlay,
             )
 
-        def done(entry, error):
-            self._entry_refresh_inflight.discard(key)
-            self._on_entry_refreshed(
-                key,
-                token,
+        launched = self._run_task(
+            work,
+            finish,
+            operation_key="items.entry:%s:%s" % (
                 tab_id,
-                section,
-                entry,
-                error,
-            )
-
-        self._entry_refresh_inflight.add(key)
-        try:
-            self.ctx.tasks.run(
-                work,
-                on_done=done,
-                operation_key="items.entry:%s:%s" % (
-                    tab_id,
-                    section.lower(),
-                ),
-                title="Карточка предмета: %s" % section,
-            )
-        except Exception as exc:
-            self._entry_refresh_inflight.discard(key)
-            self.ctx.ui.log(
+                section.lower(),
+            ),
+            title="Карточка предмета: %s" % section,
+            on_error=lambda exc: self.ctx.ui.log(
                 "Предметы: фоновая пересборка карточки недоступна: %s"
                 % exc
-            )
-            return False
-        return True
-
-    def _on_entry_refreshed(
-        self,
-        key,
-        token,
-        tab_id,
-        section,
-        entry,
-        error,
-    ):
-        if self._disposed:
-            return
-
-        if self._entry_refresh_tokens.get(key) != token:
-            # Пока считалась старая проекция, документ изменился ещё
-            # раз. Запускаем сборку по актуальному тексту.
-            self._request_entry_refresh(tab_id, section)
-            return
-
-        if error is not None:
-            self.ctx.ui.log(
-                "Предметы: не удалось обновить карточку [%s]: %s"
-                % (section, error)
-            )
-            entry = self._known_entry(tab_id, section)
-
-        self._entry_refresh_tokens.pop(key, None)
-        self._apply_entry_refresh(tab_id, section, entry)
+            ),
+        )
+        return launched is not False
 
     def _apply_entry_refresh(self, tab_id, section, entry):
         if self._disposed:
@@ -2087,15 +2321,6 @@ class ItemViewerFeature:
             for section in (getattr(change, "sections", ()) or ())
         )
         full = bool(getattr(change, "full", False))
-        with self._entry_blocks_lock:
-            if full or not sections:
-                for key in list(self._entry_blocks):
-                    if key[0] == tab_id:
-                        self._entry_blocks.pop(key, None)
-            else:
-                for section in sections:
-                    self._entry_blocks.pop((tab_id, section), None)
-
         if tab_id == self._tab_id:
             focus_line = int(getattr(change, "focus_line", 0) or 0)
             if focus_line:
@@ -2191,17 +2416,36 @@ class ItemViewerFeature:
         if not tab_id:
             return
 
-        def work(_log):
-            return self.ctx.documents.resolved_section_at_line(
-                tab_id,
-                int(focus_line),
-            )
-
         def done(section, error):
             if error is not None or not section:
                 return
             self._pending_sections.add(str(section).lower())
             self._flush_refresh()
+
+        draft = self.ctx.documents.resolved_draft(tab_id)
+        if draft is not None:
+            # Разбор большого resolved-текста — в ProcessExecutor, а не
+            # в потоке TaskService: иначе GIL блокирует UI.
+            launched = self._run_process(
+                section_at_line,
+                draft.text,
+                int(focus_line),
+                on_done=done,
+                operation_key="items.focus-section:%s:%d"
+                % (tab_id, int(focus_line)),
+                title="Секция под курсором",
+                on_error=lambda exc: self.ctx.ui.log(
+                    "Предметы: поиск секции не запущен: %s" % exc
+                ),
+            )
+            if launched is not False:
+                return
+
+        def work(_log):
+            return self.ctx.documents.resolved_section_at_line(
+                tab_id,
+                int(focus_line),
+            )
 
         self._run_task(
             work,
@@ -2240,13 +2484,6 @@ class ItemViewerFeature:
         return True
 
     @staticmethod
-    def _card_tab_id(tab_id, section):
-        return "%s#item:%s" % (
-            str(tab_id),
-            str(section).strip().lower(),
-        )
-
-    @staticmethod
     def _card_title(section):
         return "[item]%s" % str(section)
 
@@ -2256,7 +2493,7 @@ class ItemViewerFeature:
         if not section:
             return
 
-        card_tab_id = self._card_tab_id(tab_id, section)
+        card_tab_id = make_tab_id("item", section, parent=tab_id)
         title = self._card_title(section)
         existing = self._cards.get(card_tab_id)
         if existing is not None:
@@ -2443,7 +2680,7 @@ class ItemViewerFeature:
                 return {"error": "Resolved-документ не найден"}
             text = snapshot.text
             if overlay is None:
-                return {"resolved": True}
+                return {"resolved": True, "section": ""}
             path = self._new_file_for_line(
                 tab_id,
                 line_number,
@@ -2456,7 +2693,7 @@ class ItemViewerFeature:
             )
             if path is None:
                 if not section:
-                    return {"resolved": True}
+                    return {"resolved": True, "section": ""}
                 new_files = {
                     Path(item) for item in (overlay.new_files or ())
                 }
@@ -2476,7 +2713,7 @@ class ItemViewerFeature:
                         path = candidate
                         break
                 if path is None:
-                    return {"resolved": True}
+                    return {"resolved": True, "section": section}
 
             if not section:
                 return {"error": "Секция строки не найдена"}
@@ -2486,7 +2723,7 @@ class ItemViewerFeature:
             old_line = lines[index] if 0 <= index < len(lines) else ""
             key = self.ctx.services.ltx_key_from_line(old_line)
 
-            current = self.ctx.documents.read_project_text(path)
+            current = self.ctx.documents.read_effective_text(path).text
             updated = self.ctx.services.ltx_edit_section(
                 current,
                 section,
@@ -2501,6 +2738,7 @@ class ItemViewerFeature:
                 }
             return {
                 "path": Path(path),
+                "current": current,
                 "updated": updated,
                 "section": section,
             }
@@ -2541,6 +2779,7 @@ class ItemViewerFeature:
                         action,
                         line_number,
                         str(new_line or "").rstrip("\r\n"),
+                        section=str(result.get("section") or ""),
                         on_done=resolved_saved,
                     )
                 )
@@ -2553,7 +2792,6 @@ class ItemViewerFeature:
                 return
 
             path = result["path"]
-            writer = self.ctx.documents.write_project_text_async
 
             def saved(ok, save_error):
                 if not ok:
@@ -2575,7 +2813,12 @@ class ItemViewerFeature:
                 if str(tab_id) == self._tab_id:
                     self.show()
 
-            writer(path, result["updated"], on_done=saved)
+            self.ctx.documents.save_text_draft(
+                path,
+                result["updated"],
+                on_done=saved,
+                original_text=result.get("current"),
+            )
 
         started = self._run_task(
             work,
@@ -2594,9 +2837,40 @@ class ItemViewerFeature:
             and self.ctx.documents.has_resolved_document(self._tab_id)
         )
 
+    def _field_line(self, tab_id, section, key):
+        """Номер строки поля по уже показанной проекции предмета."""
+        entry = self._known_entry(tab_id, section)
+        if entry is None:
+            entry = self._entry_by_section.get(str(section or "").lower())
+        if entry is None:
+            return 0
+        wanted = str(key or "").lower()
+        for field in entry.fields:
+            if field.key.lower() == wanted:
+                return int(field.line_number or 0)
+        return 0
+
     def _apply_field(self, tab_id, section, key, value):
-        """Поставить правку поля в очередь, не блокируя карточку."""
-        return self._queue_field_job(
+        """Поставить правку поля в общую очередь SDK, не блокируя UI.
+
+        Если строка поля уже известна из карточки, правится ровно одна
+        строка resolved-документа. Полный разбор ``system.ltx`` (и
+        передача его карты источников через ProcessExecutor) нужен
+        только при неизвестном адресе поля.
+        """
+        line_number = self._field_line(tab_id, section, key)
+        if line_number > 0:
+            return self._queue_field_edit(
+                {
+                    "kind": "line",
+                    "line_number": line_number,
+                    "tab_id": str(tab_id or ""),
+                    "section": str(section or ""),
+                    "key": str(key or ""),
+                    "value": str(value),
+                }
+            )
+        return self._queue_field_edit(
             {
                 "kind": "field",
                 "tab_id": str(tab_id or ""),
@@ -2607,8 +2881,20 @@ class ItemViewerFeature:
         )
 
     def _rename_field(self, tab_id, section, old_key, new_key, value):
-        """Поставить переименование поля в очередь."""
-        return self._queue_field_job(
+        """Поставить переименование поля в общую очередь SDK."""
+        line_number = self._field_line(tab_id, section, old_key)
+        if line_number > 0:
+            return self._queue_field_edit(
+                {
+                    "kind": "line",
+                    "line_number": line_number,
+                    "tab_id": str(tab_id or ""),
+                    "section": str(section or ""),
+                    "key": str(new_key or ""),
+                    "value": str(value),
+                }
+            )
+        return self._queue_field_edit(
             {
                 "kind": "rename",
                 "tab_id": str(tab_id or ""),
@@ -2619,12 +2905,11 @@ class ItemViewerFeature:
             }
         )
 
-    def _queue_field_job(self, job):
-        """Добавить транзакцию в FIFO-очередь правок.
+    def _queue_field_edit(self, job):
+        """Передать правку поля платформенной очереди ``ctx.documents``.
 
-        Одинаковые правки одного поля до начала выполнения схлопываются:
-        пользователь может несколько раз поправить ячейку, и в документ
-        уйдёт только последнее значение.
+        Модуль не держит собственной очереди и не сериализует правки:
+        порядок и single-flight обеспечивает платформа.
         """
         if self._disposed:
             return False
@@ -2634,114 +2919,60 @@ class ItemViewerFeature:
         key = job.get("key", "")
         if not tab_id or not section or not key:
             return False
-        pending = self._find_pending_field_job(job)
-        if pending is not None:
-            pending.update(
-                {
-                    "new_key": job.get("new_key", pending.get("new_key", "")),
-                    "value": job.get("value", pending.get("value", "")),
-                }
-            )
-            return True
 
-        self._field_jobs.append(job)
-        if len(self._field_jobs) > 1:
-            self.ctx.ui.set_status(
-                "Изменения: %d в очереди…" % len(self._field_jobs)
-            )
-        if self._field_job_active:
-            self._schedule_field_pump()
-        else:
-            # Запускаем транзакцию: платформа подготовит новый текст в
-            # фоне, а в UI-потоке останется только короткая фиксация.
-            self._pump_field_jobs()
-        return True
-
-    def _find_pending_field_job(self, job):
-        wanted_section = str(job.get("section") or "").lower()
-        wanted_key = str(job.get("key") or "").lower()
-        wanted_kind = str(job.get("kind") or "")
-        for pending in self._field_jobs:
-            if (
-                pending.get("kind") == wanted_kind
-                and pending.get("tab_id") == job.get("tab_id")
-                and str(pending.get("section") or "").lower()
-                == wanted_section
-                and str(pending.get("key") or "").lower() == wanted_key
-            ):
-                return pending
-        return None
-
-    def _schedule_field_pump(self):
-        if self._field_job_active or self._field_pump_scheduled:
-            return
-        self._field_pump_scheduled = True
-        try:
-            QTimer.singleShot(0, self._pump_field_jobs)
-        except Exception:
-            self._field_pump_scheduled = False
-            self._pump_field_jobs()
-
-    def _pump_field_jobs(self):
-        """Запустить одну транзакцию и уступить очередь интерфейсу."""
-        self._field_pump_scheduled = False
-        if self._disposed:
-            self._field_jobs.clear()
-            return
-        if self._field_job_active or not self._field_jobs:
-            return
-
-        job = self._field_jobs.pop(0)
-        self._field_job_active = True
-        try:
-            self._start_field_job(job)
-        except Exception as exc:
-            self._finish_field_job(job, False, str(exc))
-
-    def _start_field_job(self, job):
-        """Запустить фоновую правку resolved-документа."""
         def done(ok, error=None):
             self._finish_field_job(job, bool(ok), error)
 
         try:
-            if job.get("kind") == "rename":
+            if job.get("kind") == "line":
+                new_line = "%s = %s" % (
+                    job.get("key", ""),
+                    job.get("value", ""),
+                )
+                started = self.ctx.documents.apply_resolved_line_edit_async(
+                    tab_id,
+                    "replace",
+                    int(job.get("line_number", 0)),
+                    new_line,
+                    section=section,
+                    on_done=done,
+                )
+            elif job.get("kind") == "rename":
                 started = self.ctx.documents.rename_resolved_field_async(
-                    job["tab_id"],
-                    job["section"],
+                    tab_id,
+                    section,
                     job.get("key", ""),
                     job.get("new_key", ""),
                     job.get("value", ""),
                     on_done=done,
                 )
             else:
-                started = (
-                    self.ctx.documents.apply_resolved_field_edit_async(
-                        job["tab_id"],
-                        job["section"],
-                        job.get("key", ""),
-                        job.get("value", ""),
-                        on_done=done,
-                    )
+                started = self.ctx.documents.apply_resolved_field_edit_async(
+                    tab_id,
+                    section,
+                    job.get("key", ""),
+                    job.get("value", ""),
+                    on_done=done,
                 )
         except Exception as exc:
-            started = False
             self.ctx.ui.log(
                 "Предметы: не удалось запустить фоновую правку [%s]: %s"
-                % (job.get("section", ""), exc)
+                % (section, exc)
             )
-        if started or job.get("finished"):
-            return
-        self._finish_field_job(
-            job,
-            False,
-            "правка не поставлена в очередь",
-        )
+            self._finish_field_job(job, False, str(exc))
+            return False
+        if not started and not job.get("finished"):
+            self._finish_field_job(
+                job,
+                False,
+                "правка не поставлена в очередь",
+            )
+        return bool(started)
 
     def _finish_field_job(self, job, ok, error=None):
         if job.get("finished"):
             return
         job["finished"] = True
-        self._field_job_active = False
 
         if self._disposed:
             return
@@ -2755,26 +2986,14 @@ class ItemViewerFeature:
             self._report_field_job_failed(job)
         else:
             # Документ уже изменён; проекция пересобирается в фоне.
-            with self._entry_blocks_lock:
-                self._entry_blocks.pop(
-                    (
-                        str(job.get("tab_id", "")),
-                        str(job.get("section", "")).lower(),
-                    ),
-                    None,
-                )
             self._request_entry_refresh(
                 job.get("tab_id", ""),
                 job.get("section", ""),
             )
-
-        if self._field_jobs:
-            self._schedule_field_pump()
-        else:
-            self.ctx.ui.set_status(
-                "Изменения применены" if ok else "Изменения не применены",
-                4000,
-            )
+        self.ctx.ui.set_status(
+            "Изменения применены" if ok else "Изменения не применены",
+            4000,
+        )
 
     def _report_field_job_failed(self, job):
         if job.get("kind") == "rename":
@@ -2815,32 +3034,11 @@ class ItemViewerFeature:
 
         field = str(field).lower()
         label = "названия" if field == "name" else "описания"
-        plan_key = (str(tab_id), str(section).lower(), field)
-        if plan_key in self._text_plan_inflight:
-            self.ctx.ui.set_status(
-                "Текст предмета уже сохраняется: %s" % section,
-                5000,
-            )
-            return False
-
+        operation_key = "items.text-plan:%s:%s" % (
+            tab_id,
+            section.lower(),
+        )
         known_entry = self._known_entry(tab_id, section)
-        if known_entry is not None:
-            source = (
-                known_entry.name_source
-                if field == "name"
-                else known_entry.description_source
-            )
-            source_path = getattr(source, "path", None)
-            if source_path is not None:
-                path_key = self.ctx.paths.key(Path(source_path))
-                if path_key in self._text_save_jobs:
-                    self.ctx.ui.set_status(
-                        "Файл уже сохраняется: %s"
-                        % Path(source_path).name,
-                        5000,
-                    )
-                    return False
-
         context = self._item_text_edit_context()
         overlay = self._project_overlay()
         new_files = {
@@ -2899,9 +3097,7 @@ class ItemViewerFeature:
                         )
                     }
 
-                current = (
-                    self.ctx.documents.read_project_text(xml_path) or ""
-                )
+                current = self.ctx.documents.read_effective_text(xml_path).text
                 try:
                     plan = self.ctx.items.plan_item_text_edit(
                         entry,
@@ -2935,7 +3131,7 @@ class ItemViewerFeature:
                     "fields": plan.field_edits,
                 }
 
-            current = self.ctx.documents.read_project_text(path)
+            current = self.ctx.documents.read_effective_text(path).text
             updated = self.ctx.items.edit_localization_text(
                 current,
                 key,
@@ -2958,7 +3154,6 @@ class ItemViewerFeature:
             }
 
         def done(result, error):
-            self._text_plan_inflight.discard(plan_key)
             if error is not None:
                 outcome["ok"] = False
                 self.ctx.ui.show_error(
@@ -2988,16 +3183,13 @@ class ItemViewerFeature:
             ):
                 outcome["ok"] = False
 
-        self._text_plan_inflight.add(plan_key)
         started = self._run_task(
             work,
             done,
-            operation_key="items.text-plan:%s:%s"
-            % (tab_id, section.lower()),
+            operation_key=operation_key,
             title="Текст предмета: %s" % section,
         )
         if not started:
-            self._text_plan_inflight.discard(plan_key)
             return False
         return bool(outcome["ok"])
 
@@ -3032,7 +3224,6 @@ class ItemViewerFeature:
         entry=None,
     ):
         """Записать XML-черновик и затем, при необходимости, поля предмета."""
-        writer = self.ctx.documents.write_project_text_async
         return self._start_item_text_save(
             tab_id,
             section,
@@ -3041,7 +3232,6 @@ class ItemViewerFeature:
             label,
             current,
             updated,
-            writer,
             fields=fields,
             entry=entry,
         )
@@ -3095,10 +3285,8 @@ class ItemViewerFeature:
         fields=(),
         entry=None,
     ):
-        """Снимок операции записи текста предмета."""
-        self._text_save_seq += 1
+        """Снимок операции записи текста предмета (без очереди модуля)."""
         return {
-            "token": self._text_save_seq,
             "tab_id": str(tab_id or ""),
             "section": str(section or ""),
             "path": Path(path),
@@ -3108,6 +3296,7 @@ class ItemViewerFeature:
             "fields": tuple(fields or ()),
             "entry": entry,
             "cards": self._text_save_cards(tab_id, section),
+            "finished": False,
         }
 
     def _start_item_text_save(
@@ -3119,21 +3308,19 @@ class ItemViewerFeature:
         label,
         current,
         updated,
-        writer,
         fields=(),
         entry=None,
     ):
-        """Поставить запись XML в очередь и заблокировать представления."""
+        """Поставить запись XML в общую очередь SDK и заблокировать UI."""
         path = Path(path)
         path_key = self.ctx.paths.key(path)
-
-        if path_key in self._text_save_jobs:
-            self.ctx.ui.set_status(
-                "Файл уже сохраняется: %s" % path.name,
-                5000,
-            )
-            return False
-
+        for _card_tab_id, card in self._text_save_cards(tab_id, section):
+            if card.is_saving():
+                self.ctx.ui.set_status(
+                    "Файл уже сохраняется: %s" % path.name,
+                    5000,
+                )
+                return False
         job = self._item_text_job(
             tab_id,
             section,
@@ -3144,7 +3331,6 @@ class ItemViewerFeature:
             fields=fields,
             entry=entry,
         )
-        self._text_save_jobs[path_key] = job
         self._own_text_paths[path_key] = time.monotonic()
         self._set_save_busy(job, True)
         self.ctx.ui.set_status(
@@ -3155,12 +3341,11 @@ class ItemViewerFeature:
             self._on_item_text_saved(job, bool(ok), error)
 
         try:
-            started = _call_async_text_save(
-                writer,
+            started = self.ctx.documents.save_text_draft(
                 path,
                 updated,
-                done,
-                current,
+                on_done=done,
+                original_text=current,
             )
         except Exception as exc:
             started = False
@@ -3170,8 +3355,6 @@ class ItemViewerFeature:
             )
 
         if not started:
-            if self._text_save_jobs.get(path_key) is job:
-                self._text_save_jobs.pop(path_key, None)
             self._own_text_paths.pop(path_key, None)
             self._set_save_busy(job, False)
             self.ctx.ui.show_error(
@@ -3332,11 +3515,10 @@ class ItemViewerFeature:
         self._request_entry_refresh(job["tab_id"], job["section"])
 
     def _finish_item_text_save(self, job):
-        path_key = self.ctx.paths.key(job["path"])
-        current = self._text_save_jobs.get(path_key)
-        if current is not None and current.get("token") == job.get("token"):
-            self._text_save_jobs.pop(path_key, None)
-            self._set_save_busy(job, False)
+        if job.get("finished"):
+            return
+        job["finished"] = True
+        self._set_save_busy(job, False)
 
     def _refresh_item_text(self, tab_id, section):
         self._request_entry_refresh(tab_id, section)
@@ -3367,10 +3549,12 @@ class ItemViewerFeature:
             return False
 
         line = int(getattr(source, "line", 0) or 0)
-        if line > 0:
-            self.ctx.ui.open_raw_at_line(path, line)
-        else:
-            self.ctx.ui.open_raw(path)
+        self.ctx.ui.open_document(
+            path,
+            context="edit",
+            raw=True,
+            line=line if line > 0 else None,
+        )
         return True
 
     def _go_to_line(self, tab_id, line_number):
@@ -3412,8 +3596,8 @@ class ItemViewerFeature:
                 scan_dir,
                 project_name,
             )
-            item_text = self.ctx.documents.read_project_text(item_path)
-            xml_text = self.ctx.documents.read_project_text(xml_path)
+            item_text = self.ctx.documents.read_effective_text(item_path).text
+            xml_text = self.ctx.documents.read_effective_text(xml_path).text
 
             known_sections = set(
                 self.ctx.services.ltx_declared_sections(item_text)
@@ -3488,7 +3672,7 @@ class ItemViewerFeature:
                     (xml_path, plan.xml_text),
                 )
 
-            started = self.ctx.documents.write_project_texts_async(
+            started = self.ctx.documents.save_text_draft(
                 (
                     (item_path, plan.item_text),
                     (xml_path, plan.xml_text),
@@ -4651,6 +4835,9 @@ class ItemCardView(QWidget):
             "%s\n\nДвойной клик — редактировать.\nXML: %s\nid: %s"
             % (text, path, key)
         )
+
+    def is_saving(self):
+        return bool(self._saving)
 
     def set_saving(self, saving):
         """Заблокировать ввод и показать «часы» на время записи XML."""

@@ -1,6 +1,36 @@
 {
   "version": 1,
   "description": "Единственный реестр архитектурных правил ACE. ID правила обязателен в сообщении проверки и в AGENTS.md.",
+  "layer_matrix": {
+    "core": {
+      "allowed": "только core",
+      "forbidden": "sdk, app, platform, ui, modules"
+    },
+    "sdk": {
+      "allowed": "только sdk",
+      "forbidden": "core, app, platform, ui, modules"
+    },
+    "app": {
+      "allowed": "app, core.api.*, sdk",
+      "forbidden": "ui, platform, modules"
+    },
+    "platform": {
+      "allowed": "platform, app, sdk",
+      "forbidden": "ui"
+    },
+    "ui": {
+      "allowed": "ui, platform, app, sdk",
+      "forbidden": "core (напрямую), modules"
+    },
+    "modules": {
+      "allowed": "свой пакет modules.<id>, sdk, PyQt и собственные third-party зависимости",
+      "forbidden": "core, app, platform, ui, другой модуль"
+    },
+    "composition": {
+      "allowed": "все слои",
+      "forbidden": "нет"
+    }
+  },
   "rules": [
     {
       "id": "LAY-001",
@@ -63,7 +93,7 @@
     {
       "id": "LAY-006",
       "severity": "blocker",
-      "statement": "modules импортируют только sdk, PyQt и свой пакет",
+      "statement": "modules импортируют sdk, PyQt, свой пакет и собственные third-party зависимости; внутренние слои и другие модули запрещены",
       "layers": ["modules"],
       "check": "modules_imports",
       "params": {},
@@ -245,6 +275,20 @@
       "doc": "docs/Целевая архитектура приложения.md"
     },
     {
+      "id": "PERF-001",
+      "severity": "blocker",
+      "statement": "property не выполняет тяжёлую работу (hashlib/файлы/обход черновиков и line_sources)",
+      "layers": ["sdk", "app"],
+      "check": "property_heavy",
+      "params": {
+        "scopes": ["src/sdk", "src/app"],
+        "allowlist": [
+          "src/sdk/contracts/models.py:revision_token"
+        ]
+      },
+      "doc": "docs/Целевая архитектура приложения.md"
+    },
+    {
       "id": "MOD-001",
       "severity": "blocker",
       "statement": "модуль не содержит доменных правил проекта",
@@ -270,6 +314,178 @@
         "files": ["docs/README.md", "AGENTS.md"]
       },
       "doc": "docs/README.md"
+    },
+    {
+      "id": "IO-001",
+      "severity": "blocker",
+      "statement": "app/ui/modules не пишут файлы напрямую в обход канонических сервисов",
+      "layers": ["app", "ui", "modules"],
+      "check": "raw_io",
+      "params": {
+        "scopes": ["src/app", "src/ui", "src/modules"],
+        "allowlist": [
+          "src/app/json_io.py",
+          "src/app/patching/audit.py",
+          "src/app/projects/repository.py",
+          "src/app/projects/service.py",
+          "src/ui/platform/module_config.py",
+          "src/modules/ogg_editor/editor_tab.py"
+        ]
+      },
+      "doc": "docs/Целевая архитектура приложения.md"
+    },
+    {
+      "id": "INFRA-001",
+      "severity": "blocker",
+      "statement": "локальные кэши, очереди и single-flight-словари запрещены вне CacheService",
+      "layers": ["core", "app", "ui", "modules"],
+      "check": "local_infra",
+      "params": {
+        "scopes": ["src/core", "src/app", "src/ui", "src/modules"],
+        "allowlist": ["src/core/cache/service.py"],
+        "names": [
+          "_inflight",
+          "_key_cache",
+          "_dep_cache",
+          "_preview_cache",
+          "_fields_cache",
+          "_entry_blocks",
+          "_entry_refresh_inflight",
+          "_text_save_jobs",
+          "_field_jobs",
+          "_resolved_change_cache",
+          "_all_files_cache"
+        ]
+      },
+      "doc": "docs/Целевая архитектура приложения.md"
+    },
+    {
+      "id": "TASK-003",
+      "severity": "blocker",
+      "statement": "UI и модули не создают собственные потоки/процессы и не блокируют UI сном",
+      "layers": ["ui", "modules"],
+      "check": "task_runtime",
+      "params": {
+        "scopes": ["src/ui", "src/modules"],
+        "forbidden_calls": [
+          "QThread",
+          "ThreadPoolExecutor",
+          "ProcessPoolExecutor",
+          "processEvents",
+          "sleep"
+        ]
+      },
+      "doc": "docs/Целевая архитектура приложения.md"
+    },
+    {
+      "id": "PATH-001",
+      "severity": "blocker",
+      "statement": "идентичность пути строится только через path_key/ctx.paths",
+      "layers": ["app", "ui", "modules"],
+      "check": "path_identity",
+      "params": {
+        "scopes": ["src/app", "src/ui", "src/modules"],
+        "allowlist": []
+      },
+      "doc": "docs/Целевая архитектура приложения.md"
+    },
+    {
+      "id": "UI-002",
+      "severity": "blocker",
+      "statement": "UI и модули не вызывают прямые презентеры и writers в обход платформы",
+      "layers": ["ui", "modules"],
+      "check": "ui_bypass",
+      "params": {
+        "scopes": ["src/ui/controllers", "src/modules"],
+        "methods": [
+          "set_content",
+          "show_text",
+          "save_draft",
+          "save_resolved_draft"
+        ],
+        "module_methods": ["show_raw_text"]
+      },
+      "doc": "docs/Целевая архитектура приложения.md"
+    },
+    {
+      "id": "OPEN-001",
+      "severity": "blocker",
+      "statement": "канонические входы открытия и make_tab_id имеют одно определение",
+      "layers": ["app", "ui", "modules"],
+      "check": "canonical_entry",
+      "params": {
+        "names": [
+          "open_document",
+          "show_raw_text",
+          "open_resolved_tab",
+          "open_resolved_document",
+          "make_tab_id",
+          "normalize_document_format"
+        ],
+        "allowed_definitions": [
+          "src/sdk/ui/api.py",
+          "src/ui/platform/sdk_bridge/ui.py",
+          "src/ui/platform_api.py",
+          "src/sdk/features/documents/api.py",
+          "src/sdk/features/documents/tabs.py",
+          "src/ui/platform/sdk_bridge/documents.py",
+          "src/ui/controllers/resolved.py"
+        ],
+        "literal_prefixes": [
+          "base.resolved:",
+          "base.resolved_xml:",
+          "base.raw:"
+        ],
+        "literal_scopes": ["src/app", "src/ui", "src/modules"]
+      },
+      "doc": "docs/Целевая архитектура приложения.md"
+    },
+    {
+      "id": "PARSER-001",
+      "severity": "blocker",
+      "statement": "app/ui/modules используют только ядровый LTX/DLTX-парсер и SDK-проекцию",
+      "layers": ["app", "ui", "modules"],
+      "check": "parser_bypass",
+      "params": {
+        "scopes": ["src/app", "src/ui", "src/modules"],
+        "allowlist": ["src/modules/ogg_editor/ogg.py"],
+        "forbidden_defs": [
+          "parse_ltx_document",
+          "parse_section_header",
+          "parse_key_line",
+          "parse_value",
+          "parse_section_block",
+          "_parse_document",
+          "_section_block"
+        ],
+        "forbidden_names": [
+          "_SECTION_RE",
+          "_KEY_RE",
+          "_SECTION_HEADER_RE",
+          "_DLTX_SECTION_RE"
+        ]
+      },
+      "doc": "docs/Целевая архитектура приложения.md"
+    },
+    {
+      "id": "API-003",
+      "severity": "blocker",
+      "statement": "публичный API, SDK_VERSION и sdk.min встроенных модулей зафиксированы в реестре",
+      "layers": ["sdk", "core", "app", "ui", "modules"],
+      "check": "public_api",
+      "params": {
+        "registry": "docs/architecture/public-api.json"
+      },
+      "doc": "docs/Целевая архитектура приложения.md"
+    },
+    {
+      "id": "MOD-002",
+      "severity": "blocker",
+      "statement": "модуль имеет валидный module.json, не объявляет class-manifest и использует только известные поля ctx",
+      "layers": ["modules"],
+      "check": "module_contract",
+      "params": {},
+      "doc": "docs/Целевая архитектура модулей.md"
     }
   ]
 }

@@ -4,6 +4,7 @@
 import hashlib
 from pathlib import Path
 
+from core.cache.service import CacheService
 from core.models import LineSource
 from core.patching.ltx.multiline import analyze_multiline_edit
 from core.resolver.attribution import pretty_source
@@ -13,6 +14,10 @@ from core.tools.fs import (
     find_resolver_script,
     load_resolver_module,
 )
+from core.tools.paths import path_key
+
+RESOLVED_CHANGES_CACHE_VERSION = "resolved-changes-v1"
+RESOLVED_CHANGES_NAMESPACE = "resolver.changes"
 
 
 def _log(log, message):
@@ -35,7 +40,7 @@ class LtxResolverAdapter:
     Он только подключает внешний резолвер и нормализует работу с ним.
     """
 
-    def __init__(self, resolver_script=None, cache=None):
+    def __init__(self, resolver_script=None, cache=None, cache_service=None):
         if resolver_script is None:
             resolver_script = find_resolver_script()
 
@@ -44,9 +49,9 @@ class LtxResolverAdapter:
 
         self.resolver_script = Path(resolver_script)
         self.cache = cache
+        self._cache_service = cache_service or CacheService()
 
         self._mod = load_resolver_module(self.resolver_script)
-        self._resolved_change_cache = {}
         self._semantic_cls = None
 
         cls = getattr(self._mod, "LtxResolver", None)
@@ -108,9 +113,9 @@ class LtxResolverAdapter:
         files = {}
         new_ltx = []
         for path, text in source_files.items():
-            current = os.path.normcase(os.path.abspath(str(path)))
+            current = path_key(path)
             files[current] = str(text or "")
-            if str(path).lower().endswith(".ltx"):
+            if Path(path).suffix.lower() == ".ltx":
                 try:
                     if not os.path.isfile(str(path)):
                         new_ltx.append(str(path))
@@ -125,7 +130,7 @@ class LtxResolverAdapter:
         loaded_virtual = set()
 
         def read_lines(path):
-            current = os.path.normcase(os.path.abspath(str(path)))
+            current = path_key(path)
             if current in files:
                 return (
                     files[current]
@@ -136,7 +141,7 @@ class LtxResolverAdapter:
             return original_read_lines(path)
 
         def load_file(fn, inc_path, name, current_file_name, depth):
-            current = os.path.normcase(os.path.abspath(str(fn)))
+            current = path_key(fn)
             if current in files:
                 if current in loaded_virtual:
                     return
@@ -162,9 +167,7 @@ class LtxResolverAdapter:
 
         def file_list(folder, mask):
             result = list(original_file_list(folder, mask))
-            folder_norm = os.path.normcase(
-                os.path.abspath(str(folder))
-            )
+            folder_norm = path_key(folder)
             for path in files:
                 if os.path.dirname(path) != folder_norm:
                     continue
@@ -173,7 +176,7 @@ class LtxResolverAdapter:
                     result.append(name.lower())
             return sorted(set(result), key=lambda value: value.lower())
 
-        root_norm = os.path.normcase(os.path.abspath(str(root_path)))
+        root_norm = path_key(root_path)
 
         def load_mods(current_file_name, folder):
             original_load_mods(current_file_name, folder)
@@ -182,8 +185,8 @@ class LtxResolverAdapter:
             # попадают в обычный обход. Подключаем их как дополнительные
             # DLTX-патчи текущего корня.
             depth = depth_step
-            for path in sorted(new_ltx, key=lambda value: value.lower()):
-                current = os.path.normcase(os.path.abspath(path))
+            for path in sorted(new_ltx, key=path_key):
+                current = path_key(path)
                 name = os.path.basename(path)
                 if current == root_norm:
                     _log(
@@ -220,29 +223,32 @@ class LtxResolverAdapter:
 
     def _resolved_changes(self, original_text, current_text,
                           line_sources=()):
+        original_digest = hashlib.sha1(
+            str(original_text or "").encode("utf-8", "replace")
+        ).hexdigest()
+        current_digest = hashlib.sha1(
+            str(current_text or "").encode("utf-8", "replace")
+        ).hexdigest()
         key = (
-            hashlib.sha1(
-                str(original_text or "").encode("utf-8", "replace")
-            ).hexdigest(),
-            hashlib.sha1(
-                str(current_text or "").encode("utf-8", "replace")
-            ).hexdigest(),
+            RESOLVED_CHANGES_CACHE_VERSION,
+            original_digest,
+            current_digest,
         )
-        cached = self._resolved_change_cache.get(key)
-        if cached is not None:
-            return cached
 
-        analysis = analyze_multiline_edit(
-            original_text,
-            current_text,
-            line_sources=line_sources,
+        def compute():
+            analysis = analyze_multiline_edit(
+                original_text,
+                current_text,
+                line_sources=line_sources,
+            )
+            return (analysis.changes, analysis.issues)
+
+        return self._cache_service.get_or_compute(
+            RESOLVED_CHANGES_NAMESPACE,
+            key,
+            compute,
+            snapshot_id="%s:%s" % (original_digest, current_digest),
         )
-        value = (analysis.changes, analysis.issues)
-        self._resolved_change_cache[key] = value
-        if len(self._resolved_change_cache) > 16:
-            first = next(iter(self._resolved_change_cache))
-            self._resolved_change_cache.pop(first, None)
-        return value
 
     def _apply_resolved_overrides(self, resolver, overrides, log=None):
         if not overrides:
@@ -585,7 +591,7 @@ class LtxResolverAdapter:
         patches = {}
         folder_names = {}
         for path, text in (patch_files or {}).items():
-            current = os.path.normcase(os.path.abspath(str(path)))
+            current = path_key(path)
             patches[current] = str(text or "")
             folder = os.path.dirname(current)
             folder_names.setdefault(folder, set()).add(
@@ -597,7 +603,7 @@ class LtxResolverAdapter:
         original_file_list = resolver._file_list
 
         def read_lines(path):
-            current = os.path.normcase(os.path.abspath(str(path)))
+            current = path_key(path)
             if current in patches:
                 return (
                     patches[current]
@@ -608,7 +614,7 @@ class LtxResolverAdapter:
             return original_read_lines(path)
 
         def load_file(fn, inc_path, name, current_file_name, depth):
-            current = os.path.normcase(os.path.abspath(str(fn)))
+            current = path_key(fn)
             if current in patches:
                 previous = current_file_name[0]
                 current_file_name[0] = name
@@ -631,7 +637,7 @@ class LtxResolverAdapter:
 
         def file_list(folder, mask):
             result = list(original_file_list(folder, mask))
-            current = os.path.normcase(os.path.abspath(str(folder)))
+            current = path_key(folder)
             for name in folder_names.get(current, ()):
                 if pattern_match(name, mask) and name not in result:
                     result.append(name)

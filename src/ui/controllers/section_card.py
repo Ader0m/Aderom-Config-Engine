@@ -9,13 +9,14 @@ from pathlib import Path
 
 from app.semantic import build_section_card
 
+from ..platform.task_runner import TaskRunnerMixin
 from ..section_card import SectionCardDialog
 
 
 logger = logging.getLogger(__name__)
 
 
-class SectionCardMixin:
+class SectionCardMixin(TaskRunnerMixin):
     """Открывает карточку секции и загружает модель в фоновой задаче."""
 
     def open_section_card(self, tab_id, section):
@@ -76,7 +77,12 @@ class SectionCardMixin:
         self._section_cards[key] = dialog
         self._section_card_contexts[key] = expected
         dialog.source_requested.connect(
-            self.request_open_file_raw_with_search
+            lambda path, search: self.open_document(
+                path,
+                context="edit",
+                raw=True,
+                search=search,
+            )
         )
         owner_ref = weakref.ref(self)
 
@@ -140,26 +146,25 @@ class SectionCardMixin:
                 return
             dialog.set_data(result)
 
-        try:
-            self.tasks.run(
-                work,
-                on_done=done,
-                on_log=self.log,
-                operation_key="platform.section_card:%s:%s" % (
-                    tab_id,
-                    section,
-                ),
-                title="Карточка секции: %s" % section,
-                owner=tab_id,
-            )
-        except Exception as exc:
+        def start_error(exc):
             self._drop_section_card(key, dialog)
             self.show_error(
                 "Не удалось запустить карточку секции:\n%s" % exc
             )
-            return False
 
-        return True
+        launched = self._run_task(
+            work,
+            done,
+            on_log=self.log,
+            operation_key="platform.section_card:%s:%s" % (
+                tab_id,
+                section,
+            ),
+            title="Карточка секции: %s" % section,
+            owner=tab_id,
+            on_error=start_error,
+        )
+        return launched is not False
 
     # -------------------------------------------------- контекст и очистка
     def _section_card_context(self):
@@ -176,8 +181,11 @@ class SectionCardMixin:
             if forest is not None
             else ""
         )
-        overlay = self.project_overlay()
-        overlay_revision = str(getattr(overlay, "revision", "") or "")
+        overlay_revision = (
+            str(self.project.content_revision)
+            if self.project.is_active
+            else ""
+        )
         return project_id, snapshot_id, overlay_revision
 
     def _drop_section_card(self, key, dialog):

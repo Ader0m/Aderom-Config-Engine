@@ -28,7 +28,6 @@ API_LEVELS = {
     "EventApi": ApiLevel.STABLE,
     "CommandApi": ApiLevel.STABLE,
     "DocumentApi": ApiLevel.EXPERIMENTAL,
-    "DocumentViewerApi": ApiLevel.EXPERIMENTAL,
     "PatchApi": ApiLevel.EXPERIMENTAL,
     "ItemCatalogApi": ApiLevel.EXPERIMENTAL,
     "ItemSectionDropApi": ApiLevel.EXPERIMENTAL,

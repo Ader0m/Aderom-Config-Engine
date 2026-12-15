@@ -8,10 +8,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tools.arch import format_failure_details
 from tools.arch_rules import (
     CHECKS,
     ROOT,
     Rule,
+    Violation,
     baseline_increases,
     check_api_fallback,
     check_preview_dto,
@@ -109,6 +111,32 @@ class ArchitectureRegistryTest(unittest.TestCase):
             seen.add(key)
             self.assertTrue(entry["owner"])
             self.assertTrue(entry["kind"])
+
+
+class ArchitectureFailureOutputTest(unittest.TestCase):
+    def test_failure_details_include_rule_file_line_and_message(self):
+        rule = _rule("IO-001", "raw_io", {})
+        violations = [
+            Violation(
+                "IO-001",
+                "src/app/bad.py",
+                12,
+                "прямая запись файла: Path.write_text",
+            )
+        ]
+        lines = format_failure_details(
+            rule,
+            violations,
+            {"src/app/bad.py": 1},
+            {},
+        )
+        self.assertEqual(
+            lines,
+            [
+                "IO-001 src/app/bad.py:12 "
+                "прямая запись файла: Path.write_text"
+            ],
+        )
 
 
 class ArchitectureFixtureTest(unittest.TestCase):

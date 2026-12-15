@@ -16,14 +16,15 @@ import hashlib
 import json
 import logging
 import os
-import threading
-from collections import OrderedDict
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import List, Mapping, Tuple
 
+from runtime_guard import heavy_operation
+
 from sdk.contracts import ProjectOverlay
 
+from core.api.cache import CacheService, ObjectCache
 from core.api.documents import analyze_multiline_edit
 from core.api.patches import (
     AssetPatchEngine,
@@ -117,6 +118,7 @@ class PreviewSnapshot:
     drafts: Tuple[ProjectDraft, ...]
     resolved_drafts: Tuple[ProjectResolvedDraft, ...]
     assets: Tuple[ProjectAssetDraft, ...]
+    overlay: ProjectOverlay
     content_revision: int = 0
 
     @classmethod
@@ -131,66 +133,63 @@ class PreviewSnapshot:
     ) -> "PreviewSnapshot":
         """Снять снимок. Вызывающий держит блокировку состояния проекта."""
         drafts = tuple(
-            ProjectDraft(
-                path=draft.path,
-                original_text=draft.original_text,
-                current_text=draft.current_text,
-                saved_text=draft.saved_text,
-                is_new=draft.is_new,
-                revision=draft.revision,
-                updated_at=draft.updated_at,
-                saved_at=draft.saved_at,
-                change_ranges=draft.change_ranges,
-            )
+            replace(draft)
             for draft in sorted(
                 (
                     item for item in project.drafts.values()
                     if item.has_changes
                 ),
-                key=lambda item: str(item.path).lower(),
+                key=lambda item: path_key(item.path),
             )
         )
         assets = tuple(
-            ProjectAssetDraft(
-                path=draft.path,
-                original_sha1=draft.original_sha1,
-                current_bytes=draft.current_bytes,
-                saved_bytes=draft.saved_bytes,
-                is_new=draft.is_new,
-                revision=draft.revision,
-                updated_at=draft.updated_at,
-                saved_at=draft.saved_at,
-            )
+            replace(draft)
             for draft in sorted(
                 (
                     item for item in project.assets.values()
                     if item.has_changes
                 ),
-                key=lambda item: str(item.path).lower(),
+                key=lambda item: path_key(item.path),
             )
         )
         resolved_drafts = tuple(
-            ProjectResolvedDraft(
-                root_path=draft.root_path,
-                title=draft.title,
-                original_text=draft.original_text,
-                current_text=draft.current_text,
-                saved_text=draft.saved_text,
-                tab_id=draft.tab_id,
-                line_sources=draft.line_sources,
-                revision=draft.revision,
-                updated_at=draft.updated_at,
-                saved_at=draft.saved_at,
-                change_ranges=draft.change_ranges,
-            )
+            replace(draft)
             for draft in sorted(
                 (
                     item
                     for item in project.resolved_drafts.values()
                     if item.has_changes
                 ),
-                key=lambda item: str(item.root_path).lower(),
+                key=lambda item: path_key(item.root_path),
             )
+        )
+        overlay = ProjectOverlay(
+            source_files={
+                Path(draft.path): str(draft.current_text or "")
+                for draft in drafts
+            },
+            resolved_edits={
+                Path(draft.root_path): (
+                    str(draft.original_text or ""),
+                    str(draft.current_text or ""),
+                    tuple(draft.line_sources or ()),
+                )
+                for draft in resolved_drafts
+            },
+            new_files=frozenset(
+                Path(draft.path)
+                for draft in drafts
+                if draft.is_new
+            ),
+            asset_files={
+                Path(draft.path): bytes(draft.current_bytes or b"")
+                for draft in assets
+            },
+            new_assets=frozenset(
+                Path(draft.path)
+                for draft in assets
+                if draft.is_new
+            ),
         )
         return cls(
             project=project,
@@ -202,15 +201,19 @@ class PreviewSnapshot:
             drafts=drafts,
             resolved_drafts=resolved_drafts,
             assets=assets,
+            overlay=overlay,
             content_revision=int(content_revision or 0),
         )
 
+    @heavy_operation("PreviewSnapshot.revision_token")
     def revision_token(self, snapshot_id="") -> str:
         """Подпись состояния проекта и снимка VFS для этого предпросмотра.
 
-        В токен входит содержимое, а не только ревизии: автосохранение
-        может увеличить ревизию, не меняя патч. Одинаковое содержимое даёт
-        одинаковый токен, а любая правка проекта или смена снимка — новый.
+        Содержимое черновиков, resolved-правок и asset-файлов даёт единая
+        каноническая подпись ``ProjectOverlay.revision_token``; режимы,
+        настройки, снимок VFS и ``content_revision`` добавляются сверху.
+        Одинаковое содержимое даёт одинаковый токен, любая правка или
+        смена снимка — новый.
         """
         digest = hashlib.sha1()
 
@@ -231,15 +234,7 @@ class PreviewSnapshot:
                 text = repr(value)
             add(text)
 
-        def add_text(text):
-            digest.update(
-                hashlib.sha1(
-                    str(text or "").encode("utf-8", "replace")
-                ).digest()
-            )
-            digest.update(b"\1")
-
-        add("ace-preview-token-v2")
+        add("ace-preview-token-v3")
         add(self.project_id)
         add(self.project_name)
         add(self.save_mode)
@@ -252,30 +247,7 @@ class PreviewSnapshot:
         ):
             add(str(key))
             add_json(value)
-        for draft in self.drafts:
-            add(path_key(draft.path))
-            add(bool(draft.is_new))
-            add_text(draft.original_text)
-            add_text(draft.current_text)
-        for draft in self.resolved_drafts:
-            add(path_key(draft.root_path))
-            add(str(draft.tab_id))
-            add_text(draft.original_text)
-            add_text(draft.current_text)
-            for source in draft.line_sources or ():
-                if source is None:
-                    add("none")
-                    continue
-                for attr in ("kind", "display", "path", "line", "open_raw"):
-                    value = getattr(source, attr, None)
-                    add_json(
-                        str(value) if isinstance(value, Path) else value
-                    )
-        for draft in self.assets:
-            add(path_key(draft.path))
-            add(bool(draft.is_new))
-            add(str(draft.original_sha1))
-            add(str(draft.current_sha1))
+        add(self.overlay.revision_token)
         return digest.hexdigest()
 
 
@@ -286,11 +258,23 @@ class ProjectPreviewBuilder:
     # Кэш предпросмотра ограничен и по объёму: GeneratedPatch хранит
     # полные тексты файлов, а не только план.
     PREVIEW_CACHE_MAX_CHARS = 32_000_000
+    PREVIEW_CACHE_VERSION = "preview-cache-v1"
+    PREVIEW_CACHE_NAMESPACE = "project.preview"
 
-    def __init__(self, asset_registry, file_readers, process_executor=None):
+    def __init__(self, asset_registry, file_readers, process_executor=None,
+                 cache_service=None):
         self.asset_registry = asset_registry
         self.file_readers = file_readers
         self._process_executor = process_executor
+        self._cache_service = cache_service or CacheService()
+        self._cache_service.register_backend(
+            self.PREVIEW_CACHE_NAMESPACE,
+            ObjectCache(
+                max_entries=self.PREVIEW_CACHE_SIZE,
+                max_bytes=self.PREVIEW_CACHE_MAX_CHARS,
+                size_fn=self._preview_items_size,
+            ),
+        )
         # Предпросмотр asset/new-file не требует CoreComposition: движки
         # собирают план и патч из уже разрешённых данных проекта.
         self._file_patch_orchestrator = PatchOrchestrator(
@@ -299,40 +283,30 @@ class ProjectPreviewBuilder:
                 NewFilePatchEngine(),
             ),
         )
-        self._preview_cache = OrderedDict()
-        self._preview_cache_sizes = {}
-        self._preview_cache_chars = 0
-        self._preview_lock = threading.RLock()
 
     # -------------------------------------------------- кэш
     def invalidate(self, path=None):
         """Сбросить кэш предпросмотра целиком или для одного пути."""
-        with self._preview_lock:
-            if path is None:
-                self._preview_cache.clear()
-                self._preview_cache_sizes.clear()
-                self._preview_cache_chars = 0
-                return
+        if path is None:
+            self._cache_service.clear_namespace(
+                self.PREVIEW_CACHE_NAMESPACE
+            )
+            return
+        wanted = path_key(path)
 
-            wanted = path_key(path)
-            for key in list(self._preview_cache):
-                matches = (
-                    len(key) > 2
-                    and key[0] in ("draft", "asset")
-                    and key[2] == wanted
-                ) or (
-                    len(key) > 3
-                    and key[0] == "resolved"
-                    and key[3] == wanted
-                )
-                if matches:
-                    self._preview_cache.pop(key, None)
-                    self._preview_cache_chars -= self._preview_cache_sizes.pop(
-                        key,
-                        0,
-                    )
-            if self._preview_cache_chars < 0:
-                self._preview_cache_chars = 0
+        def matches(key):
+            if not isinstance(key, tuple):
+                return False
+            if len(key) > 2 and key[0] in ("draft", "asset"):
+                return key[2] == wanted
+            if len(key) > 3 and key[0] == "resolved":
+                return key[3] == wanted
+            return False
+
+        self._cache_service.discard_matching(
+            self.PREVIEW_CACHE_NAMESPACE,
+            matches,
+        )
 
     # -------------------------------------------------- ключи
     def _preview_project_key(self, forest, snapshot):
@@ -342,10 +316,14 @@ class ProjectPreviewBuilder:
                 for key, value in snapshot.module_settings.items()
             )
         )
+        scan_dir = getattr(forest, "scan_dir", "") or ""
+        snapshot_id = str(getattr(forest, "cache_id", "") or "")
         return (
+            self.PREVIEW_CACHE_VERSION,
             snapshot.project_id,
-            str(getattr(forest, "cache_id", "") or ""),
-            str(getattr(forest, "scan_dir", "")),
+            snapshot_id,
+            snapshot.revision_token(snapshot_id),
+            path_key(scan_dir) if scan_dir else "",
             len(getattr(forest, "files", ()) or ()),
             len(getattr(forest, "xml_files", ()) or ()),
             snapshot.save_mode,
@@ -389,6 +367,7 @@ class ProjectPreviewBuilder:
         )
 
     @staticmethod
+    @heavy_operation("ProjectPreviewBuilder._preview_items_size")
     def _preview_items_size(items):
         total = 0
         for item in items:
@@ -412,49 +391,21 @@ class ProjectPreviewBuilder:
                 total += len(getattr(file, "data", b"") or b"")
         return total
 
-    def _cached_preview_items(self, key, factory):
-        with self._preview_lock:
-            cached = self._preview_cache.get(key)
-            if cached is not None:
-                self._preview_cache.move_to_end(key)
-                return list(cached)
-
-        items = tuple(factory())
-        size = self._preview_items_size(items)
-        if size > self.PREVIEW_CACHE_MAX_CHARS:
-            # Один такой предпросмотр не должен вытеснять весь кэш и
-            # занимать гигабайты; отдаём его без кэширования.
-            return list(items)
-
-        with self._preview_lock:
-            old = self._preview_cache.pop(key, None)
-            if old is not None:
-                self._preview_cache_chars -= self._preview_cache_sizes.pop(
-                    key,
-                    0,
-                )
-            self._preview_cache[key] = items
-            self._preview_cache_sizes[key] = size
-            self._preview_cache_chars += size
-            self._preview_cache.move_to_end(key)
-            while (
-                len(self._preview_cache) > self.PREVIEW_CACHE_SIZE
-                or (
-                    self._preview_cache_chars
-                    > self.PREVIEW_CACHE_MAX_CHARS
-                    and len(self._preview_cache) > 1
-                )
-            ):
-                evicted, _value = self._preview_cache.popitem(last=False)
-                self._preview_cache_chars -= self._preview_cache_sizes.pop(
-                    evicted,
-                    0,
-                )
-            if self._preview_cache_chars < 0:
-                self._preview_cache_chars = 0
+    def _cached_preview_items(self, key, factory, snapshot_id=""):
+        items = self._cache_service.get_or_compute(
+            self.PREVIEW_CACHE_NAMESPACE,
+            key,
+            lambda: tuple(factory()),
+            snapshot_id=str(snapshot_id or ""),
+            cacheable=lambda value: (
+                self._preview_items_size(value)
+                <= self.PREVIEW_CACHE_MAX_CHARS
+            ),
+        )
         return list(items)
 
     # -------------------------------------------------- предпросмотр патча
+    @heavy_operation("ProjectPreviewBuilder.build")
     def build(
         self,
         patch,
@@ -860,6 +811,7 @@ class ProjectPreviewBuilder:
             rollback_paths=(Path(draft.path),),
         )
 
+    @heavy_operation("ProjectPreviewBuilder._build_preview_per_file")
     def _build_preview_per_file(
         self,
         patch,
@@ -919,25 +871,7 @@ class ProjectPreviewBuilder:
 
         # Снимок для XML-целей патча: индекс include должен строиться
         # по тем же черновикам, что и сами патчи, а не по диску.
-        overlay = ProjectOverlay(
-            source_files={
-                Path(draft.path): str(draft.current_text)
-                for draft in raw_drafts
-            },
-            resolved_edits={
-                Path(draft.root_path): (
-                    str(draft.original_text),
-                    str(draft.current_text),
-                    tuple(draft.line_sources or ()),
-                )
-                for draft in resolved_drafts
-            },
-            new_files=frozenset(
-                Path(draft.path)
-                for draft in raw_drafts
-                if draft.is_new
-            ),
-        )
+        overlay = snapshot.overlay
 
         items: List[PreviewItem] = []
         script_seen = set()
@@ -961,8 +895,10 @@ class ProjectPreviewBuilder:
             rollback_resolved_ids = ()
             if resolved is not None:
                 rollback_resolved_ids = (
-                    resolved.tab_id
-                    or resolved_key("", resolved.root_path),
+                    resolved_key(
+                        resolved.tab_id,
+                        resolved.root_path,
+                    ),
                 )
 
             if log:
@@ -1067,7 +1003,7 @@ class ProjectPreviewBuilder:
                 suffix = "ace"
             else:
                 suffix = "ace_%s" % hashlib.sha1(
-                    ("%s|%s" % (kind, source_path)).encode(
+                    ("%s|%s" % (kind, path_key(source_path))).encode(
                         "utf-8",
                         "replace",
                     )
@@ -1244,7 +1180,7 @@ class ProjectPreviewBuilder:
                         if ref.kind != "script":
                             continue
                         key = (
-                            str(getattr(ref.path, "resolve", lambda: ref.path)()),
+                            path_key(ref.path),
                             ref.line,
                         )
                         if key in script_seen:
@@ -1280,6 +1216,7 @@ class ProjectPreviewBuilder:
                     )
                 )
 
+        forest_snapshot = str(getattr(forest, "cache_id", "") or "")
         index = 0
         for draft in raw_drafts:
             index += 1
@@ -1297,6 +1234,7 @@ class ProjectPreviewBuilder:
                         "file",
                         draft=draft,
                     ),
+                    snapshot_id=forest_snapshot,
                 )
             )
 
@@ -1315,6 +1253,7 @@ class ProjectPreviewBuilder:
                             snapshot.module_settings,
                         ),
                     ),
+                    snapshot_id=forest_snapshot,
                 )
             )
 
@@ -1339,6 +1278,7 @@ class ProjectPreviewBuilder:
                             resolved=draft,
                         )
                     ),
+                    snapshot_id=forest_snapshot,
                 )
             )
 
@@ -1409,7 +1349,7 @@ class ProjectPreviewBuilder:
                         or not plan.changes
                     ):
                         continue
-                    root_key = str(Path(plan.target.root_path)).lower()
+                    root_key = path_key(plan.target.root_path)
                     extra_plans.setdefault(root_key, []).append(plan)
                     extra_notes.setdefault(root_key, []).extend(item.notes)
                     extra_rollback_paths.setdefault(
@@ -1422,7 +1362,7 @@ class ProjectPreviewBuilder:
                     ).extend(item.rollback_resolved_ids)
                 continue
 
-            key = str(item.plan.target.root_path).lower()
+            key = path_key(item.plan.target.root_path)
             groups.setdefault(key, []).append(item)
 
         # Корень может быть затронут только ссылками из XML-форка.
@@ -1529,6 +1469,7 @@ class ProjectPreviewBuilder:
     # -------------------------------------------------- служебное
 
 
+@heavy_operation("verify_preview_roundtrip")
 def verify_preview_roundtrip(
     preview,
     verifier,
@@ -1591,6 +1532,7 @@ def verify_preview_roundtrip(
     return reports
 
 
+@heavy_operation("apply_roundtrip_reports")
 def apply_roundtrip_reports(preview, reports):
     """Приложить отчёты полной проверки к элементам предпросмотра."""
     reports = list(reports or ())

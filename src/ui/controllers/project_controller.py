@@ -11,12 +11,14 @@ import hashlib
 import logging
 import threading
 from dataclasses import replace
+from os import PathLike
 from pathlib import Path
 
 from PyQt5.QtCore import QTimer
 from PyQt5.QtWidgets import QFileDialog, QMessageBox
 
 from sdk.contracts.events import Events, PLATFORM_OWNER
+from sdk.features.documents import EffectiveBytes, EffectiveText
 from sdk.features.projects import AssetDraftInfo, ProjectChanged, SavedDraft
 from sdk.ui import WindowSpec
 
@@ -26,6 +28,7 @@ from app.projects import (
     ProjectError,
     ProjectSettingError,
 )
+from app.projects.models import resolved_key
 from app.patching.commit import write_preview as write_preview_use_case
 from app.patching.models import PreviewStaleError
 from app.patching.preview import (
@@ -35,6 +38,7 @@ from app.patching.preview import (
 )
 from app.projects import use_cases as project_use_cases
 from ..platform.feature_flags import patch_write_enabled
+from ..platform.task_runner import TaskRunnerMixin, active_vfs_dependencies
 from ..platform.tasks import current_task
 from ..patch_preview import ProjectPreviewDialog
 from ..project_dialogs import (
@@ -47,10 +51,50 @@ from ..project_dialogs import (
 logger = logging.getLogger(__name__)
 
 
-class ProjectControllerMixin:
+class ProjectControllerMixin(TaskRunnerMixin):
     """Жизненный цикл проекта, сохранение и предпросмотр патча."""
 
     PATCH_PREVIEW_WINDOW_KEY = "platform.patch_preview.window"
+
+    @property
+    def _autosave_pending(self):
+        return self._save_queue.autosave_pending
+
+    @_autosave_pending.setter
+    def _autosave_pending(self, value):
+        self._save_queue.autosave_pending = bool(value)
+
+    @property
+    def _autosave_project(self):
+        return self._save_queue.autosave_project
+
+    @_autosave_project.setter
+    def _autosave_project(self, value):
+        self._save_queue.autosave_project = value
+
+    @property
+    def _autosave_pending_project(self):
+        return self._save_queue.autosave_pending_project
+
+    @_autosave_pending_project.setter
+    def _autosave_pending_project(self, value):
+        self._save_queue.autosave_pending_project = value
+
+    @property
+    def _save_reason(self):
+        return self._save_queue.save_reason
+
+    @_save_reason.setter
+    def _save_reason(self, value):
+        self._save_queue.save_reason = str(value or "")
+
+    @property
+    def _save_pending_reason(self):
+        return self._save_queue.save_pending_reason
+
+    @_save_pending_reason.setter
+    def _save_pending_reason(self, value):
+        self._save_queue.save_pending_reason = str(value or "")
 
     @staticmethod
     def _task_cancelled():
@@ -68,12 +112,7 @@ class ProjectControllerMixin:
         """Файлы активного проекта, изменённые относительно оригиналов."""
         if not self.project.is_active:
             return ()
-        paths = list(self.project.changed_paths())
-        paths.extend(
-            Path(draft.path)
-            for draft in self.project.changed_asset_drafts()
-        )
-        return tuple(paths)
+        return tuple(Path(path) for path in self.project.changed_paths())
 
     def project_has_dirty(self):
         return self.project.has_dirty()
@@ -81,11 +120,32 @@ class ProjectControllerMixin:
     def project_is_saving(self):
         """Идёт ли запись черновиков проекта (включая ожидающую)."""
         return bool(
-            self._autosave_running
+            self._save_queue.autosave_running
             or self._autosave_pending
-            or self._text_save_jobs
-            or self._close_flush_running
+            or self._save_queue.has_jobs()
+            or self._save_queue.has_pending()
+            or self._close_flush_active()
         )
+
+    def _patch_write_key(self, project=None):
+        if project is None:
+            project = self.project.active
+        if project is None:
+            return ""
+        return "project.patch_write:%s" % project.id
+
+    def _patch_write_active(self, project=None):
+        key = self._patch_write_key(project)
+        return bool(key and self.operations.is_active(key))
+
+    def _close_flush_active(self):
+        project = self.project.active
+        if project is None:
+            return False
+        return self.operations.is_active("project.close:%s" % project.id)
+
+    def _close_cleanup_active(self):
+        return self.operations.is_active("project.close_cleanup")
 
     def _pending_resolved_edit_tabs(self):
         """Вкладки с неприменёнными фоновыми правками resolved."""
@@ -113,9 +173,20 @@ class ProjectControllerMixin:
         return str(self.project.active.name or "")
 
     def project_overlay(self):
-        """Единый слой правок активного проекта для VFS."""
+        """Единый слой правок активного проекта для VFS.
+
+        В UI-потоке не читаем канонический токен overlay: полный SHA1
+        содержимого считается только в фоновой задаче. Для инвалидации
+        снимка/кэшей платформа использует монотонную ревизию содержимого
+        проекта.
+        """
         overlay = self.project.project_overlay()
-        self.workspace.update_overlay(getattr(overlay, "revision", ""))
+        revision = (
+            str(self.project.content_revision)
+            if self.project.is_active
+            else ""
+        )
+        self.workspace.update_overlay(revision)
         return overlay
 
     def _mark_patch_preview_stale(
@@ -144,19 +215,37 @@ class ProjectControllerMixin:
         except RuntimeError:
             self._patch_preview_dialog = None
 
-    def refresh_workspace(self):
+    def refresh_workspace(self, *, invalidate=True):
         """Обновить виртуальные файлы проекта и вернуть (added, removed)."""
-        return self._restore_project_virtual_files()
+        return self._restore_project_virtual_files(invalidate=invalidate)
+
+    def _workspace_delta_paths(self):
+        """Пути и корни, затронутые последним применением overlay."""
+        workspace = self.workspace
+        return [
+            *getattr(workspace, "last_added_paths", ()),
+            *getattr(workspace, "last_removed_paths", ()),
+            *getattr(workspace, "last_removed_roots", ()),
+        ]
 
     def _invalidate_project_cache(self):
         """Инвалидировать только корни, затронутые проектом.
 
-        Черновики и resolved-правки влияют на поддеревья своих корней.
-        Если корень определить нельзя (или изменений нет), выполняется
-        полная инвалидация: новый проект не должен унаследовать чужой
-        точечный набор корней.
+        Черновики, resolved-правки и asset-черновики влияют на поддеревья
+        своих корней. Виртуальные файлы, добавленные или удалённые
+        последним применением overlay, входят в тот же единый набор.
+        Пустой набор изменений означает, что пересобирать нечего: новый
+        пустой проект не должен запускать полную предсборку дерева.
         """
-        self._invalidate_paths(self.project.changed_paths())
+        paths = list(self.project.changed_paths())
+        paths.extend(self._workspace_delta_paths())
+        if not paths:
+            # Даже пустой новый проект меняет владельца preview: старый
+            # предпросмотр патча не должен считаться актуальным.
+            self._mark_patch_preview_stale()
+            self.log("Проект: инвалидация не требуется (нет изменений)")
+            return
+        self._invalidate_paths(paths)
 
     def _invalidate_saved_paths(self, paths):
         """Сбросить кеш резолва для файлов, записанных в проект.
@@ -187,7 +276,7 @@ class ProjectControllerMixin:
         self._invalidate_saved_paths(
             getattr(event, "path", None)
             for event in (saved or ())
-            if getattr(event, "kind", "") in ("file", "resolved")
+            if getattr(event, "kind", "") in ("file", "resolved", "asset")
         )
 
     def _start_project_prebuild(self):
@@ -208,7 +297,7 @@ class ProjectControllerMixin:
     def workspace_generation(self):
         return self.workspace.generation
 
-    def _restore_project_virtual_files(self):
+    def _restore_project_virtual_files(self, *, invalidate=True):
         """Восстановить новые файлы проекта в текущем дереве VFS."""
         forest = self._forest
         if forest is None:
@@ -218,19 +307,21 @@ class ProjectControllerMixin:
         added, removed = self.workspace.apply_overlay(
             overlay,
             services=self.services.tree,
+            overlay_revision=(
+                str(self.project.content_revision)
+                if self.project.is_active
+                else ""
+            ),
         )
         if added or removed:
             self.publish_tree_ready(forest)
-            try:
-                roots = self.workspace.roots_for(
-                    self.workspace.last_added_paths
-                ) | set(self.workspace.last_removed_roots)
-                if roots:
-                    self.services.cache_control.invalidate_paths(roots)
-                else:
-                    self._invalidate_resolver_cache()
-            except Exception:
-                pass
+            if invalidate:
+                try:
+                    self._invalidate_paths(
+                        self._workspace_delta_paths()
+                    )
+                except Exception:
+                    pass
             self.log(
                 "Проект: VFS обновлён — добавлено файлов: %d, удалено: %d"
                 % (added, removed)
@@ -245,54 +336,96 @@ class ProjectControllerMixin:
             )
         return added, removed
 
-    def _schedule_change_map(self, path):
-        """Пересчитать карту строк в фоне после синхронного сохранения."""
+    def _schedule_change_map(self, kind, target):
+        """Единый планировщик пересчёта карты изменённых строк.
+
+        ``kind`` — ``"text"`` (цель — путь файла) или ``"resolved"``
+        (цель — ``tab_id``/ключ resolved-черновика). Задача идёт через
+        ``TaskService``: ``operation_key`` включает проект, канонический
+        ключ документа и ревизию, поэтому повторный запрос той же
+        ревизии дедуплицируется, а результат устаревшей ревизии
+        отбрасывается при применении.
+        """
         project = self.project.active
         if project is None or self.tasks is None:
-            return
-        path = Path(path)
-        draft = self.project.get_draft(path)
-        if draft is None:
-            return
-        if draft.change_ranges:
-            return
-        revision = int(draft.revision)
-        try:
-            self.tasks.run(
-                lambda _log: self.project.refresh_change_map(
-                    path,
-                    revision,
-                ),
-                on_done=lambda done, _error: self._apply_change_map(
-                    path,
-                    revision,
-                    bool(done),
-                ),
-                operation_key="project.change_map:%s:%s:%s" % (
-                    project.id,
-                    self.project.path_key(path),
-                    revision,
-                ),
-                title="Карта изменений: %s" % path.name,
-                owner=project.id,
+            return None
+        if kind == "resolved":
+            draft = self.project.get_resolved_draft(target)
+            if draft is None or draft.change_ranges:
+                return None
+            revision = int(draft.revision)
+            canonical = resolved_key(draft.tab_id, draft.root_path)
+            if not canonical:
+                return None
+            operation_key = (
+                "project.change_map:resolved:%s:%s:%s"
+                % (project.id, canonical, revision)
             )
-        except Exception as exc:
-            self.log(
+            title = "Карта изменений resolved: %s" % canonical
+            work = lambda _log: self.project.refresh_resolved_change_map(
+                canonical,
+                revision,
+            )
+            error_label = "resolved %s" % canonical
+        elif kind == "text":
+            path = Path(target)
+            draft = self.project.get_draft(path)
+            if draft is None or draft.change_ranges:
+                return None
+            revision = int(draft.revision)
+            canonical = self.project.path_key(path)
+            operation_key = "project.change_map:%s:%s:%s" % (
+                project.id,
+                canonical,
+                revision,
+            )
+            title = "Карта изменений: %s" % path.name
+            work = lambda _log: self.project.refresh_change_map(
+                path,
+                revision,
+            )
+            error_label = path.name
+        else:
+            raise ValueError("Неизвестный вид карты изменений: %s" % kind)
+        return self._run_task(
+            work,
+            lambda done, _error: self._apply_change_map(
+                kind,
+                target,
+                revision,
+                bool(done),
+            ),
+            operation_key=operation_key,
+            title=title,
+            owner=project.id,
+            on_error=lambda exc: self.log(
                 "Проект: не удалось запустить карту изменений %s: %s"
-                % (path.name, exc)
-            )
+                % (error_label, exc)
+            ),
+        )
 
-    def _apply_change_map(self, path, revision, ok):
+    def _apply_change_map(self, kind, target, revision, ok):
         """Показать насечки, когда фоновая карта строк готова."""
         if not ok or not self.project.is_active:
-            return
-        draft = self.project.get_draft(Path(path))
-        if draft is None or int(draft.revision) != int(revision):
             return
         editor = self._editor_widget()
         if editor is None:
             return
-        editor.set_change_ranges(Path(path), draft.change_ranges)
+        if kind == "resolved":
+            draft = self.project.get_resolved_draft(target)
+            if draft is None or int(draft.revision) != int(revision):
+                return
+            view = editor.get_tab(str(target or ""))
+            from ..editor import ResolvedView
+
+            if isinstance(view, ResolvedView):
+                view.set_change_ranges(draft.change_ranges)
+            return
+        path = Path(target)
+        draft = self.project.get_draft(path)
+        if draft is None or int(draft.revision) != int(revision):
+            return
+        editor.set_change_ranges(path, draft.change_ranges)
 
     def _restore_change_maps(self):
         """Восстановить карты изменённых строк после загрузки проекта.
@@ -305,118 +438,103 @@ class ProjectControllerMixin:
             return
         try:
             drafts = list(self.project.changed_drafts())
+            resolved_drafts = list(
+                self.project.changed_resolved_drafts()
+            )
         except Exception:
             logger.exception("Не удалось прочитать черновики проекта")
             return
         for draft in drafts:
             if draft.change_ranges:
                 continue
-            self._schedule_change_map(Path(draft.path))
+            self._schedule_change_map("text", Path(draft.path))
+        for draft in resolved_drafts:
+            if draft.change_ranges:
+                continue
+            key = resolved_key(draft.tab_id, draft.root_path)
+            if key:
+                target = (
+                    draft.tab_id
+                    if str(draft.tab_id or "").strip()
+                    else key
+                )
+                self._schedule_change_map("resolved", target)
 
-    def _schedule_resolved_change_map(self, tab_id):
-        """Пересчитать карту строк resolved-черновика в фоне."""
-        project = self.project.active
-        if project is None:
+    @staticmethod
+    def _notify_save_done(on_done, ok, error=None):
+        if not callable(on_done):
             return
-        draft = self.project.get_resolved_draft(tab_id)
-        if draft is None:
-            return
-        revision = int(draft.revision)
         try:
-            self.tasks.run(
-                lambda _log: self.project.refresh_resolved_change_map(
-                    tab_id,
-                    revision,
-                ),
-                on_done=lambda done, _error: (
-                    self._apply_resolved_change_map(
-                        tab_id,
-                        revision,
-                        bool(done),
-                    )
-                ),
-                operation_key=(
-                    "project.change_map:resolved:%s:%s:%s"
-                    % (project.id, tab_id, revision)
-                ),
-                title="Карта изменений resolved: %s" % tab_id,
-                owner=project.id,
-            )
-        except Exception as exc:
-            self.log(
-                "Проект: не удалось запустить карту resolved %s: %s"
-                % (tab_id, exc)
-            )
+            on_done(bool(ok), error)
+        except Exception:
+            logger.exception("Ошибка обработчика фонового сохранения")
 
-    def _apply_resolved_change_map(self, tab_id, revision, ok):
-        """Показать маркеры, когда фоновая карта строк готова."""
-        if not ok or not self.project.is_active:
-            return
-        draft = self.project.get_resolved_draft(tab_id)
-        if draft is None or int(draft.revision) != int(revision):
-            return
-        editor = self._editor_widget()
-        if editor is None:
-            return
-        view = editor.get_tab(tab_id)
-        from ..editor import ResolvedView
+    @staticmethod
+    def _is_single_text_path(value):
+        return isinstance(value, (str, Path, PathLike))
 
-        if isinstance(view, ResolvedView):
-            view.set_change_ranges(draft.change_ranges)
-
-    def write_project_text(self, path, text):
-        """Сохранить новый текст файла в черновик активного проекта."""
-        if not self.project.is_active:
-            self.set_status(
-                "Создайте проект, чтобы создавать файлы",
-                7000,
-            )
-            return False
-
-        try:
-            self.project.save_draft(
-                path,
-                text,
-                defer_change_map=True,
-            )
-        except ProjectError as exc:
-            self.show_error(str(exc))
-            return False
-        self._schedule_change_map(path)
-
-        try:
-            self._invalidate_paths([path])
-        except Exception as exc:
-            self.log("Проект: не удалось сбросить кэш резолва: %s" % exc)
-
-        if self.window is not None:
-            editor = getattr(self.window, "editor", None)
-            if editor is not None:
-                try:
-                    editor.mark_clean(path, text)
-                except Exception:
-                    pass
-
-        self._update_project_status()
-        return True
-
-    def write_project_text_async(
+    def save_text_draft(
         self,
         path,
-        text,
+        text=None,
+        *,
         on_done=None,
         original_text=None,
     ):
-        """Записать текстовый черновик в фоновом потоке.
+        """Единственный вход записи текстовых черновиков проекта (async).
 
-        На один файл одновременно работает только одна запись. Если во
-        время неё приходит новый текст, он ставится в очередь и
-        записывается следующим. Сериализация/запись JSON выполняются в
-        рабочем потоке; проект и вкладки обновляются в UI-потоке.
+        Один файл: ``save_text_draft(path, text, on_done=...,
+        original_text=...)``. Пачка: ``save_text_draft(((path, text),
+        ...), on_done=...)``; пачка атомарна.
         """
+        if self._is_single_text_path(path):
+            if text is None:
+                self._notify_save_done(
+                    on_done,
+                    False,
+                    "Не передан текст черновика",
+                )
+                return False
+            return self._save_text_single(
+                Path(path),
+                str(text),
+                on_done=on_done,
+                original_text=(
+                    None if original_text is None else str(original_text)
+                ),
+            )
+        if text is not None or original_text is not None:
+            self._notify_save_done(
+                on_done,
+                False,
+                "Пачка черновиков не принимает text/original_text",
+            )
+            return False
+        try:
+            files = list(path)
+        except TypeError:
+            self._notify_save_done(
+                on_done,
+                False,
+                "Некорректный список черновиков",
+            )
+            return False
+        return self._save_text_batch(files, on_done=on_done)
+
+    def _save_text_single(
+        self,
+        path,
+        text,
+        *,
+        on_done=None,
+        original_text=None,
+    ):
         if not self.project.is_active:
-            if callable(on_done):
-                on_done(False, "Создайте проект, чтобы сохранять изменения")
+            self._notify_save_done(
+                on_done,
+                False,
+                "Создайте проект, чтобы сохранять изменения",
+            )
             return False
 
         path = Path(path)
@@ -428,17 +546,37 @@ class ProjectControllerMixin:
                 None if original_text is None else str(original_text)
             ),
             "on_done": on_done,
+            "project": self.project.active,
         }
-
-        if key in self._text_save_jobs:
+        queue = self._save_queue
+        if queue.has_key(key):
             # Последняя версия текста заменит предыдущую после записи.
-            self._text_save_pending[key] = request
+            # Это же правило действует, пока файл пишет batch-запись.
+            queue.set_pending(key, request)
             return True
-
         return self._start_text_save(key, request)
+
+    def _text_save_blocked(self):
+        """Идёт ли сейчас общий проход сохранения проекта."""
+        return bool(
+            self._save_queue.autosave_running
+            or self._close_flush_active()
+        )
 
     def _start_text_save(self, key, request):
         path = Path(request["path"])
+        project = request.get("project") or self.project.active
+        if (
+            project is None
+            or not self.project.is_active
+            or self.project.active is not project
+        ):
+            self._notify_save_done(
+                request.get("on_done"),
+                False,
+                "Проект закрыт во время сохранения",
+            )
+            return False
         try:
             target, payload, revision, saved_at = (
                 self.project.stage_text_draft(
@@ -452,67 +590,96 @@ class ProjectControllerMixin:
                 "Проект: не удалось подготовить сохранение %s: %s"
                 % (path.name, exc)
             )
-            callback = request.get("on_done")
-            if callable(callback):
-                callback(False, str(exc))
+            self._notify_save_done(
+                request.get("on_done"),
+                False,
+                str(exc),
+            )
             return False
 
         job = dict(request)
         job.update(
+            kind="single",
+            key=key,
             target=target,
             payload=payload,
             revision=revision,
             saved_at=saved_at,
-            project=self.project.active,
+            project=project,
+            task_started=False,
         )
-        self._text_save_jobs[key] = job
+        self._save_queue.set_job(key, job)
         self._update_project_status()
+        if self._text_save_blocked():
+            # Общий проход уже пишет проект: дождёмся его завершения,
+            # чтобы не запускать две записи одновременно.
+            return True
+        return self._start_text_job(job)
+
+    def _start_text_job(self, job):
+        if job.get("task_started"):
+            return True
+        key = job["key"]
+        path = Path(job["path"])
+        project = job.get("project")
+        if (
+            project is None
+            or not self.project.is_active
+            or self.project.active is not project
+        ):
+            self._finish_text_save(
+                key,
+                job,
+                ProjectError("Проект закрыт во время сохранения"),
+            )
+            return False
+        if self._text_save_blocked():
+            return True
+        job["task_started"] = True
+        target = job["target"]
+        payload = job["payload"]
+        revision = job["revision"]
 
         def work(_log):
-            self.project.write_staged_draft(
+            if not self.project.write_staged_draft(
                 path,
                 target,
                 payload,
                 revision,
-            )
+            ):
+                raise ProjectError(
+                    "Черновик изменён во время сохранения: %s" % path.name
+                )
             return target
 
         def finish(_result, error):
-            self._finish_text_save(key, error)
+            self._finish_text_save(key, job, error)
 
-        try:
-            self.tasks.run(
-                work,
-                on_done=finish,
-                operation_key="project.text-save:%s" % key,
-                title="Сохранение текста: %s" % path.name,
-                owner=PLATFORM_OWNER,
-            )
-        except Exception as exc:
-            self._text_save_jobs.pop(key, None)
-            self._update_project_status()
-            self.log(
-                "Проект: не удалось запустить сохранение %s: %s"
-                % (path.name, exc)
-            )
-            callback = request.get("on_done")
-            if callable(callback):
-                callback(False, str(exc))
-            self._resume_patch_preview_after_save(
-                job.get("project"),
-                exc,
-            )
-            return False
-        return True
+        def start_error(exc):
+            job["task_started"] = False
+            self._finish_text_save(key, job, exc)
 
-    def _finish_text_save(self, key, error):
-        job = self._text_save_jobs.pop(key, None)
-        if job is None:
+        launched = self._run_task(
+            work,
+            finish,
+            operation_key="project.text-save:%s" % key,
+            title="Сохранение текста: %s" % path.name,
+            owner=project.id,
+            on_error=start_error,
+        )
+        return launched is not False
+
+    def _finish_text_save(self, key, job, error):
+        queue = self._save_queue
+        current = queue.get_job(key)
+        if current is not job:
             return
+        queue.pop_job(key, job)
 
         path = Path(job["path"])
         message = None if error is None else str(error)
         ok = False
+        saved_event = None
 
         if error is None:
             if not self.project.is_active:
@@ -525,75 +692,98 @@ class ProjectControllerMixin:
                 job["saved_at"],
             ):
                 ok = True
+                saved_project = job.get("project")
+                sections, full = self.project.save_event_scope(
+                    getattr(saved_project, "id", ""),
+                    "file",
+                    key,
+                    job["revision"],
+                )
+                saved_event = SavedDraft(
+                    kind="file",
+                    key=key,
+                    path=path,
+                    revision=int(job["revision"]),
+                    size=len(job["text"]),
+                    sections=sections,
+                    full=full,
+                )
             else:
                 message = "Черновик изменён во время сохранения"
 
-        if ok:
-            if self.window is not None:
-                editor = getattr(self.window, "editor", None)
-                if editor is not None:
+        # На время callback'а ключ остаётся занятым: повторный вызов
+        # сохранения из обработчика попадёт в pending, а не запустит
+        # второй воркер для того же файла.
+        marker = {
+            "kind": "transition",
+            "project": job.get("project"),
+        }
+        queue.set_job(key, marker)
+        try:
+            if ok:
+                if self.window is not None:
+                    editor = getattr(self.window, "editor", None)
+                    if editor is not None:
+                        try:
+                            editor.mark_clean(path, job["text"])
+                        except Exception:
+                            pass
+                if saved_event is not None:
                     try:
-                        editor.mark_clean(path, job["text"])
-                    except Exception:
-                        pass
-            try:
-                self._invalidate_paths(
-                    [path],
-                    mark_preview_stale=False,
-                )
-            except Exception as exc:
+                        self._invalidate_saved([saved_event])
+                    except Exception as exc:
+                        self.log(
+                            "Проект: не удалось сбросить кэш после %s: %s"
+                            % (path.name, exc)
+                        )
+                    self.events.publish(
+                        Events.PROJECT_SAVED,
+                        saved_event,
+                    )
+                self.log("Проект: сохранён текст %s" % path.name)
+            elif message:
                 self.log(
-                    "Проект: не удалось сбросить кэш после %s: %s"
-                    % (path.name, exc)
-                )
-            try:
-                self._update_project_status()
-            except Exception:
-                pass
-            self.log("Проект: сохранён текст %s" % path.name)
-        elif message:
-            self.log(
-                "Проект: ошибка сохранения %s: %s"
-                % (path.name, message)
-            )
-
-        callback = job.get("on_done")
-        if callable(callback):
-            try:
-                callback(ok, message)
-            except Exception:
-                logger.exception(
-                    "Ошибка обработчика фонового сохранения %s",
-                    path,
+                    "Проект: ошибка сохранения %s: %s"
+                    % (path.name, message)
                 )
 
-        pending = self._text_save_pending.pop(key, None)
-        if (
-            pending is not None
-            and self.project.is_active
-            and self.project.active is job.get("project")
-        ):
-            self._start_text_save(key, pending)
+            self._notify_save_done(job.get("on_done"), ok, message)
+        finally:
+            queue.pop_job(key, marker)
+
+        pending = queue.pop_pending(key)
+        if pending is not None:
+            self._start_pending_text_save(key, pending)
 
         self._update_project_status()
         self._resume_patch_preview_after_save(
             job.get("project"),
             error,
         )
+        self._resume_pending_project_save(job.get("project"))
 
-    def write_project_texts_async(self, files, on_done=None):
-        """Атомарно записать несколько текстовых черновиков в фоне.
+    def _start_pending_text_save(self, key, request):
+        path = Path(request["path"])
+        project = request.get("project") or self.project.active
+        if (
+            project is None
+            or not self.project.is_active
+            or self.project.active is not project
+        ):
+            self._notify_save_done(
+                request.get("on_done"),
+                False,
+                "Проект закрыт во время сохранения",
+            )
+            return False
+        return self._start_text_save(key, request)
 
-        В UI-потоке выполняется только подготовка черновиков
-        (``stage_text_draft``); JSON-файлы пишет worker. При ошибке
-        записи подготовленные черновики откатываются к снимкам. Если
-        проект изменился во время записи, результат отклоняется.
-        """
+    def _save_text_batch(self, files, *, on_done=None):
+        """Атомарно записать пачку текстовых черновиков через очередь."""
         if not self.project.is_active:
             message = "Создайте проект, чтобы создавать файлы"
             self.set_status(message, 7000)
-            if on_done is not None:
-                on_done(False, message)
+            self._notify_save_done(on_done, False, message)
             return False
 
         by_key = {}
@@ -607,31 +797,48 @@ class ProjectControllerMixin:
         if not normalized:
             message = "Нет файлов для записи"
             self.set_status(message, 5000)
-            if on_done is not None:
-                on_done(False, message)
+            self._notify_save_done(on_done, False, message)
             return False
 
+        queue = self._save_queue
         keys = tuple(by_key)
         for key, (path, _text) in by_key.items():
-            if (
-                key in self._text_batch_active
-                or key in self._text_save_jobs
-                or key in self._text_save_pending
-            ):
+            if queue.has_key(key):
                 message = "Файл уже сохраняется: %s" % path.name
                 self.set_status(message, 5000)
-                if on_done is not None:
-                    on_done(False, message)
+                self._notify_save_done(on_done, False, message)
                 return False
 
+        project = self.project.active
         staged = []
         try:
             for path, text in normalized:
                 draft = self.project.get_draft(path)
                 snapshot = replace(draft) if draft is not None else None
-                target, payload, revision, saved_at = (
-                    self.project.stage_text_draft(path, text)
-                )
+                try:
+                    target, payload, revision, saved_at = (
+                        self.project.stage_text_draft(path, text)
+                    )
+                except Exception:
+                    # stage мог успеть изменить черновик в памяти до
+                    # ошибки сериализации — такой след тоже откатываем.
+                    current = self.project.get_draft(path)
+                    if current is not None and (
+                        snapshot is None
+                        or int(current.revision) != int(snapshot.revision)
+                    ):
+                        staged.append(
+                            {
+                                "path": path,
+                                "text": text,
+                                "snapshot": snapshot,
+                                "target": None,
+                                "payload": None,
+                                "revision": int(current.revision),
+                                "saved_at": 0.0,
+                            }
+                        )
+                    raise
                 staged.append(
                     {
                         "path": path,
@@ -644,32 +851,61 @@ class ProjectControllerMixin:
                     }
                 )
         except Exception as exc:
-            rollback_errors = self._rollback_text_batch(staged)
+            rollback_errors = self._rollback_text_batch(staged, project)
             message = str(exc)
             if rollback_errors:
                 message += "\nОткат: " + "; ".join(rollback_errors)
             self.log("Проект: не удалось подготовить файлы: %s" % message)
-            if on_done is not None:
-                on_done(False, message)
+            self._notify_save_done(on_done, False, message)
             return False
 
+        job = {
+            "kind": "batch",
+            "files": tuple(normalized),
+            "keys": keys,
+            "staged": staged,
+            "project": project,
+            "on_done": on_done,
+            "task_started": False,
+            "completed": False,
+        }
+        for key in keys:
+            queue.set_job(key, job)
+        self._update_project_status()
+        if self._text_save_blocked():
+            # Общий проход уже пишет проект: стартуем после него.
+            return True
+        return self._start_text_batch_job(job)
+
+    def _start_text_batch_job(self, job):
+        if job.get("completed"):
+            return False
+        if job.get("task_started"):
+            return True
+        project = job.get("project")
+        if (
+            project is None
+            or not self.project.is_active
+            or self.project.active is not project
+        ):
+            self._finish_text_batch(
+                job,
+                ProjectError("Проект закрыт во время сохранения"),
+            )
+            return False
+        if self._text_save_blocked():
+            return True
+        keys = job["keys"]
+        staged = job["staged"]
         digest = hashlib.sha1(
             "|".join(sorted(keys)).encode("utf-8", "replace")
         ).hexdigest()[:16]
         title = (
-            "Сохранение текста: %s" % normalized[0][0].name
-            if len(normalized) == 1
-            else "Сохранение файлов проекта: %d" % len(normalized)
+            "Сохранение текста: %s" % job["files"][0][0].name
+            if len(job["files"]) == 1
+            else "Сохранение файлов проекта: %d" % len(job["files"])
         )
-        job = {
-            "files": tuple(normalized),
-            "keys": keys,
-            "staged": staged,
-            "project": self.project.active,
-            "on_done": on_done,
-        }
-        self._text_batch_active.update(keys)
-        self._update_project_status()
+        job["task_started"] = True
 
         def work(_log):
             try:
@@ -686,7 +922,8 @@ class ProjectControllerMixin:
                         )
             except Exception:
                 job["rollback_errors"] = self._rollback_text_batch(
-                    staged
+                    staged,
+                    project,
                 )
                 raise
             return True
@@ -694,116 +931,281 @@ class ProjectControllerMixin:
         def finish(_result, error):
             self._finish_text_batch(job, error)
 
-        try:
-            self.tasks.run(
-                work,
-                on_done=finish,
-                operation_key="project.text-batch:%s" % digest,
-                title=title,
-                owner=PLATFORM_OWNER,
+        def start_error(exc):
+            job["task_started"] = False
+            job["rollback_errors"] = self._rollback_text_batch(
+                staged,
+                project,
             )
-        except Exception as exc:
-            self._text_batch_active.difference_update(keys)
-            rollback_errors = self._rollback_text_batch(staged)
-            message = str(exc)
-            if rollback_errors:
-                message += "\nОткат: " + "; ".join(rollback_errors)
-            self._update_project_status()
-            self.log(
-                "Проект: не удалось запустить сохранение файлов: %s"
-                % message
-            )
-            if on_done is not None:
-                on_done(False, message)
-            return False
-        return True
+            self._finish_text_batch(job, exc)
 
-    def _rollback_text_batch(self, staged):
-        """Вернуть черновики к снимкам; вызывается вне UI-цикла."""
+        launched = self._run_task(
+            work,
+            finish,
+            operation_key="project.text-batch:%s" % digest,
+            title=title,
+            owner=project.id,
+            on_error=start_error,
+        )
+        return launched is not False
+
+    def _rollback_text_batch(self, staged, project=None):
+        """Вернуть черновики к снимкам; вызывается вне UI-цикла.
+
+        Откат не перезаписывает черновик, который изменился после
+        подготовки снимка: более новая правка пользователя важнее.
+        """
         errors = []
         for item in reversed(staged):
             path = item["path"]
             try:
-                if item["snapshot"] is not None:
-                    self.project.restore_draft(item["snapshot"])
-                else:
-                    self.project.remove_draft(path)
+                self.project.rollback_text_draft(
+                    path,
+                    item.get("snapshot"),
+                    item.get("revision"),
+                    expected_project=project,
+                )
             except Exception as exc:
                 errors.append("%s: %s" % (path, exc))
         return errors
 
     def _finish_text_batch(self, job, error):
-        keys = job["keys"]
-        self._text_batch_active.difference_update(keys)
+        if job.get("completed"):
+            return
+        job["completed"] = True
+        queue = self._save_queue
+        keys = tuple(job["keys"])
+        project = job.get("project")
+        for key in keys:
+            queue.pop_job(key, job)
         staged = job["staged"]
         message = None
         ok = False
+        events = []
 
-        if error is None:
-            if not self.project.is_active:
-                message = "Проект закрыт во время сохранения"
-            elif self.project.active is not job.get("project"):
-                message = "Во время сохранения открыт другой проект"
-            else:
-                ok = True
-                for item in staged:
-                    if not self.project.mark_draft_saved(
-                        item["path"],
-                        item["revision"],
-                        item["saved_at"],
-                    ):
-                        ok = False
+        markers = {}
+        for key in keys:
+            marker = {"kind": "transition", "project": project}
+            queue.set_job(key, marker)
+            markers[key] = marker
+        try:
+            if error is None:
+                if not self.project.is_active:
+                    message = "Проект закрыт во время сохранения"
+                elif self.project.active is not project:
+                    message = "Во время сохранения открыт другой проект"
+                else:
+                    entries = [
+                        (
+                            item["path"],
+                            item["revision"],
+                            item["saved_at"],
+                        )
+                        for item in staged
+                    ]
+                    ok = self.project.mark_drafts_saved(entries)
+                    if ok:
+                        events = []
+                        for key, item in zip(keys, staged):
+                            sections, full = self.project.save_event_scope(
+                                getattr(project, "id", ""),
+                                "file",
+                                key,
+                                item["revision"],
+                            )
+                            events.append(
+                                SavedDraft(
+                                    kind="file",
+                                    key=key,
+                                    path=item["path"],
+                                    revision=int(item["revision"]),
+                                    size=len(item["text"]),
+                                    sections=sections,
+                                    full=full,
+                                )
+                            )
+                    else:
+                        changed = None
+                        for item in staged:
+                            draft = self.project.get_draft(item["path"])
+                            if (
+                                draft is None
+                                or int(draft.revision)
+                                != int(item["revision"])
+                            ):
+                                changed = item["path"]
+                                break
                         message = (
                             "Черновик изменён во время сохранения: %s"
-                            % item["path"].name
+                            % (changed or staged[0]["path"]).name
                         )
-                        break
-        else:
-            message = str(error)
-            rollback_errors = job.get("rollback_errors") or []
-            if rollback_errors:
-                message += "\nОткат: " + "; ".join(rollback_errors)
+            else:
+                message = str(error)
+                rollback_errors = job.get("rollback_errors") or []
+                if rollback_errors:
+                    message += "\nОткат: " + "; ".join(rollback_errors)
 
-        if ok:
-            for path, _text in job["files"]:
-                self._schedule_change_map(path)
+            if ok:
+                for path, _text in job["files"]:
+                    self._schedule_change_map("text", path)
+                try:
+                    self._invalidate_saved(events)
+                except Exception as exc:
+                    self.log(
+                        "Проект: не удалось сбросить кэш резолва: %s" % exc
+                    )
+                if self.window is not None:
+                    editor = getattr(self.window, "editor", None)
+                    if editor is not None:
+                        for path, text in job["files"]:
+                            try:
+                                editor.mark_clean(path, text)
+                            except Exception:
+                                pass
+                for event in events:
+                    self.events.publish(Events.PROJECT_SAVED, event)
+                self.log(
+                    "Проект: сохранены файлы: %s"
+                    % ", ".join(path.name for path, _ in job["files"])
+                )
+            elif message:
+                self.log("Проект: ошибка сохранения файлов: %s" % message)
+
+            self._notify_save_done(job.get("on_done"), ok, message)
+        finally:
+            for key in keys:
+                queue.pop_job(key, markers[key])
+
+        for key in keys:
+            pending = queue.pop_pending(key)
+            if pending is not None:
+                self._start_pending_text_save(key, pending)
+        self._update_project_status()
+        self._resume_patch_preview_after_save(project, error)
+        self._resume_pending_project_save(project)
+
+    def _flush_pending_text_saves(self, project=None):
+        """Перенести pending-текст в черновик перед закрытием/сменой."""
+        if project is None:
+            project = self.project.active
+        if project is None:
+            return
+        queue = self._save_queue
+        for key, request in queue.pending_items():
+            if request.get("project") is not project:
+                continue
+            queue.pop_pending(key, request)
+            if self.project.active is not project:
+                break
             try:
-                self._invalidate_paths(
-                    [path for path, _text in job["files"]],
+                self.project.update_draft(
+                    request["path"],
+                    request["text"],
+                    original_text=request.get("original_text"),
                 )
             except Exception as exc:
                 self.log(
-                    "Проект: не удалось сбросить кэш резолва: %s" % exc
+                    "Проект: не удалось применить отложенное сохранение "
+                    "%s: %s" % (Path(request["path"]).name, exc)
                 )
-            if self.window is not None:
-                editor = getattr(self.window, "editor", None)
-                if editor is not None:
-                    for path, text in job["files"]:
-                        try:
-                            editor.mark_clean(path, text)
-                        except Exception:
-                            pass
-            self.log(
-                "Проект: сохранены файлы: %s"
-                % ", ".join(path.name for path, _ in job["files"])
+                self._notify_save_done(
+                    request.get("on_done"),
+                    False,
+                    str(exc),
+                )
+
+    def _abandon_text_saves(
+        self,
+        project,
+        reason="Проект изменён во время сохранения",
+    ):
+        """Снять ещё не запущенные воркеры старого проекта."""
+        if project is None:
+            return
+        queue = self._save_queue
+        jobs = []
+        seen = set()
+        for key, job in queue.jobs_items():
+            if not isinstance(job, dict):
+                continue
+            if job.get("kind") == "transition":
+                continue
+            if job.get("project") is not project:
+                continue
+            if job.get("task_started"):
+                continue
+            if id(job) in seen:
+                continue
+            seen.add(id(job))
+            jobs.append(job)
+        for job in jobs:
+            if job.get("kind") == "batch":
+                job["completed"] = True
+                for key in job.get("keys", ()):
+                    queue.pop_job(key, job)
+            else:
+                key = job.get("key")
+                queue.pop_job(key, job)
+            self._notify_save_done(job.get("on_done"), False, reason)
+        for key, request in queue.pending_items():
+            if request.get("project") is not project:
+                continue
+            queue.pop_pending(key, request)
+            self._notify_save_done(
+                request.get("on_done"),
+                False,
+                reason,
             )
-        elif message:
-            self.log("Проект: ошибка сохранения файлов: %s" % message)
+        self._fail_save_waiters(project, reason)
 
-        callback = job.get("on_done")
-        if callback is not None:
-            try:
-                callback(ok, message)
-            except Exception:
-                logger.exception(
-                    "Ошибка обработчика фонового сохранения файлов"
-                )
+    def _start_deferred_text_saves(self):
+        """Запустить staged-записи, ждавшие окончания общего прохода."""
+        if self._text_save_blocked():
+            return
+        queue = self._save_queue
+        seen = set()
+        for key, job in queue.jobs_items():
+            if not isinstance(job, dict):
+                continue
+            kind = job.get("kind")
+            if kind == "transition" or job.get("task_started"):
+                continue
+            if id(job) in seen:
+                continue
+            seen.add(id(job))
+            if kind == "batch":
+                self._start_text_batch_job(job)
+            else:
+                self._start_text_job(job)
+            if self._text_save_blocked():
+                return
 
-        self._update_project_status()
-        self._resume_patch_preview_after_save(
-            job.get("project"),
-            error,
-        )
+    def _resume_pending_project_save(self, project=None):
+        """Запустить отложенный общий проход, когда текст уже записан."""
+        if not self._autosave_pending:
+            return
+        if self._save_queue.activation_active:
+            return
+        queue = self._save_queue
+        if (
+            self._save_queue.autosave_running
+            or self._close_flush_active()
+            or queue.has_jobs()
+            or queue.has_pending()
+        ):
+            return
+        pending = self._autosave_pending_project or project
+        reason = self._save_pending_reason or "autosave"
+        self._autosave_pending = False
+        self._autosave_pending_project = None
+        self._save_pending_reason = ""
+        if (
+            pending is None
+            or not self.project.is_active
+            or self.project.active is not pending
+        ):
+            return
+        self.request_project_save(reason)
 
     def register_project_asset_type(self, asset_type, owner=None):
         """Зарегистрировать тип двоичного ресурса от имени модуля."""
@@ -924,12 +1326,96 @@ class ProjectControllerMixin:
     def read_file_view(self, path, data=None):
         return self.file_readers.read(path, data)
 
-    def read_project_asset(self, path):
-        """Текущие байты двоичного черновика активного проекта."""
-        if not self.project.is_active:
-            return None
-        draft = self.project.get_asset_draft(path)
-        return draft.current_bytes if draft is not None else None
+    def _register_save_waiter(
+        self,
+        project,
+        kind,
+        path,
+        revision,
+        on_done,
+    ):
+        if on_done is None:
+            return
+        self._save_queue.add_waiter(
+            {
+                "project": project,
+                "kind": str(kind),
+                "path": Path(path),
+                "revision": int(revision),
+                "on_done": on_done,
+            }
+        )
+
+    def _fail_save_waiters(self, project, message):
+        for waiter in self._save_queue.clear_waiters(project):
+            self._notify_save_done(
+                waiter.get("on_done"),
+                False,
+                message,
+            )
+
+    def _resolve_save_waiters(
+        self,
+        project,
+        saved,
+        error,
+        *,
+        more_pending=False,
+    ):
+        events = list(saved or ())
+        for waiter in self._save_queue.waiters_for(project):
+            callback = waiter.get("on_done")
+            if error is not None:
+                self._save_queue.remove_waiter(waiter)
+                self._notify_save_done(callback, False, str(error))
+                continue
+            kind = waiter.get("kind", "")
+            path = Path(waiter.get("path"))
+            key = self.paths.key(path)
+            revision = int(waiter.get("revision", 0))
+            matched = False
+            for event in events:
+                if getattr(event, "kind", "") != kind:
+                    continue
+                if kind == "asset":
+                    event_path = getattr(event, "path", None)
+                    if (
+                        event_path is None
+                        or self.paths.key(event_path) != key
+                    ):
+                        continue
+                if int(getattr(event, "revision", 0)) >= revision:
+                    matched = True
+                    break
+            if matched:
+                self._save_queue.remove_waiter(waiter)
+                self._notify_save_done(callback, True, None)
+                continue
+            if more_pending:
+                continue
+            if kind == "asset":
+                draft = (
+                    self.project.get_asset_draft(path)
+                    if (
+                        self.project.is_active
+                        and self.project.active is project
+                    )
+                    else None
+                )
+                if (
+                    draft is not None
+                    and not draft.is_dirty
+                    and int(draft.revision) >= revision
+                ):
+                    self._save_queue.remove_waiter(waiter)
+                    self._notify_save_done(callback, True, None)
+                    continue
+            self._save_queue.remove_waiter(waiter)
+            self._notify_save_done(
+                callback,
+                False,
+                "Черновик изменён во время сохранения",
+            )
 
     def update_project_asset(self, path, data):
         """Обновить двоичный черновик в памяти."""
@@ -950,34 +1436,78 @@ class ProjectControllerMixin:
         self._update_project_status()
         return True
 
-    def save_project_asset(self, path, data=None):
-        """Записать двоичный черновик в каталог проекта сейчас."""
+    def save_project_asset(self, path, data=None, *, on_done=None):
+        """Единственный вход сохранения asset-черновика (async).
+
+        Один вызов обновляет черновик переданными ``data`` (или берёт уже
+        обновлённый) и ставит запись JSON в общую очередь сохранения
+        :meth:`request_project_save` (``SavedDraft kind="asset"`` с
+        ``revision``/``size``). ``on_done(ok, error)`` вызывается в
+        UI-потоке после фактической записи или ошибки.
+        """
         if not self.project.is_active:
-            self.set_status(
-                "Создайте проект, чтобы сохранять ресурсы",
-                7000,
-            )
+            message = "Создайте проект, чтобы сохранять ресурсы"
+            self.set_status(message, 7000)
+            self._notify_save_done(on_done, False, message)
             return False
 
+        path = Path(path)
         try:
-            draft = self.project.save_asset_draft(path, data)
+            if data is None:
+                draft = self.project.get_asset_draft(path)
+                if draft is None:
+                    raise ProjectError(
+                        "Двоичный черновик не найден: %s" % path
+                    )
+            else:
+                previous = self.project.get_asset_draft(path)
+                previous_revision = (
+                    int(previous.revision)
+                    if previous is not None
+                    else None
+                )
+                draft = self.project.update_asset_draft(path, data)
+                if (
+                    previous is None
+                    or int(draft.revision) != previous_revision
+                ):
+                    self._mark_patch_preview_stale()
         except ProjectError as exc:
             self.show_error(str(exc))
+            self._notify_save_done(on_done, False, str(exc))
             return False
 
-        saved = SavedDraft(
-            kind="asset",
-            key=self.project.path_key(draft.path),
-            path=draft.path,
-        )
-        self.events.publish(Events.PROJECT_SAVED, saved)
-        self.set_status(
-            "Сохранено в проекте: %s" % Path(path).name,
-            5000,
-        )
-        self.log("Проект: сохранён ресурс %s" % Path(path).name)
         self._update_project_status()
-        return True
+        if (
+            not self.project.has_dirty()
+            and not self.project.has_pending_cleanup()
+        ):
+            self._notify_save_done(on_done, True, None)
+            return True
+        project = self.project.active
+        self._register_save_waiter(
+            project,
+            "asset",
+            path,
+            draft.revision,
+            on_done,
+        )
+        started = bool(self.request_project_save("manual"))
+        if not started and on_done is not None:
+            for waiter in self._save_queue.waiters_for(project):
+                if (
+                    waiter.get("path") == path
+                    and waiter.get("kind") == "asset"
+                    and waiter.get("on_done") is on_done
+                ):
+                    self._save_queue.remove_waiter(waiter)
+                    self._notify_save_done(
+                        on_done,
+                        False,
+                        "Не удалось поставить сохранение в очередь",
+                    )
+                    break
+        return started
 
     def project_asset_drafts(self):
         """Двоичные черновики активного проекта."""
@@ -1041,7 +1571,7 @@ class ProjectControllerMixin:
         """Сохранить изменения, зафиксированные при закрытии вкладки."""
         if self._closing:
             return 0
-        if self._project_activation_running:
+        if self._save_queue.activation_active:
             return 0
         if not self.project.is_active:
             return 0
@@ -1061,19 +1591,55 @@ class ProjectControllerMixin:
 
         return self.request_project_save("manual")
 
-    def document_text(self, path):
-        """Текст файла для редактора: черновик проекта или оригинал."""
+    def read_effective_text(self, path):
+        """Итоговый текст файла: черновик проекта или оригинал.
+
+        Единственный канонический вход чтения текста. Пустой черновик
+        возвращается как ``text == ""`` с ``has_draft=True`` и не
+        подменяется оригиналом с диска.
+        """
         path = Path(path)
         if self.project.is_active:
             text = self.project.get_text(path)
             if text is not None:
-                return text
+                return EffectiveText(
+                    text=str(text),
+                    has_draft=True,
+                    exists=True,
+                )
         try:
             if path.suffix.lower() == ".xml":
-                return self.services.tree.read_xml_text(path)
-            return self.services.tree.read_text(path)
-        except OSError:
-            return ""
+                text = self.services.tree.read_xml_text(path)
+            else:
+                text = self.services.tree.read_text(path)
+        except FileNotFoundError:
+            return EffectiveText(text="", has_draft=False, exists=False)
+        return EffectiveText(text=str(text), has_draft=False, exists=True)
+
+    def read_effective_bytes(self, path):
+        """Итоговые байты файла: двоичный черновик проекта или оригинал.
+
+        Единственный канонический вход чтения двоичных данных. Пустой
+        черновик возвращается как ``data == b""`` с ``has_draft=True``.
+        """
+        path = Path(path)
+        if self.project.is_active:
+            draft = self.project.get_asset_draft(path)
+            if draft is not None:
+                return EffectiveBytes(
+                    data=bytes(draft.current_bytes),
+                    has_draft=True,
+                    exists=True,
+                )
+        try:
+            data = self.services.tree.read_bytes(path)
+        except FileNotFoundError:
+            return EffectiveBytes(data=b"", has_draft=False, exists=False)
+        return EffectiveBytes(
+            data=bytes(data),
+            has_draft=False,
+            exists=True,
+        )
 
     def document_original_text(self, path):
         """Исходный текст файла до правок проекта (для меток изменений)."""
@@ -1096,8 +1662,25 @@ class ProjectControllerMixin:
     def on_document_changed(self, path, text):
         if not self.project.is_active:
             return
+        original_text = None
+        editor = self._editor_widget()
+        if editor is not None:
+            try:
+                original_text = editor.baseline_for_path(
+                    path,
+                    key=self.paths.key,
+                )
+            except Exception:
+                original_text = None
         try:
-            self.project.update_draft(path, text)
+            if original_text is None:
+                self.project.update_draft(path, text)
+            else:
+                self.project.update_draft(
+                    path,
+                    text,
+                    original_text=original_text,
+                )
         except ProjectError as exc:
             self.log("Проект: не удалось обновить черновик: %s" % exc)
             return
@@ -1129,7 +1712,10 @@ class ProjectControllerMixin:
             return 0
 
         if document is not None:
-            if not self._persist_resolved_document(document):
+            if not self._persist_resolved_document(
+                document,
+                mark_preview_stale=False,
+            ):
                 self.set_status(
                     "Не удалось сохранить resolved-документ",
                     6000,
@@ -1179,8 +1765,25 @@ class ProjectControllerMixin:
         # перетёрт более старым содержимым редактора.
         self._flush_editor_pending([path])
         if text is not None:
+            original_text = None
+            editor = self._editor_widget()
+            if editor is not None:
+                try:
+                    original_text = editor.baseline_for_path(
+                        path,
+                        key=self.paths.key,
+                    )
+                except Exception:
+                    original_text = None
             try:
-                self.project.update_draft(path, str(text))
+                if original_text is None:
+                    self.project.update_draft(path, str(text))
+                else:
+                    self.project.update_draft(
+                        path,
+                        str(text),
+                        original_text=original_text,
+                    )
             except ProjectError as exc:
                 self.show_error(str(exc))
                 return 0
@@ -1233,7 +1836,7 @@ class ProjectControllerMixin:
     def _begin_project_activation(self):
         # Закрытие вкладок при смене проекта не должно запускать
         # сохранение старого проекта.
-        self._project_activation_running = True
+        self._save_queue.activation_active = True
         # Правка, ещё не доехавшая из редактора, относится к старому
         # проекту: фиксируем её до close()/load().
         self._flush_editor_pending()
@@ -1242,17 +1845,21 @@ class ProjectControllerMixin:
         # гарантирует, что он не запишет старый снимок после flush().
         project = self.project.active
         if project is not None:
+            # Pending-замена текста ещё не применена к черновику:
+            # переносим её до close()/flush(), чтобы не потерять.
+            self._flush_pending_text_saves(project)
             try:
                 self.tasks.cancel_owner(project.id)
             except Exception:
                 pass
+            self._abandon_text_saves(project)
         self._autosave_pending = False
         self._autosave_pending_project = None
         self._set_project_loading(True)
 
     def _end_project_activation(self):
         self._set_project_loading(False)
-        self._project_activation_running = False
+        self._save_queue.activation_active = False
 
     # -------------------------------------------------- сессия вкладок
     def _editor_widget(self):
@@ -1260,40 +1867,22 @@ class ProjectControllerMixin:
             return None
         return getattr(self.window, "editor", None)
 
-    def _capture_open_tabs(self):
-        """Снять снимок открытых вкладок без записи в проект.
-
-        Нужен при создании проекта: даже если активного проекта ещё нет,
-        пользовательские вкладки нельзя терять. Снимок используется для
-        инвалидации и последующего переназначения, а не как источник истины.
-        """
-        editor = self._editor_widget()
-        collector = getattr(editor, "session_tabs", None)
-        if not callable(collector):
-            return []
-        try:
-            return list(collector() or ())
-        except Exception:
-            logger.exception("Не удалось снять снимок открытых вкладок")
-            return []
-
-    def _save_open_tabs(self):
-        """Сохранить открытые вкладки в каталог активного проекта."""
-        if not self.project.is_active:
+    def _save_project_tabs_worker(self, project, tabs, log=None):
+        """Записать вкладки проекта из фоновой задачи (не из UI-потока)."""
+        if project is None or tabs is None:
             return False
-        editor = self._editor_widget()
-        collector = getattr(editor, "session_tabs", None)
-        saver = getattr(self.project, "save_tabs", None)
-        if not callable(collector) or not callable(saver):
+        if self.project.active is not project:
             return False
-
         try:
-            saver(collector())
-        except Exception:
+            return bool(self.project.save_tabs(tabs))
+        except Exception as exc:
             logger.exception("Не удалось сохранить открытые вкладки")
-            self.log("Проект: не удалось сохранить открытые вкладки")
+            if log is not None:
+                log(
+                    "Проект: не удалось сохранить открытые вкладки: %s"
+                    % exc
+                )
             return False
-        return True
 
     def _reset_editor_tabs(self):
         """Закрыть вкладки прошлого проекта перед восстановлением новых."""
@@ -1345,7 +1934,9 @@ class ProjectControllerMixin:
             key = self.paths.key(source_path)
             pending.setdefault(key, []).append(tab_id)
             try:
-                opened = bool(self.request_open_file(source_path))
+                opened = bool(
+                    self.open_document(source_path, context="view")
+                )
             except Exception:
                 logger.exception(
                     "Не удалось переназначить вкладку %s на проект",
@@ -1403,24 +1994,19 @@ class ProjectControllerMixin:
             if tab_id == str(new_tab_id or "") or editor.has_tab(tab_id):
                 marker(tab_id, False)
 
-    def _restore_editor_tabs(self):
-        """Восстановить вкладки, сохранённые в активном проекте.
+    def _restore_editor_tabs(self, records):
+        """Восстановить вкладки проекта из уже прочитанных в фоне записей.
 
-        Файловые вкладки восстанавливаются штатным маршрутом открытия
-        (``request_open_file`` → ``FileOpenRouter``): обработчик сам решает,
+        Чтение ``tabs.json`` выполняет фоновая задача загрузки проекта;
+        UI-поток получает готовый список и только строит вкладки.
+        Файловые вкладки восстанавливаются каноническим открытием
+        (``open_document`` → ``FileOpenRouter``): обработчик сам решает,
         raw это или resolved, запускает фоновые задачи и передаёт карту
         изменений. Прямой показ текста здесь был бы вторым путём открытия.
         """
         editor = self._editor_widget()
         if editor is None:
             return
-
-        loader = getattr(self.project, "load_tabs", None)
-        try:
-            records = loader() if callable(loader) else []
-        except Exception:
-            logger.exception("Не удалось прочитать вкладки проекта")
-            records = []
 
         prepared = []
         for record in records:
@@ -1579,7 +2165,13 @@ class ProjectControllerMixin:
             return
 
         try:
-            opened = bool(self.request_open_file(source_path, quiet=True))
+            opened = bool(
+                self.open_document(
+                    source_path,
+                    context="view",
+                    quiet=True,
+                )
+            )
         except Exception:
             logger.exception(
                 "Не удалось восстановить вкладку через маршрут открытия: %s",
@@ -1600,19 +2192,16 @@ class ProjectControllerMixin:
         label = str(
             state.get("label") or record.get("title") or source_path
         )
-        change_ranges = self.document_change_ranges(source_path)
         try:
             shown = bool(
-                editor.show_text(
-                    self.document_text(source_path),
+                self.show_raw_text(
+                    self.read_effective_text(source_path).text,
                     label,
                     readonly=bool(state.get("readonly", False)),
                     source_path=source_path,
                     notice=state.get("notice") or None,
                     tab_id=tab_id,
                     owner=record.get("owner") or None,
-                    baseline_text=self.document_original_text(source_path),
-                    change_ranges=change_ranges,
                 )
             )
         except Exception:
@@ -1627,8 +2216,8 @@ class ProjectControllerMixin:
                 % (record.get("title") or source_path)
             )
             return
-        if change_ranges is None:
-            self._schedule_change_map(Path(source_path))
+        if self.document_change_ranges(source_path) is None:
+            self._schedule_change_map("text", Path(source_path))
 
     def _restore_resolved_tab(self, record):
         editor = self._editor_widget()
@@ -1647,7 +2236,7 @@ class ProjectControllerMixin:
         if source_path:
             # Текст resolved-вкладки не хранится отдельно: при отсутствии
             # черновика собираем его заново штатным обработчиком файла.
-            self.request_open_file(source_path)
+            self.open_document(source_path, context="view")
             self._restore_tab_title(editor, record)
             return True
 
@@ -1683,15 +2272,23 @@ class ProjectControllerMixin:
         if callable(opener):
             opener(tab_id, title, owner=owner)
 
-    def _activate_project_state(self, project, message, preserve_tabs=None):
+    def _activate_project_state(
+        self,
+        project,
+        message,
+        preserve_tabs=None,
+        saved_tabs=None,
+    ):
         """Привести VFS и вкладки к состоянию активированного проекта.
 
         Вызывается между :meth:`_begin_project_activation` и
         :meth:`_end_project_activation`, пока правка ещё заблокирована.
         ``preserve_tabs`` используется при создании проекта: вкладки не
-        закрываются, а инвалидируются и переназначаются.
+        закрываются, а инвалидируются и переназначаются. ``saved_tabs`` —
+        записи, прочитанные фоновой задачей загрузки; UI-поток не читает
+        ``tabs.json`` сам.
         """
-        self._restore_project_virtual_files()
+        self._restore_project_virtual_files(invalidate=False)
         self._invalidate_project_cache()
         self._update_project_status()
         # Сначала освобождаем старые живые документы, затем заново
@@ -1707,18 +2304,21 @@ class ProjectControllerMixin:
         if preserve_tabs is None:
             # Загрузка проекта: вкладки принадлежат конкретному проекту,
             # поэтому старые закрываем и восстанавливаем сохранённые.
+            # Повторно обновлять закрытые вкладки не нужно — иначе одна
+            # и та же resolved-вкладка восстановится дважды.
             self._reset_editor_tabs()
-        try:
-            self._reload_open_documents()
-        except Exception:
-            logger.exception("Не удалось обновить открытые документы")
-            self.log(
-                "Проект: не удалось обновить открытые документы "
-                "(crash.log)"
-            )
+        else:
+            try:
+                self._reload_open_documents()
+            except Exception:
+                logger.exception("Не удалось обновить открытые документы")
+                self.log(
+                    "Проект: не удалось обновить открытые документы "
+                    "(crash.log)"
+                )
         self._start_project_prebuild()
         if preserve_tabs is None:
-            self._restore_editor_tabs()
+            self._restore_editor_tabs(saved_tabs or ())
         elif preserve_tabs:
             self._reassign_open_tabs(preserve_tabs)
         else:
@@ -1758,8 +2358,12 @@ class ProjectControllerMixin:
         нет и сборка не идёт; ``()`` — дерево готово и не пересобирается;
         иначе — ключ операции, после которой можно продолжать.
         """
-        if self.operations.is_active("vfs.rebuild"):
-            return ("vfs.rebuild",)
+        dependencies = active_vfs_dependencies(
+            self.operations,
+            include_prebuild=False,
+        )
+        if dependencies:
+            return dependencies
         if self.has_forest():
             return ()
         return None
@@ -1780,11 +2384,7 @@ class ProjectControllerMixin:
         который использует патч-конвейер. ``None`` — дерева нет и
         сборка не идёт; ``()`` — можно строить сразу.
         """
-        dependencies = tuple(
-            key
-            for key in ("vfs.rebuild", "vfs.prebuild")
-            if self.operations.is_active(key)
-        )
+        dependencies = active_vfs_dependencies(self.operations)
         if dependencies:
             return dependencies
         if self.has_forest():
@@ -1839,8 +2439,8 @@ class ProjectControllerMixin:
             self._require_project_tree()
             return
 
-        open_tabs = self._capture_open_tabs()
-        self._save_open_tabs()
+        open_tabs = self._collect_open_tabs()
+        previous_project = self.project.active
         activation_started = [False]
         activation_finished = [False]
         activation_ready = threading.Event()
@@ -1862,6 +2462,11 @@ class ProjectControllerMixin:
                 raise RuntimeError(
                     "UI не подтвердил начало активации проекта"
                 )
+            self._save_project_tabs_worker(
+                previous_project,
+                open_tabs,
+                log,
+            )
             return self.project.create(
                 name,
                 [],
@@ -1902,23 +2507,24 @@ class ProjectControllerMixin:
         if dependency:
             self.set_status("Создание проекта: ожидание сборки VFS…")
 
-        try:
-            self.tasks.run(
-                work,
-                on_done=done,
-                on_log=on_log,
-                operation_key="project.create",
-                title="Создание проекта",
-                depends_on=self._project_tree_dependency_provider(),
-                owner=PLATFORM_OWNER,
-            )
-        except Exception as exc:
+        def start_error(exc):
             activation_finished[0] = True
             if activation_started[0]:
                 self._end_project_activation()
             self.show_error(
                 "Не удалось запустить создание проекта: %s" % exc
             )
+
+        self._run_task(
+            work,
+            done,
+            on_log=on_log,
+            operation_key="project.create",
+            title="Создание проекта",
+            depends_on=self._project_tree_dependency_provider(),
+            owner=PLATFORM_OWNER,
+            on_error=start_error,
+        )
 
     def load_project(self):
         """Загрузить проект в фоне.
@@ -1969,20 +2575,22 @@ class ProjectControllerMixin:
             self._open_project_load_dialog(projects)
 
         self.set_status("Поиск проектов…")
-        try:
-            self.tasks.run(
-                work,
-                on_done=done,
-                owner=PLATFORM_OWNER,
-                operation_key="project.list",
-                title="Поиск проектов",
-            )
-        except Exception as exc:
+
+        def start_error(exc):
             self.set_status("Ошибка поиска проектов")
             self.log("Проект: не удалось запустить поиск: %s" % exc)
             self.show_error(
                 "Не удалось запустить поиск проектов: %s" % exc
             )
+
+        self._run_task(
+            work,
+            done,
+            owner=PLATFORM_OWNER,
+            operation_key="project.list",
+            title="Поиск проектов",
+            on_error=start_error,
+        )
 
     def _open_project_load_dialog(self, projects):
         if not projects:
@@ -2010,7 +2618,7 @@ class ProjectControllerMixin:
         owner = (
             current.id if current is not None else PLATFORM_OWNER
         )
-        self._save_open_tabs()
+        open_tabs = self._collect_open_tabs()
         self._begin_project_activation()
         if dependency:
             self.set_status(
@@ -2018,9 +2626,11 @@ class ProjectControllerMixin:
             )
 
         def work(log):
-            return self.project.load(project_id)
+            self._save_project_tabs_worker(current, open_tabs, log)
+            loaded = self.project.load(project_id)
+            return loaded, self.project.load_tabs()
 
-        def done(project, error):
+        def done(result, error):
             try:
                 if getattr(self, "_closing", False):
                     # Окно уже закрывается: не показываем ошибку и не
@@ -2035,6 +2645,7 @@ class ProjectControllerMixin:
                     )
                     self.show_error(str(error))
                     return
+                project, saved_tabs = result
                 if not self.has_forest():
                     self.show_error(
                         "Дерево не построено: проект не активирован."
@@ -2043,6 +2654,7 @@ class ProjectControllerMixin:
                 self._activate_project_state(
                     project,
                     "Проект загружен: %s" % project.name,
+                    saved_tabs=saved_tabs,
                 )
             finally:
                 self._end_project_activation()
@@ -2051,21 +2663,22 @@ class ProjectControllerMixin:
                     if callable(close):
                         close()
 
-        try:
-            self.tasks.run(
-                work,
-                on_done=done,
-                on_log=self.log,
-                operation_key="project.load",
-                title="Загрузка проекта",
-                depends_on=self._project_tree_dependency_provider(),
-                owner=owner,
-            )
-        except Exception as exc:
+        def start_error(exc):
             self._end_project_activation()
             self.show_error(
                 "Не удалось запустить загрузку проекта: %s" % exc
             )
+
+        self._run_task(
+            work,
+            done,
+            on_log=self.log,
+            operation_key="project.load",
+            title="Загрузка проекта",
+            depends_on=self._project_tree_dependency_provider(),
+            owner=owner,
+            on_error=start_error,
+        )
 
     def _delete_project(self):
         project = self.project.active
@@ -2101,25 +2714,27 @@ class ProjectControllerMixin:
                     if callable(close):
                         close()
 
-        try:
-            self.tasks.run(
-                work,
-                on_done=done,
-                owner=project.id,
-                operation_key=operation_key,
-                title="Удаление проекта",
-            )
-        except Exception as exc:
+        def start_error(exc):
             self._end_project_activation()
             self.show_error(
                 "Не удалось запустить удаление проекта: %s" % exc
             )
+
+        launched = self._run_task(
+            work,
+            done,
+            owner=project.id,
+            operation_key=operation_key,
+            title="Удаление проекта",
+            on_error=start_error,
+        )
+        if launched is False:
             return False
         self.set_status("Удаление проекта…")
         return True
 
     def _after_project_deleted(self):
-        self._restore_project_virtual_files()
+        self._restore_project_virtual_files(invalidate=False)
         self._invalidate_resolver_cache()
         self._update_project_status()
         self.events.publish(
@@ -2189,6 +2804,13 @@ class ProjectControllerMixin:
         )
 
     def _reload_open_documents(self):
+        """Перезагрузить открытые вкладки из активного проекта.
+
+        Resolved-вкладки обновляются одним проходом по id вкладок:
+        каждая вкладка обрабатывается ровно один раз через
+        ``refresh_resolved_view`` с сохранением насечек, источников,
+        dirty и позиции просмотра.
+        """
         if self.window is None:
             return
         self._flush_editor_pending()
@@ -2197,7 +2819,7 @@ class ProjectControllerMixin:
             return
 
         for path in editor.open_paths():
-            text = self.document_text(path)
+            text = self.read_effective_text(path).text
             editor.reload_path(
                 path,
                 text,
@@ -2206,110 +2828,93 @@ class ProjectControllerMixin:
             )
             editor.mark_clean(path, text)
 
-        handled = set()
-        for tab_id, document in list(self._resolved_documents.items()):
-            draft = self.project.get_resolved_draft(tab_id)
-            if draft is None:
-                continue
-            document.apply(
-                ResetIntent(
-                    draft.current_text,
-                    line_sources=draft.line_sources,
-                    saved_text=draft.saved_text,
-                    original_text=draft.original_text,
-                    persist=False,
-                )
-            )
-            view = editor.get_tab(tab_id)
-            if view is not None and hasattr(view, "set_content"):
-                view.set_content(
-                    document.current_text,
-                    document.line_sources,
-                    document.root_path,
-                )
-                view.set_dirty_state(document.is_dirty)
-                set_tab_busy = getattr(editor, "set_tab_busy", None)
-                if callable(set_tab_busy):
-                    set_tab_busy(tab_id, False)
-            editor.set_tab_dirty(tab_id, document.is_dirty)
-            handled.add(tab_id)
+        from ..editor import ResolvedView
 
-        for tab_id, view in editor.resolved_tabs():
-            if tab_id in handled:
-                continue
-            draft = self.project.get_resolved_draft(tab_id)
+        resolved_views = {
+            str(tab_id): view
+            for tab_id, view in editor.resolved_tabs()
+            if isinstance(view, ResolvedView)
+        }
+        live_documents = self._resolved_documents
+        tab_ids = list(live_documents)
+        for tab_id in resolved_views:
+            if tab_id not in live_documents:
+                tab_ids.append(tab_id)
+
+        for tab_id in tab_ids:
+            view = resolved_views.get(str(tab_id))
+            draft = (
+                self.project.get_resolved_draft(tab_id)
+                if self.project.is_active
+                else None
+            )
+
             if draft is None:
-                unbind = getattr(view, "unbind_document", None)
-                if callable(unbind):
-                    unbind()
+                if view is None:
+                    continue
+                view.unbind_document()
                 # Без черновика правки сохранить некуда: оставляем
                 # вкладку только для чтения, иначе пользователь
                 # редактирует текст, который молча потеряется.
-                supported = getattr(
-                    view,
-                    "set_editing_supported",
-                    None,
-                )
-                if callable(supported):
-                    supported(False)
-                set_editable = getattr(view, "set_editable", None)
-                if callable(set_editable):
-                    set_editable(False)
-                set_tab_busy = getattr(editor, "set_tab_busy", None)
-                if callable(set_tab_busy):
-                    set_tab_busy(tab_id, True)
+                view.set_editing_supported(False)
+                view.set_editable(False)
+                editor.set_tab_busy(tab_id, True)
                 # Черновика в новом проекте нет, но сам корень может
                 # принадлежать ему: соберём вкладку заново в фоне, чтобы
                 # она стала проектной, а не осталась «устаревшей».
-                refresh = getattr(
-                    self,
-                    "_refresh_orphan_resolved_tab",
-                    None,
+                refreshed = bool(
+                    self._refresh_orphan_resolved_tab(tab_id, view)
                 )
-                refreshed = False
-                if callable(refresh):
-                    refreshed = bool(refresh(tab_id, view))
-                if not refreshed and callable(set_tab_busy):
+                if not refreshed:
                     # Пересборка невозможна (корень вне проекта или VFS
                     # ещё не готов). Не оставляем вкладку с вечными
                     # «часиками»: она остаётся нередактируемой, но busy
                     # снимается.
-                    set_tab_busy(tab_id, False)
+                    editor.set_tab_busy(tab_id, False)
                 editor.set_tab_dirty(tab_id, False)
                 continue
 
-            document_format = (
-                "xml"
-                if Path(draft.root_path).suffix.lower() == ".xml"
-                else "ltx"
-            )
-            document = self._ensure_resolved_document(
-                tab_id,
-                root_path=draft.root_path,
-                title=draft.title,
-                text=draft.current_text,
-                line_sources=draft.line_sources,
-                document_format=document_format,
-            )
+            document = live_documents.get(tab_id)
             if document is None:
-                continue
-            if getattr(view, "document", None) is not document:
-                view.bind_document(document)
-            supported = getattr(view, "set_editing_supported", None)
-            if callable(supported):
-                supported(True)
-            set_editable = getattr(view, "set_editable", None)
-            if callable(set_editable):
-                set_editable(self.can_edit_documents())
-            set_tab_busy = getattr(editor, "set_tab_busy", None)
-            if callable(set_tab_busy):
-                set_tab_busy(tab_id, False)
-            view.set_content(
-                document.current_text,
-                document.line_sources,
-                document.root_path,
-            )
-            view.set_dirty_state(document.is_dirty)
+                if view is None:
+                    continue
+                document = self._ensure_resolved_document(
+                    tab_id,
+                    root_path=draft.root_path,
+                    title=draft.title,
+                    text=draft.current_text,
+                    line_sources=draft.line_sources,
+                    document_format=self._resolved_document_format(
+                        draft.root_path
+                    ),
+                )
+                if document is None:
+                    continue
+            else:
+                document.apply(
+                    ResetIntent(
+                        draft.current_text,
+                        line_sources=draft.line_sources,
+                        saved_text=draft.saved_text,
+                        original_text=draft.original_text,
+                        persist=False,
+                    )
+                )
+
+            if view is not None:
+                if view.document is not document:
+                    view.bind_document(document)
+                view.set_editing_supported(True)
+                view.set_editable(self.can_edit_documents())
+                self.refresh_resolved_view(
+                    view,
+                    document.current_text,
+                    document.line_sources,
+                    document.root_path,
+                    change_ranges=self._resolved_change_ranges(tab_id),
+                    dirty=document.is_dirty,
+                )
+                editor.set_tab_busy(tab_id, False)
             editor.set_tab_dirty(tab_id, document.is_dirty)
 
     def autosave_project(self):
@@ -2328,7 +2933,11 @@ class ProjectControllerMixin:
         if project is None:
             return 0
 
-        if self._autosave_running:
+        if (
+            self._save_queue.autosave_running
+            or self._save_queue.has_jobs()
+            or self._save_queue.has_pending()
+        ):
             self._autosave_pending = True
             self._autosave_pending_project = project
             if reason == "manual" or not self._save_pending_reason:
@@ -2357,7 +2966,7 @@ class ProjectControllerMixin:
         elif reason == "tab_close":
             self.set_status("Сохранение изменений закрытой вкладки…")
 
-        self._autosave_running = True
+        self._save_queue.autosave_running = True
         self._autosave_project = project
         self._autosave_pending = False
         self._autosave_pending_project = None
@@ -2377,28 +2986,30 @@ class ProjectControllerMixin:
                 should_stop=self._task_cancelled,
             )
 
-        try:
-            self.tasks.run(
-                work,
-                on_done=lambda saved, err: self._on_autosave_done(
-                    project,
-                    saved,
-                    err,
-                    reason,
-                    tab_edit_states,
-                ),
-                operation_key="project.autosave:%s" % project.id,
-                title=title,
-                owner=project.id,
-            )
-        except Exception as exc:
-            self._autosave_running = False
+        def start_error(exc):
+            self._save_queue.autosave_running = False
             self._autosave_project = None
             self._save_reason = ""
             self._update_project_status()
             self.log(
                 "Проект: не удалось запустить сохранение: %s" % exc
             )
+
+        launched = self._run_task(
+            work,
+            lambda saved, err: self._on_autosave_done(
+                project,
+                saved,
+                err,
+                reason,
+                tab_edit_states,
+            ),
+            operation_key="project.autosave:%s" % project.id,
+            title=title,
+            owner=project.id,
+            on_error=start_error,
+        )
+        if launched is False:
             return 0
         return count
 
@@ -2410,12 +3021,17 @@ class ProjectControllerMixin:
         reason="autosave",
         tab_edit_states=None,
     ):
-        self._autosave_running = False
+        self._save_queue.autosave_running = False
         self._autosave_project = None
         self._save_reason = ""
 
         # События старого проекта не применяются и не публикуются:
         # подписчики не должны видеть чужой PROJECT_SAVED.
+        more_pending = bool(
+            self._autosave_pending
+            or self._save_queue.has_jobs()
+            or self._save_queue.has_pending()
+        )
         if self.project.active is project:
             if err is not None:
                 if reason in ("manual", "tab_close"):
@@ -2431,6 +3047,17 @@ class ProjectControllerMixin:
                 )
             elif reason == "manual":
                 self.set_status("Нечего сохранять: изменений нет", 4000)
+            self._resolve_save_waiters(
+                project,
+                saved,
+                err,
+                more_pending=more_pending,
+            )
+        else:
+            self._fail_save_waiters(
+                project,
+                "Во время сохранения открыт другой проект",
+            )
 
         pending_reason = self._save_pending_reason or "autosave"
         if self._autosave_pending:
@@ -2445,6 +3072,7 @@ class ProjectControllerMixin:
         else:
             self._save_pending_reason = ""
 
+        self._start_deferred_text_saves()
         self._update_project_status()
         self._resume_patch_preview_after_save(project, err)
 
@@ -2460,6 +3088,7 @@ class ProjectControllerMixin:
         events = [
             event for event in saved
             if self._autosave_event_exists(event)
+            and self._saved_event_current(event)
         ]
         if not events:
             return
@@ -2477,13 +3106,19 @@ class ProjectControllerMixin:
                 elif event.kind == "resolved":
                     if not self._resolved_saved_current(event):
                         continue
+                    draft = self.project.get_resolved_draft(event.key)
+                    if draft is None:
+                        continue
+                    saved_text = draft.current_text
                     document = self._resolved_documents.get(str(event.key))
                     if document is not None:
+                        # Устаревший текст не должен переносить baseline
+                        # документа: mark_saved проверяет актуальность.
+                        document.mark_saved(saved_text)
                         self.window.editor.mark_tab_clean(
                             event.key,
-                            document.current_text,
+                            saved_text,
                         )
-                        document.mark_saved()
                         view = self.window.editor.get_tab(document.tab_id)
                         if view is not None and hasattr(
                             view,
@@ -2491,7 +3126,7 @@ class ProjectControllerMixin:
                         ):
                             # Документ — источник истины; view не должен
                             # заново копировать многомегабайтный текст.
-                            view.set_dirty_state(False)
+                            view.set_dirty_state(document.is_dirty)
                     else:
                         self.window.editor.mark_tab_clean(event.key)
             if saved_texts:
@@ -2575,6 +3210,26 @@ class ProjectControllerMixin:
             and not draft.is_dirty
         )
 
+    def _asset_saved_current(self, event) -> bool:
+        draft = self.project.get_asset_draft(event.path)
+        if draft is None:
+            return False
+        return (
+            int(draft.revision) == int(event.revision)
+            and not draft.is_dirty
+        )
+
+    def _saved_event_current(self, event) -> bool:
+        """Событие относится к актуальной ревизии, а не к устаревшему снимку."""
+        kind = str(getattr(event, "kind", "") or "")
+        if kind == "file":
+            return self._file_saved_current(event)
+        if kind == "resolved":
+            return self._resolved_saved_current(event)
+        if kind == "asset":
+            return self._asset_saved_current(event)
+        return False
+
     def on_app_close(self):
         self._closing = True
         if self.operations.is_active("vfs.rebuild"):
@@ -2589,16 +3244,14 @@ class ProjectControllerMixin:
             # задачей, не блокируя закрытие UI-потоком.
             if not self.project.has_pending_cleanup():
                 return True
-            if self._close_cleanup_running:
+            if self._close_cleanup_active():
                 return False
-            self._close_cleanup_running = True
 
             def cleanup_work(_log):
                 self.project.flush()
                 return True
 
             def cleanup_done(_result, error):
-                self._close_cleanup_running = False
                 if error is not None:
                     self.log(
                         "Проект: не удалось разобрать отложенные удаления "
@@ -2608,29 +3261,25 @@ class ProjectControllerMixin:
                 if callable(close):
                     close()
 
-            try:
-                self.tasks.run(
-                    cleanup_work,
-                    on_done=cleanup_done,
-                    owner=PLATFORM_OWNER,
-                    operation_key="project.close_cleanup",
-                    title="Очистка очереди проекта",
-                )
-            except Exception as exc:
-                self._close_cleanup_running = False
-                self.log(
+            launched = self._run_task(
+                cleanup_work,
+                cleanup_done,
+                owner=PLATFORM_OWNER,
+                operation_key="project.close_cleanup",
+                title="Очистка очереди проекта",
+                on_error=lambda exc: self.log(
                     "Проект: не удалось запустить очистку при закрытии: %s"
                     % exc
-                )
-                return True
-            return False
+                ),
+            )
+            return False if launched is not False else True
         active = self.project.active
         if self.operations.is_active(
             "project.delete:%s" % active.id
         ):
             self.set_status("Удаление проекта…")
             return False
-        if getattr(self, "_patch_write_running", False):
+        if self._patch_write_active():
             # Не блокируем UI и не разбираем окно: отменяем запись и
             # повторим закрытие из _on_patch_write_done.
             self._close_pending = True
@@ -2642,12 +3291,15 @@ class ProjectControllerMixin:
                     pass
             self.set_status("Отмена записи патч-мода…")
             return False
-        if getattr(self, "_close_flush_running", False):
+        if self._close_flush_active():
             # Первое закрытие уже ждёт фонового сохранения.
             return False
 
         project = self.project.active
         self._flush_editor_pending()
+        if project is not None:
+            # Pending-замена должна попасть в черновик до flush().
+            self._flush_pending_text_saves(project)
 
         # Сохранение уже завершилось. Если пользователь ничего не менял
         # после него, окно можно закрывать без повторной синхронной
@@ -2666,29 +3318,26 @@ class ProjectControllerMixin:
                 self.tasks.cancel_owner(project.id)
             except Exception:
                 pass
+            self._abandon_text_saves(
+                project,
+                "Проект закрывается: сохранение отменено",
+            )
         self._autosave_pending = False
         self._autosave_pending_project = None
         # Старый фоновый проход не должен записать снимок после flush().
         self.project.invalidate_autosave()
 
-        def work(_log):
+        def work(log):
             if self.project.active is not project:
                 # Пока задача ждала, пользователь сменил проект: старый
                 # уже сохранён через ProjectService.close().
                 return []
             saved = self.project.flush()
-            if tabs is not None and self.project.active is project:
-                try:
-                    self.project.save_tabs(tabs)
-                except Exception as exc:
-                    self.log(
-                        "Проект: не удалось сохранить вкладки при "
-                        "закрытии: %s" % exc
-                    )
+            if self.project.active is project:
+                self._save_project_tabs_worker(project, tabs, log)
             return saved
 
         def done(_saved, error):
-            self._close_flush_running = False
             self._close_flush_project = project
             self._close_flush_failed = error is not None
             if error is not None:
@@ -2699,21 +3348,18 @@ class ProjectControllerMixin:
             if callable(close):
                 close()
 
-        self._close_flush_running = True
-        try:
-            self.tasks.run(
-                work,
-                on_done=done,
-                owner=project.id,
-                operation_key="project.close:%s" % project.id,
-                title="Сохранение перед закрытием",
-            )
-        except Exception as exc:
-            self._close_flush_running = False
-            self.log(
+        launched = self._run_task(
+            work,
+            done,
+            owner=project.id,
+            operation_key="project.close:%s" % project.id,
+            title="Сохранение перед закрытием",
+            on_error=lambda exc: self.log(
                 "Проект: не удалось запустить сохранение при закрытии: %s"
                 % exc
-            )
+            ),
+        )
+        if launched is False:
             return True
         self.set_status("Сохранение проекта перед закрытием…")
         return False
@@ -2852,9 +3498,9 @@ class ProjectControllerMixin:
                 expected_project=project,
             )
 
-        self.tasks.run(
+        self._run_task(
             work,
-            on_done=lambda preview, err: self._on_preview_ready(
+            lambda preview, err: self._on_preview_ready(
                 preview,
                 err,
                 project=project,
@@ -3008,26 +3654,8 @@ class ProjectControllerMixin:
             return reports, updated, updated.view
 
         self.set_status("Полная проверка патча…")
-        try:
-            self.tasks.run(
-                work,
-                on_done=lambda result, error: self._on_roundtrip_done(
-                    preview,
-                    result,
-                    error,
-                    project,
-                    forest,
-                    preview_epoch=preview_epoch,
-                ),
-                on_log=self._patch_log,
-                operation_key="project.roundtrip:%s:%s" % (
-                    project.id,
-                    getattr(forest, "cache_id", "") or "",
-                ),
-                title="Проверка патча: %s" % project.name,
-                owner=project.id,
-            )
-        except Exception as exc:
+
+        def start_error(exc):
             self._patch_log(
                 "Патч: не удалось запустить полную проверку: %s" % exc
             )
@@ -3054,6 +3682,26 @@ class ProjectControllerMixin:
                 preview,
                 log_lines=self._patch_log_lines,
             )
+
+        self._run_task(
+            work,
+            lambda result, error: self._on_roundtrip_done(
+                preview,
+                result,
+                error,
+                project,
+                forest,
+                preview_epoch=preview_epoch,
+            ),
+            on_log=self._patch_log,
+            operation_key="project.roundtrip:%s:%s" % (
+                project.id,
+                getattr(forest, "cache_id", "") or "",
+            ),
+            title="Проверка патча: %s" % project.name,
+            owner=project.id,
+            on_error=start_error,
+        )
 
     def _on_roundtrip_done(
         self,
@@ -3183,6 +3831,7 @@ class ProjectControllerMixin:
                 ),
                 view=view,
                 risk_provider=risk_provider,
+                paths=self.paths,
             )
             self._patch_preview_dialog = dialog
         else:
@@ -3238,7 +3887,7 @@ class ProjectControllerMixin:
                 "Запись патчей отключена: доступен только предпросмотр."
             )
             return False
-        if getattr(self, "_patch_write_running", False):
+        if self._patch_write_active():
             self.show_error(
                 "Запись патч-мода уже выполняется: дождитесь завершения."
             )
@@ -3325,7 +3974,6 @@ class ProjectControllerMixin:
 
         asset_rules = self.asset_types.patch_rules()
         owner = project.id
-        self._patch_write_running = True
         self.set_status("Запись патч-мода…")
 
         def cancelled():
@@ -3355,22 +4003,18 @@ class ProjectControllerMixin:
                 ),
             )
 
-        try:
-            self.tasks.run(
-                work,
-                on_done=self._on_patch_write_done,
-                on_log=self._patch_log,
-                owner=owner,
-                operation_key="project.patch_write:%s" % project.id,
-                title="Запись патча: %s" % project.name,
-            )
-        except Exception as exc:
-            self._patch_write_running = False
-            self.show_error(
+        launched = self._run_task(
+            work,
+            self._on_patch_write_done,
+            on_log=self._patch_log,
+            owner=owner,
+            operation_key="project.patch_write:%s" % project.id,
+            title="Запись патча: %s" % project.name,
+            on_error=lambda exc: self.show_error(
                 "Не удалось запустить запись патч-мода: %s" % exc
-            )
-            return False
-        return True
+            ),
+        )
+        return launched is not False
 
     def _patch_report_lines(self, result):
         lines = []
@@ -3402,11 +4046,7 @@ class ProjectControllerMixin:
     def cancel_patch_write(self):
         """Явно попросить фоновую запись завершиться."""
         project = self.project.active
-        if project is None or not getattr(
-            self,
-            "_patch_write_running",
-            False,
-        ):
+        if project is None or not self._patch_write_active(project):
             return False
         try:
             self.tasks.cancel_owner(project.id)
@@ -3417,7 +4057,6 @@ class ProjectControllerMixin:
         return True
 
     def _on_patch_write_done(self, result, error):
-        self._patch_write_running = False
         dialog = getattr(self, "_patch_preview_dialog", None)
         if dialog is not None:
             try:
@@ -3512,13 +4151,21 @@ class ProjectControllerMixin:
             return False
 
         try:
-            self.refresh_workspace()
+            self.refresh_workspace(invalidate=False)
         except Exception as exc:
             self.log(
                 "Проект: не удалось обновить VFS после отката: %s" % exc
             )
+        paths = list(result.invalidate_paths)
+        paths.extend(self._workspace_delta_paths())
         try:
-            self._invalidate_paths(result.invalidate_paths)
+            self._invalidate_paths(
+                paths,
+                preview_stale_reason=(
+                    "Изменения проекта отменены: предпросмотр устарел. "
+                    "Сформируйте патч заново."
+                ),
+            )
         except Exception as exc:
             self.log(
                 "Проект: не удалось сбросить кэш после отката: %s" % exc
@@ -3532,10 +4179,6 @@ class ProjectControllerMixin:
         name = Path(item.source_path).name or item.title
         self.log("Проект: изменения отменены: %s" % name)
         self.set_status("Изменения отменены: %s" % name, 5000)
-        self._mark_patch_preview_stale(
-            "Изменения проекта отменены: предпросмотр устарел. "
-            "Сформируйте патч заново."
-        )
         self._patch_preview_ready = True
         self._apply_patch_action_label()
         return True

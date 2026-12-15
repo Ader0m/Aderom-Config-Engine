@@ -10,6 +10,7 @@ from tests.support import SRC  # noqa: F401
 
 from tests.qt_support import qapp
 from sdk.contracts import ProjectOverlay
+from sdk.features.documents import EffectiveText
 from sdk.features.items import ItemEntry, ItemField, LocalizationString
 from app.features.items.catalog import ItemCatalogService
 from app.features.items.creation import creation_paths, plan_item_creation
@@ -74,28 +75,40 @@ class _Documents:
     def resolved_document_title(self, tab_id):
         return ""
 
-    def read_project_text(self, path):
-        return self.files.get(Path(path), "")
+    def resolved_draft(self, tab_id):
+        return None
 
-    def write_project_text(self, path, text):
-        self.files[Path(path)] = str(text)
-        return True
+    def read_effective_text(self, path):
+        key = Path(path)
+        present = key in self.files
+        return EffectiveText(
+            text=self.files.get(key, ""),
+            has_draft=present,
+            exists=present,
+        )
 
-    def write_project_text_async(
+    def save_text_draft(
         self,
         path,
-        text,
+        text=None,
+        *,
         on_done=None,
         original_text=None,
     ):
+        if isinstance(path, (tuple, list)):
+            for item_path, item_text in path:
+                self.files[Path(item_path)] = str(item_text)
+            if on_done is not None:
+                on_done(True, None)
+            return True
         self.async_calls.append((Path(path), str(text), original_text))
         if self.defer_async:
             self.pending.append((Path(path), str(text), on_done))
             return True
-        ok = self.write_project_text(path, text)
+        self.files[Path(path)] = str(text)
         if on_done is not None:
-            on_done(ok, None if ok else "write failed")
-        return ok
+            on_done(True, None)
+        return True
 
     def apply_resolved_line_edit_async(
         self,

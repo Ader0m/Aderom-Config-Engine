@@ -7,8 +7,8 @@ from pathlib import Path
 
 from tests.support import SRC  # noqa: F401
 
+from app.paths import config_dir_candidates
 from core.tools.fs import detect_config_dir
-from ui.platform.workspace_actions import config_dir_candidates
 
 
 class ConfigCandidatesTest(unittest.TestCase):

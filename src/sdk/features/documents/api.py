@@ -7,6 +7,8 @@ from pathlib import Path
 from typing import Callable, Optional, Protocol, Sequence
 
 from sdk.features.documents.models import (
+    EffectiveBytes,
+    EffectiveText,
     LineSource,
     ResolvedDocumentChange,
     ResolvedDraftInfo,
@@ -14,56 +16,58 @@ from sdk.features.documents.models import (
 )
 
 
-class DocumentViewerApi(Protocol):
-    """Capability просмотра документов конкретного формата."""
-
-    def open_document(self, path: Path, line_number=None) -> bool:
-        """Открыть документ в режиме просмотра/резолва."""
-
-    def open_raw_document(self, path: Path, line_number=None) -> bool:
-        """Открыть исходный текст документа."""
-
-    def open_resolved_document(self, path: Path, line_number=None) -> bool:
-        """Открыть resolved-представление документа."""
-
-
 class DocumentApi(Protocol):
     """Документы проекта и живые resolved-документы."""
 
-    def read_project_text(self, path: Path) -> str:
-        """Текст файла из черновика проекта (или с диска, если черновика нет)."""
+    def read_effective_text(self, path: Path) -> EffectiveText:
+        """Итоговый текст файла: черновик проекта или оригинал.
 
-    def write_project_text(self, path: Path, text: str) -> bool:
-        """Записать текст в черновик проекта, не меняя оригинальный файл."""
-
-    def write_project_text_async(
-        self,
-        path: Path,
-        text: str,
-        on_done=None,
-        original_text: Optional[str] = None,
-    ) -> bool:
-        """Записать текстовый черновик в фоновом потоке.
-
-        На один файл одновременно выполняется только одна запись;
-        повторные вызовы для того же пути ставятся в очередь, и
-        сохраняется последний текст. ``on_done(ok, error)`` вызывается в
-        UI-потоке после завершения записи. ``original_text`` позволяет
-        не перечитывать исходный файл при создании первого черновика.
+        Единственный вход чтения пользовательских текстовых данных.
+        ``EffectiveText.has_draft`` различает отсутствие черновика и
+        пустой черновик (``text == ""``, ``has_draft=True``).
         """
 
-    def write_project_texts_async(
-        self,
-        files: Sequence[tuple[Path, str]],
-        on_done=None,
-    ) -> bool:
-        """Атомарно записать несколько текстовых черновиков проекта.
+    def read_effective_bytes(self, path: Path) -> EffectiveBytes:
+        """Итоговые байты файла: двоичный черновик проекта или оригинал.
 
-        Все черновики подготавливаются в UI-потоке (stage), запись
-        выполняется в worker. Если хотя бы один файл не записался, уже
-        записанные черновики откатываются к предыдущим снимкам.
-        ``on_done(ok, error)`` вызывается в UI-потоке. Повторный запуск
-        для того же набора файлов не создаёт дубль.
+        Единственный вход чтения пользовательских двоичных данных.
+        ``EffectiveBytes.has_draft`` различает отсутствие черновика и
+        пустой черновик (``data == b""``, ``has_draft=True``).
+        """
+
+    def save_text_draft(
+        self,
+        path: Path | Sequence[tuple[Path, str]],
+        text: Optional[str] = None,
+        *,
+        on_done: Optional[Callable[[bool, Optional[str]], None]] = None,
+        original_text: Optional[str] = None,
+    ) -> bool:
+        """Единственный вход записи текстовых черновиков проекта (async).
+
+        Запись всегда выполняется фоновой задачей через общую очередь
+        сохранения проекта; синхронного варианта нет. Оригинальные файлы
+        и ``Overwrite`` не изменяются.
+
+        Один файл: ``save_text_draft(path, text, on_done=...,
+        original_text=...)``. На один файл одновременно выполняется
+        только одна запись; повторные вызовы для того же пути ставятся
+        в очередь, и сохраняется последний текст. ``original_text``
+        позволяет не перечитывать исходный файл при создании первого
+        черновика.
+
+        Пачка: ``save_text_draft(((path1, text1), (path2, text2)), ...)``
+        (``text is None`` и ``original_text is None``). Все черновики
+        подготавливаются в UI-потоке, запись идёт одним worker'ом.
+        Пачка атомарна: при ошибке любого файла ни один черновик не
+        считается сохранённым, а уже записанные откатываются к прежним
+        снимкам. Повторный запуск для тех же занятых файлов не создаёт
+        дубль.
+
+        ``on_done(ok, error)`` вызывается в UI-потоке после завершения
+        записи. Возвращает ``False``, если запись нельзя поставить в
+        очередь (нет активного проекта, файл уже сохраняется пачкой,
+        некорректные аргументы).
         """
 
     def resolved_draft(self, tab_id: str) -> Optional[ResolvedDraftInfo]:
@@ -200,23 +204,17 @@ class DocumentApi(Protocol):
         root_path: Path,
         line_number: Optional[int] = None,
         request_id: Optional[int] = None,
-    ) -> None:
-        """Открыть вкладку резолв-вида с панелью источников.
+        document_format: Optional[str] = None,
+    ) -> bool:
+        """Открыть (или сфокусировать) вкладку resolved-вида.
 
-        ``request_id`` связывает событие ``FILE_OPENED`` с запросом
-        открытия. Асинхронный обработчик должен передать id, полученный
-        из ``ctx.ui.current_file_request_id()``.
+        Единственный вход открытия resolved-вкладки для LTX и XML:
+        ``document_format`` — ``"ltx"``/``"xml"``; ``None`` определяется
+        по пути. ``request_id`` связывает событие ``FILE_OPENED`` с
+        запросом; асинхронный обработчик передаёт id из
+        ``ctx.ui.current_file_request_id()``. Возвращает ``True``, если
+        вкладка открыта или активирована.
         """
-
-    def ensure_resolved_document(
-        self,
-        tab_id: str,
-        root_path: Path,
-        title: str = "",
-        text: str = "",
-        line_sources: Sequence[Optional[LineSource]] = (),
-    ) -> None:
-        """Создать/получить живой resolved-документ по id вкладки."""
 
     def open_resolved_document(
         self,
@@ -224,28 +222,6 @@ class DocumentApi(Protocol):
         line_number: Optional[int] = None,
     ) -> bool:
         """Открыть или сфокусировать resolved-документ по id вкладки."""
-
-    def open_xml_resolved_tab(
-        self,
-        tab_id: str,
-        title: str,
-        text: str,
-        root_path: Path,
-        line_sources: Sequence[Optional[LineSource]] = (),
-        line_number: Optional[int] = None,
-        request_id: Optional[int] = None,
-    ) -> None:
-        """Открыть вкладку с результатом XML-резолва.
-
-        ``line_sources`` — владельцы строк в том же формате, что у LTX.
-        ``request_id`` связывает событие ``FILE_OPENED`` с запросом.
-        """
-
-    def open(self, path: Path, line_number: Optional[int] = None) -> None:
-        """Открыть документ в рабочей среде."""
-
-    def read(self, path: Path) -> str:
-        """Прочитать текст документа проекта."""
 
     def apply(self, tab_id: str, edit: ResolvedLineEdit) -> bool:
         """Применить точечную правку к resolved-документу."""

@@ -29,6 +29,7 @@ class GraphServices:
         reported = {"error": False}
 
         config_dir = Path(getattr(forest, "scan_dir", "") or "")
+        forest_snapshot = str(getattr(forest, "cache_id", "") or "")
 
         def resolved_provider(root_path):
             try:
@@ -59,6 +60,7 @@ class GraphServices:
                     xml_path,
                     config_dir,
                     overlay=overlay,
+                    snapshot_id=forest_snapshot,
                 )
                 if result is None:
                     if log and not reported["error"]:
@@ -75,7 +77,6 @@ class GraphServices:
                     reported["error"] = True
                 return None
 
-        forest_snapshot = str(getattr(forest, "cache_id", "") or "")
         snapshot_id = ""
         if forest_snapshot:
             snapshot_id = "%s|%s" % (

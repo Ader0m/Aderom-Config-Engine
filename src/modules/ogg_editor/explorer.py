@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import os
+import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Iterable, List, Optional, Tuple
@@ -38,7 +39,8 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from sdk import DEFAULT_SEARCH_DELAY_MS, FileOpenHandler
+from sdk import DEFAULT_SEARCH_DELAY_MS, FileOpenHandler, RawTextMetadata
+from sdk.features.documents import make_tab_id
 from sdk.features.items import ITEM_SECTION_MIME, decode_item_section
 
 from .ogg import (
@@ -50,6 +52,7 @@ from .ogg import (
 from .sections import extract_sound_paths, make_section_resolver
 from .sound_types import sound_type_short, sound_type_tooltip
 from .sound_types_ui import SoundTypeField, SoundTypePicker
+from .tasks import TaskRunnerMixin
 
 MISSING_STATE = "нет файла"
 
@@ -74,7 +77,11 @@ STATE_COLUMN = 2
 FIELD_COLUMNS = tuple(range(3, 3 + len(FIELD_HEADERS)))
 
 _HEADER_READ_LIMIT = 256 * 1024
-_FULL_FALLBACK_LIMIT = 8 * 1024 * 1024
+
+
+def _operation_token() -> str:
+    """Уникальный токен запроса для operation_key заменяющей операции."""
+    return uuid.uuid4().hex[:12]
 
 
 @dataclass(frozen=True)
@@ -455,7 +462,7 @@ class SoundFieldDelegate(QStyledItemDelegate):
         self.window.apply_cell_edit(item, index.column(), value)
 
 
-class OggExplorerWindow(QWidget):
+class OggExplorerWindow(TaskRunnerMixin, QWidget):
     """Окно-проводник. Открытие файла делегируется модулю."""
 
     def __init__(
@@ -485,13 +492,13 @@ class OggExplorerWindow(QWidget):
         self._entries: Tuple[SoundEntry, ...] = ()
         self._tree_data: Tuple[SoundNode, ...] = ()
 
-        self._scan_generation = 0
-        self._filter_generation = 0
-        self._drop_generation = 0
-
-        self._fields_generation = 0
-        self._fields_cache = {}
-        self._fields_pending = set()
+        # Новый запуск заменяет прошлый результат: TaskService владеет
+        # single-flight по operation_key, а handle нужен только для
+        # кооперативной отмены прошлой задачи и отбрасывания её результата.
+        self._scan_handle = None
+        self._filter_handle = None
+        self._drop_handle = None
+        self._fields_handle = None
 
         self._selection_mode = False
         self._updating_selection = False
@@ -827,24 +834,10 @@ class OggExplorerWindow(QWidget):
                     "%s\nФайл не найден в VFS (возможно, упакован "
                     "в игровой архив)" % path,
                 )
-                self._fields_cache[str(path)] = (
-                    None,
-                    "Файл не найден в VFS: %s" % path,
-                )
-            else:
-                cached = self._fields_cache.get(str(path))
-                if (
-                    cached is not None
-                    and str(cached[1] or "").startswith("Файл не найден")
-                ):
-                    self._fields_cache.pop(str(path), None)
-
-            cached = self._fields_cache.get(str(path))
-            if cached is not None:
                 self._apply_fields_to_item(
                     item,
-                    cached[0],
-                    cached[1],
+                    None,
+                    "Файл не найден в VFS: %s" % path,
                 )
                 item.setData(0, _FIELDS_ROLE, True)
 
@@ -1020,8 +1013,6 @@ class OggExplorerWindow(QWidget):
             return True
 
         sounds_root = Path(self._game_root) / "sounds"
-        self._drop_generation += 1
-        generation = self._drop_generation
 
         # Лес и оверлей проекта читаются в UI-потоке; резолв секций —
         # в фоновой задаче, потому что system.ltx может быть большим.
@@ -1047,8 +1038,11 @@ class OggExplorerWindow(QWidget):
                 key_fn=self.ctx.paths.key,
             )
 
+        request = {"handle": None}
+
         def done(paths, error):
-            if generation != self._drop_generation:
+            expected = request["handle"]
+            if expected is not None and expected is not self._drop_handle:
                 return
             if error is not None:
                 self.ctx.ui.set_status(
@@ -1088,13 +1082,22 @@ class OggExplorerWindow(QWidget):
                     5000,
                 )
 
-        self.ctx.tasks.run(
+        handle = self._run_task(
             work,
-            on_done=done,
-            on_log=self.ctx.log,
-            operation_key="ogg_editor.section_drop:%s" % payload.section,
+            done,
+            operation_key="ogg_editor.section_drop:%s:%s" % (
+                payload.section,
+                _operation_token(),
+            ),
             title="OGG: разбор секции %s" % payload.section,
+            on_log=self.ctx.log,
+            cancel_handle=self._drop_handle,
         )
+        if handle is False:
+            self._drop_handle = None
+            return True
+        self._drop_handle = None if handle is True else handle
+        request["handle"] = self._drop_handle
         return True
 
     def _workspace_forest(self):
@@ -1224,7 +1227,9 @@ class OggExplorerWindow(QWidget):
         except OSError:
             pass
         try:
-            return self.ctx.projects.read_project_asset(path) is not None
+            return bool(
+                self.ctx.documents.read_effective_bytes(path).exists
+            )
         except Exception:
             return False
 
@@ -1246,22 +1251,27 @@ class OggExplorerWindow(QWidget):
         else:
             if self._selection_mode:
                 self.exit_selection_mode()
-            self._scan_generation += 1
-            self._filter_generation += 1
-            self._fields_generation += 1
+            for handle in (
+                self._scan_handle,
+                self._filter_handle,
+                self._drop_handle,
+                self._fields_handle,
+            ):
+                self._cancel_task_handle(handle)
+            self._scan_handle = None
+            self._filter_handle = None
+            self._drop_handle = None
+            self._fields_handle = None
             self._entries = ()
             self._tree_data = ()
-            self._fields_cache.clear()
-            self._fields_pending.clear()
             self._selected_files.clear()
             self.tree.clear()
             self.status.setText("")
 
     def reload(self):
         self._update_project_state()
-        self._fields_generation += 1
-        self._fields_cache.clear()
-        self._fields_pending.clear()
+        self._cancel_task_handle(self._fields_handle)
+        self._fields_handle = None
 
         # Пересоздать закреплённые строки: у них мог измениться кэш полей.
         pinned = self.pinned_paths()
@@ -1299,8 +1309,6 @@ class OggExplorerWindow(QWidget):
         except Exception as exc:
             self.ctx.log("ogg_editor: не удалось прочитать черновики: %s" % exc)
 
-        self._scan_generation += 1
-        generation = self._scan_generation
         self.status.setText("Сканирование звуков…")
         self.ctx.ui.log_status(
             "ogg_editor.collect",
@@ -1316,20 +1324,29 @@ class OggExplorerWindow(QWidget):
             nodes = build_sound_tree(entries, sounds_root)
             return SoundTreeResult(tuple(entries), nodes)
 
-        self.ctx.tasks.run(
-            work,
-            on_done=lambda result, error: self._on_scan_done(
-                generation,
-                result,
-                error,
-            ),
-            operation_key="ogg_editor.scan",
-            title="OGG: сканирование звуков",
-        )
+        request = {"handle": None}
 
-    def _on_scan_done(self, generation, result, error):
-        if generation != self._scan_generation:
+        def done(result, error):
+            expected = request["handle"]
+            if expected is not None and expected is not self._scan_handle:
+                return
+            self._on_scan_done(result, error)
+
+        handle = self._run_task(
+            work,
+            done,
+            operation_key="ogg_editor.scan:%s" % _operation_token(),
+            title="OGG: сканирование звуков",
+            cancel_handle=self._scan_handle,
+        )
+        if handle is False:
+            self._scan_handle = None
+            self.status.setText("Не удалось запустить сканирование")
             return
+        self._scan_handle = None if handle is True else handle
+        request["handle"] = self._scan_handle
+
+    def _on_scan_done(self, result, error):
         if error is not None:
             self.status.setText("Ошибка сканирования: %s" % error)
             self.ctx.log("ogg_editor: ошибка сканирования: %s" % error)
@@ -1369,8 +1386,8 @@ class OggExplorerWindow(QWidget):
 
     def _run_filter(self):
         query = self.filter_edit.text().strip()
-        self._filter_generation += 1
-        generation = self._filter_generation
+        self._cancel_task_handle(self._filter_handle)
+        self._filter_handle = None
 
         if not query:
             self._render_tree(self._tree_data)
@@ -1382,20 +1399,28 @@ class OggExplorerWindow(QWidget):
         def work(log):
             return filter_sound_tree(data, query)
 
-        self.ctx.tasks.run(
-            work,
-            on_done=lambda result, error: self._on_filter_done(
-                generation,
-                result,
-                error,
-            ),
-            operation_key="ogg_editor.filter",
-            title="OGG: фильтрация",
-        )
+        request = {"handle": None}
 
-    def _on_filter_done(self, generation, nodes, error):
-        if generation != self._filter_generation:
+        def done(result, error):
+            expected = request["handle"]
+            if expected is not None and expected is not self._filter_handle:
+                return
+            self._on_filter_done(result, error)
+
+        handle = self._run_task(
+            work,
+            done,
+            operation_key="ogg_editor.filter:%s" % _operation_token(),
+            title="OGG: фильтрация",
+            cancel_handle=self._filter_handle,
+        )
+        if handle is False:
+            self._filter_handle = None
             return
+        self._filter_handle = None if handle is True else handle
+        request["handle"] = self._filter_handle
+
+    def _on_filter_done(self, nodes, error):
         if error is not None:
             self.status.setText("Ошибка фильтра: %s" % error)
             return
@@ -1449,14 +1474,6 @@ class OggExplorerWindow(QWidget):
             item.setFlags(item.flags() | Qt.ItemIsEditable)
             for column in FIELD_COLUMNS:
                 item.setText(column, "…")
-            cached = self._fields_cache.get(str(node.path))
-            if cached is not None:
-                self._apply_fields_to_item(
-                    item,
-                    cached[0],
-                    cached[1],
-                )
-                item.setData(0, _FIELDS_ROLE, True)
 
             item.setIcon(
                 NAME_COLUMN,
@@ -1571,28 +1588,13 @@ class OggExplorerWindow(QWidget):
         )
 
     @staticmethod
-    def _read_comment_fields(path, data=None):
+    def _read_comment_fields(data):
         candidates = []
 
-        if data is not None:
-            payload = bytes(data)
-            candidates.append(payload[:_HEADER_READ_LIMIT])
-            if len(payload) > _HEADER_READ_LIMIT:
-                candidates.append(payload)
-        else:
-            path = Path(path)
-            with path.open("rb") as handle:
-                candidates.append(handle.read(_HEADER_READ_LIMIT))
-            try:
-                size = path.stat().st_size
-            except OSError:
-                size = 0
-            if (
-                size
-                and size <= _FULL_FALLBACK_LIMIT
-                and len(candidates[0]) < size
-            ):
-                candidates.append(path.read_bytes())
+        payload = bytes(data or b"")
+        candidates.append(payload[:_HEADER_READ_LIMIT])
+        if len(payload) > _HEADER_READ_LIMIT:
+            candidates.append(payload)
 
         last_error = None
         for payload in candidates:
@@ -1605,33 +1607,18 @@ class OggExplorerWindow(QWidget):
         raise last_error or OggError("Не удалось прочитать комментарий")
 
     def _load_visible_fields(self):
-        generation = self._fields_generation
         payloads = {}
 
         for item in self._iter_field_items():
             node = item.data(0, _NODE_ROLE)
             if node is None or node.is_folder:
                 continue
-            if item.data(0, _FIELDS_ROLE) is True:
+            fields_state = item.data(0, _FIELDS_ROLE)
+            if fields_state is True:
                 continue
 
             path = str(node.path)
-            cached = self._fields_cache.get(path)
-            if cached is not None:
-                self._apply_fields_to_item(item, cached[0], cached[1])
-                item.setData(0, _FIELDS_ROLE, True)
-                continue
-
-            if path in self._fields_pending:
-                continue
-
-            try:
-                data = self.ctx.projects.read_project_asset(node.path)
-            except Exception:
-                data = None
-
-            payloads[path] = (node.path, data)
-            self._fields_pending.add(path)
+            payloads[path] = node.path
             item.setData(0, _FIELDS_ROLE, "loading")
 
         if not payloads:
@@ -1645,41 +1632,51 @@ class OggExplorerWindow(QWidget):
 
         def work(log):
             result = {}
-            for path, (path_obj, data) in payloads.items():
+            for path, path_obj in payloads.items():
                 try:
+                    effective = self.ctx.documents.read_effective_bytes(
+                        path_obj
+                    )
+                    if not effective.exists:
+                        raise FileNotFoundError(str(path_obj))
                     result[path] = self._read_comment_fields(
-                        path_obj,
-                        data,
+                        effective.data
                     )
                 except Exception as exc:
                     result[path] = (None, str(exc))
             return result
 
-        self.ctx.tasks.run(
+        request = {"handle": None}
+
+        def done(result, error):
+            expected = request["handle"]
+            if expected is not None and expected is not self._fields_handle:
+                return
+            self._on_fields_done(paths, result, error)
+
+        handle = self._run_task(
             work,
-            on_done=lambda result, error: self._on_fields_done(
-                generation,
-                paths,
-                result,
-                error,
-            ),
-            operation_key="ogg_editor.fields:%s" % generation,
+            done,
+            operation_key="ogg_editor.fields:%s" % _operation_token(),
             title="OGG: чтение полей",
+            cancel_handle=self._fields_handle,
         )
-
-    def _on_fields_done(self, generation, paths, result, error):
-        self._fields_pending.difference_update(paths)
-        if generation != self._fields_generation:
+        if handle is False:
+            self._fields_handle = None
+            for item in self._iter_field_items():
+                node = item.data(0, _NODE_ROLE)
+                if node is not None and str(node.path) in paths:
+                    item.setData(0, _FIELDS_ROLE, False)
             return
+        self._fields_handle = None if handle is True else handle
+        request["handle"] = self._fields_handle
 
+    def _on_fields_done(self, paths, result, error):
         values = dict(result or {})
         if error is not None:
             for path in paths:
                 values[path] = (None, str(error))
             self.ctx.log("ogg_editor: ошибка чтения параметров: %s" % error)
-
-        for path, value in values.items():
-            self._fields_cache[path] = value
 
         for item in self._iter_field_items():
             node = item.data(0, _NODE_ROLE)
@@ -1764,7 +1761,6 @@ class OggExplorerWindow(QWidget):
             return
 
         path = str(node.path)
-        self._fields_cache[path] = (params, "")
 
         for current in self._iter_field_items():
             current_node = current.data(0, _NODE_ROLE)
@@ -2166,6 +2162,34 @@ class SoundOpenHandler(FileOpenHandler):
             return False
 
     def open(self, path, api):
-        api.commands.execute("ogg_editor.open", path)
-        return True
+        return bool(api.commands.execute("ogg_editor.open", path))
+
+    def raw_metadata(self, path):
+        """Метаданные сырого .ogg; текст читает платформа."""
+        path = Path(path)
+        rel = self._raw_relative(path)
+        return RawTextMetadata(
+            title="[Raw]%s" % rel,
+            tab_id=make_tab_id("raw", rel),
+            readonly=True,
+            notice=(
+                "Сырой бинарный файл .ogg без разбора комментариев."
+            ),
+        )
+
+    def _raw_relative(self, path):
+        try:
+            ctx = self.module.ctx
+        except AttributeError:
+            return Path(path).name
+        try:
+            forest = ctx.ui.workspace_forest()
+        except AttributeError:
+            forest = None
+        if forest is not None:
+            try:
+                return ctx.services.relative_path(forest, path)
+            except Exception:
+                pass
+        return Path(path).name
 

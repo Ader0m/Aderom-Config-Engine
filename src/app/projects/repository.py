@@ -14,12 +14,13 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import shutil
 import threading
 import time
 from pathlib import Path
 from typing import Any, Dict
+
+from app.json_io import write_json_atomic
 
 from .models import Project, ProjectError, normalize_save_mode
 
@@ -53,33 +54,6 @@ _MIGRATION_BACKUP_ITEMS = (
 # повреждённый проект не должен перезаписываться.
 _META_REQUIRED_TEXT_FIELDS = ("id", "name", "save_mode", "xml_patch_mode")
 _META_NON_EMPTY_FIELDS = ("id", "name")
-
-
-def write_json_atomic(target, data) -> None:
-    """Записать JSON через временный файл и ``os.replace``.
-
-    ``json.dump`` пишет потоком: одна огромная строка ``json.dumps`` на
-    60 МБ держит GIL C-энкодера и не даёт UI-потоку выполнять heartbeat
-    (watchdog показывает блокировку в ``app.exec_``). Формат байтов JSON
-    не меняется.
-    """
-    target = Path(target)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_name(
-        target.name
-        + ".tmp.%d.%d" % (os.getpid(), threading.get_ident())
-    )
-    try:
-        with tmp.open("w", encoding="utf-8", newline="") as handle:
-            json.dump(data, handle, ensure_ascii=False)
-        os.replace(str(tmp), str(target))
-    except Exception:
-        try:
-            if tmp.is_file():
-                tmp.unlink()
-        except OSError:
-            pass
-        raise
 
 
 class ProjectRepository:
@@ -238,5 +212,4 @@ __all__ = [
     "ProjectRepository",
     "RESOLVED_DIR",
     "TABS_NAME",
-    "write_json_atomic",
 ]

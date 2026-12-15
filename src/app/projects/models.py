@@ -12,11 +12,18 @@ from typing import Dict, List, Optional, Tuple
 from core.api.paths import path_key
 
 
-def resolved_key(tab_id, root_path) -> str:
-    """Ключ resolved-черновика: tab_id или путь корня."""
+def resolved_key(tab_id, root_path=None) -> str:
+    """Канонический ключ resolved-черновика.
+
+    Непустой ``tab_id`` (без окружающих пробелов) — основной ключ.
+    Без него ключ строится из пути корня через единый ``path_key``;
+    без обоих идентификаторов ключа нет (пустая строка).
+    """
     value = str(tab_id or "").strip()
     if value:
         return value
+    if root_path is None or not str(root_path).strip():
+        return ""
     return "resolved:" + path_key(root_path)
 
 
@@ -92,10 +99,22 @@ class ProjectAssetDraft:
     revision: int = 0
     updated_at: float = 0.0
     saved_at: float = 0.0
+    current_sha1_cached: str = field(
+        default="",
+        init=False,
+        repr=False,
+    )
+
+    def __post_init__(self):
+        object.__setattr__(
+            self,
+            "current_sha1_cached",
+            hashlib.sha1(self.current_bytes).hexdigest(),
+        )
 
     @property
     def current_sha1(self) -> str:
-        return hashlib.sha1(self.current_bytes).hexdigest()
+        return self.current_sha1_cached
 
     @property
     def is_dirty(self) -> bool:
@@ -159,7 +178,10 @@ class Project:
         return self.drafts.get(path_key(path))
 
     def resolved_draft(self, tab_id) -> Optional[ProjectResolvedDraft]:
-        return self.resolved_drafts.get(str(tab_id))
+        key = resolved_key(tab_id)
+        if not key:
+            return None
+        return self.resolved_drafts.get(key)
 
     def asset_draft(self, path) -> Optional[ProjectAssetDraft]:
         return self.assets.get(path_key(path))

@@ -41,13 +41,13 @@ from modules.item_browser.item_viewer import (
 MODULE_ROOT = ROOT / "src" / "modules" / "item_browser"
 
 # Вызовы, которые обязаны выполняться в фоновой задаче. Ключ — хвост
-# цепочки атрибутов: ``ctx.documents.read_project_text`` ->
-# ``documents.read_project_text``.
+# цепочки атрибутов: ``ctx.documents.read_effective_text`` ->
+# ``documents.read_effective_text``.
 BLOCKERS = frozenset(
     {
-        "documents.read_project_text",
-        "documents.write_project_text",
-        "documents.ensure_resolved_document",
+        "documents.read_effective_text",
+        "documents.read_effective_bytes",
+        "documents.update_resolved_draft",
         "items.item_entry",
         "items.build_item_entry",
         "items.build_item_entry_from_block",

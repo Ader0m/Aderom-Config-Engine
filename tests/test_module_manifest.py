@@ -25,7 +25,6 @@ def _valid(module_id="demo", **overrides):
         "entrypoint": "module:MODULE",
         "sdk": {"min": "0.11.0", "max": "1.0.0"},
         "requires": [{"id": "base", "min_version": "0.4.0"}],
-        "optional_requires": [],
         "needs": [{"name": "section.graph", "min_version": "1.0.0"}],
         "optional_needs": [],
         "provides": [{"name": "demo.cap", "version": "1.0.0"}],
@@ -99,6 +98,21 @@ class ModuleManifestTest(unittest.TestCase):
         self.assertEqual(manifest.id, "demo")
         self.assertTrue(
             any("extra_field" in message for message in warnings)
+        )
+
+    def test_optional_requires_is_removed_and_ignored(self):
+        workspace = _Workspace(self)
+        module_dir = workspace.write(
+            "demo",
+            _valid(optional_requires=[{"id": "base"}]),
+        )
+        warnings = []
+
+        manifest = read_module_manifest(module_dir, warn=warnings.append)
+
+        self.assertFalse(hasattr(manifest, "optional_requires"))
+        self.assertTrue(
+            any("optional_requires" in message for message in warnings)
         )
 
     def test_missing_manifest(self):
@@ -259,11 +273,7 @@ class BuiltinModuleManifestTest(unittest.TestCase):
 
         self.assertEqual(
             {item.name for item in manifests["base"].provides},
-            {
-                "document.viewer.ltx",
-                "document.viewer.xml",
-                "section.graph",
-            },
+            {"section.graph"},
         )
         self.assertEqual(
             {item.name for item in manifests["item_browser"].provides},
@@ -285,7 +295,9 @@ class BuiltinModuleManifestTest(unittest.TestCase):
             {"item.section.dragdrop"},
         )
         self.assertEqual(manifests["item_browser"].requires, ())
-        self.assertEqual(manifests["item_browser"].optional_requires, ())
+        self.assertFalse(
+            hasattr(manifests["item_browser"], "optional_requires")
+        )
 
         from modules.item_browser.module import ItemBrowserModule
 

@@ -20,18 +20,44 @@ import hashlib
 import os
 import shutil
 import tempfile
-import threading
 from pathlib import Path
 from typing import Optional
 
+from core.cache.service import CacheService
+from core.tools.cache import ObjectCache
 from core.tools.fs import normalize_path
+from core.tools.paths import path_key, same_path
 
+VFS_RESOLVE_CACHE_VERSION = "vfs-resolve-v1"
+VFS_RESOLVE_NAMESPACE = "vfs.resolve"
+_VFS_RESOLVE_CACHE_SIZE = 512
 
-_CACHE = {}
-_CACHE_LOCK = threading.Lock()
+_cache_service = None
 # Portable-корень задаёт композиционный корень (``generated/assets``).
 # Значение по умолчанию нужно только для тестов и старых вызовов.
 _MATERIALIZE_ROOT = Path(tempfile.gettempdir()) / "ace_assets"
+
+
+def configure_cache_service(cache_service):
+    """Назначить общий ``CacheService`` для кэша VFS-путей."""
+    global _cache_service
+    _cache_service = cache_service
+    if cache_service is not None:
+        cache_service.register_backend(
+            VFS_RESOLVE_NAMESPACE,
+            ObjectCache(max_entries=_VFS_RESOLVE_CACHE_SIZE),
+        )
+
+
+def _resolve_cache_service():
+    global _cache_service
+    if _cache_service is None:
+        _cache_service = CacheService()
+        _cache_service.register_backend(
+            VFS_RESOLVE_NAMESPACE,
+            ObjectCache(max_entries=_VFS_RESOLVE_CACHE_SIZE),
+        )
+    return _cache_service
 
 
 def configure_materialize_root(path):
@@ -43,11 +69,9 @@ def configure_materialize_root(path):
 def is_materialized_path(path) -> bool:
     """Лежит ли путь в каталоге материализованных VFS-копий."""
     try:
-        target = normalize_path(path)
-        root = normalize_path(_MATERIALIZE_ROOT)
-        return os.path.commonpath(
-            [str(target), str(root)]
-        ) == str(root)
+        target = path_key(normalize_path(path))
+        root = path_key(normalize_path(_MATERIALIZE_ROOT))
+        return os.path.commonpath([target, root]) == root
     except (OSError, TypeError, ValueError):
         return False
 
@@ -59,10 +83,6 @@ _FILE_SHARE_WRITE = 0x00000002
 _FILE_SHARE_DELETE = 0x00000004
 _OPEN_EXISTING = 3
 _FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
-
-
-def _same_path(a, b) -> bool:
-    return os.path.normcase(str(a)) == os.path.normcase(str(b))
 
 
 def _strip_extended_prefix(value: str) -> str:
@@ -171,7 +191,11 @@ def _materialize(path: Path) -> Optional[Path]:
     except OSError:
         return None
 
-    key = "%s|%s|%s" % (path, stat.st_mtime_ns, stat.st_size)
+    key = "%s|%s|%s" % (
+        path_key(path),
+        stat.st_mtime_ns,
+        stat.st_size,
+    )
     digest = hashlib.sha1(
         key.encode("utf-8", errors="surrogatepass")
     ).hexdigest()[:16]
@@ -192,11 +216,11 @@ def _resolve_uncached(path: Path, materialize: Optional[bool]):
     original = normalize_path(path)
 
     real = _final_path_by_handle(original)
-    if real is not None and not _same_path(real, original):
+    if real is not None and not same_path(real, original):
         return normalize_path(real)
 
     real = _resolve_links(original)
-    if real is not None and not _same_path(real, original):
+    if real is not None and not same_path(real, original):
         return normalize_path(real)
 
     if materialize is None:
@@ -236,10 +260,13 @@ def resolve_asset_path(scan_dir, kind: str, raw_ref):
         has_subdir = raw.lower().startswith(subdir + "/")
 
         bases = []
+        base_keys = set()
         scan = Path(scan_dir)
         for base in (scan, scan.parent, scan.parent.parent):
             for candidate_base in (base, base / "gamedata"):
-                if candidate_base not in bases:
+                key = path_key(candidate_base)
+                if key not in base_keys:
+                    base_keys.add(key)
                     bases.append(candidate_base)
 
         candidates = []
@@ -260,7 +287,11 @@ def resolve_asset_path(scan_dir, kind: str, raw_ref):
     return None
 
 
-def resolve_physical_path(path, materialize: Optional[bool] = None):
+def resolve_physical_path(
+    path,
+    materialize: Optional[bool] = None,
+    snapshot_id: str = "",
+):
     """Вернуть реальный путь для запуска внешней программы.
 
     ``None`` — файл не существует.
@@ -277,19 +308,24 @@ def resolve_physical_path(path, materialize: Optional[bool] = None):
     except OSError:
         return None
 
-    key = (str(original), stat.st_mtime_ns, stat.st_size, materialize)
-    with _CACHE_LOCK:
-        if key in _CACHE:
-            return _CACHE[key]
-
-    result = _resolve_uncached(original, materialize)
-
-    with _CACHE_LOCK:
-        _CACHE[key] = result
-    return result
+    key = (
+        VFS_RESOLVE_CACHE_VERSION,
+        path_key(original),
+        stat.st_mtime_ns,
+        stat.st_size,
+        materialize,
+        path_key(_MATERIALIZE_ROOT),
+    )
+    return _resolve_cache_service().get_or_compute(
+        VFS_RESOLVE_NAMESPACE,
+        key,
+        lambda: _resolve_uncached(original, materialize),
+        deps=(original,),
+        snapshot_id=str(snapshot_id or ""),
+    )
 
 
 def clear_cache():
     """Сбросить кэш разрешённых путей."""
-    with _CACHE_LOCK:
-        _CACHE.clear()
+    if _cache_service is not None:
+        _cache_service.clear_namespace(VFS_RESOLVE_NAMESPACE)

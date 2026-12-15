@@ -76,12 +76,6 @@ class CoreApi(Protocol):
         подробности — в :meth:`patch_target_info`.
         """
 
-    def read_text(self, path: Path) -> str:
-        """Прочитать текстовый файл средствами ядра."""
-
-    def read_xml_text(self, path: Path) -> str:
-        """Прочитать XML-файл по правилам X-Ray (windows-1251)."""
-
     def color_definitions(
         self,
         forest: ForestRef,

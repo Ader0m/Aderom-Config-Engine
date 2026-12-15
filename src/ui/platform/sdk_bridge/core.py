@@ -161,12 +161,6 @@ class CoreApiAdapter:
     def patch_target(self, forest, path):
         return self._provider.tree.patch_target(unwrap_forest(forest), path)
 
-    def read_text(self, path):
-        return self._provider.tree.read_text(path)
-
-    def read_xml_text(self, path):
-        return self._provider.tree.read_xml_text(path)
-
     def color_definitions(self, forest, overlay=None, config_dir=None):
         return self._provider.data.color_definitions(
             unwrap_forest(forest),

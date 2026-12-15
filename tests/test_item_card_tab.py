@@ -9,6 +9,7 @@ from tests.support import SRC  # noqa: F401
 
 from tests.qt_support import qapp
 from sdk.contracts.events import Events
+from sdk.features.documents import make_tab_id
 from sdk.features.items import ItemEntry, ItemField
 from ui.bus import EventBus
 from app.documents import ResolvedDocumentSession
@@ -214,9 +215,10 @@ class ItemCardTabTest(unittest.TestCase):
     def test_open_card_creates_tab_and_retains_document(self):
         self.feature.open_card(self.document.tab_id, "item")
 
-        card_tab = self.feature._card_tab_id(
-            self.document.tab_id,
+        card_tab = make_tab_id(
             "item",
+            "item",
+            parent=self.document.tab_id,
         )
         self.assertTrue(self.tabs.has_tab(card_tab))
         self.assertEqual(self.tabs.tabText(self.tabs.indexOf(
@@ -230,7 +232,11 @@ class ItemCardTabTest(unittest.TestCase):
         )
 
     def test_tab_request_restores_item_card(self):
-        requested = self.feature._card_tab_id(self.document.tab_id, "item")
+        requested = make_tab_id(
+            "item",
+            "item",
+            parent=self.document.tab_id,
+        )
 
         self.assertTrue(self.bus.dispatch(Events.UI_TAB_REQUESTED, requested))
         self.assertTrue(self.tabs.has_tab(requested))
@@ -242,9 +248,10 @@ class ItemCardTabTest(unittest.TestCase):
 
     def test_card_refreshes_after_document_change(self):
         self.feature.open_card(self.document.tab_id, "item")
-        card_tab = self.feature._card_tab_id(
-            self.document.tab_id,
+        card_tab = make_tab_id(
             "item",
+            "item",
+            parent=self.document.tab_id,
         )
         card = self.tabs.get_tab(card_tab)
         card.refresh()
@@ -258,9 +265,10 @@ class ItemCardTabTest(unittest.TestCase):
 
     def test_close_card_releases_document(self):
         self.feature.open_card(self.document.tab_id, "item")
-        card_tab = self.feature._card_tab_id(
-            self.document.tab_id,
+        card_tab = make_tab_id(
             "item",
+            "item",
+            parent=self.document.tab_id,
         )
         self.tabs.close_tab(card_tab)
         self.assertEqual(self.document.client_count, 0)
@@ -269,9 +277,10 @@ class ItemCardTabTest(unittest.TestCase):
     def test_open_same_card_twice_focuses_existing(self):
         self.feature.open_card(self.document.tab_id, "item")
         self.feature.open_card(self.document.tab_id, "item")
-        card_tab = self.feature._card_tab_id(
-            self.document.tab_id,
+        card_tab = make_tab_id(
             "item",
+            "item",
+            parent=self.document.tab_id,
         )
         self.assertEqual(self.tabs.current_tab_id, card_tab)
         self.assertEqual(self.document.client_count, 1)

@@ -70,6 +70,16 @@ class LocalizationTrigger:
     replace_after: int
 
 
+def token_end(suffix, markers):
+    """Индекс первого разделителя маркера в ``suffix`` (или длина)."""
+    end = len(suffix)
+    for marker in markers:
+        index = suffix.find(marker)
+        if 0 <= index < end:
+            end = index
+    return end
+
+
 def _strip_indent(text):
     stripped = text.lstrip(" \t")
     return len(text) - len(stripped), stripped
@@ -365,11 +375,7 @@ def localization_trigger(
         return None
     if _comment_start(content) >= 0:
         return None
-    end = len(suffix)
-    for marker in (" ", "\t", ";", "//", "\r", "\n"):
-        index = suffix.find(marker)
-        if 0 <= index < end:
-            end = index
+    end = token_end(suffix, (" ", "\t", ";", "//", "\r", "\n"))
     return LocalizationTrigger(
         key=key.lower(),
         value_start=value_start,

@@ -28,6 +28,7 @@ from core.api.documents import LineSource
 from core.api.paths import path_key
 
 from app.documents import collapse_duplicated_text
+from app.json_io import write_json_atomic
 
 from .line_changes import (
     deserialize_change_map,
@@ -39,11 +40,17 @@ from .models import (
     ProjectResolvedDraft,
     resolved_key,
 )
+from .text_delta import (
+    TEXT_DELTA_VERSION,
+    apply_line_edits,
+    compute_line_edits,
+    deserialize_line_edits,
+    serialize_line_edits,
+)
 from .repository import (
     ASSETS_DIR,
     DRAFTS_DIR,
     RESOLVED_DIR,
-    write_json_atomic,
 )
 
 log = logging.getLogger(__name__)
@@ -52,12 +59,64 @@ log = logging.getLogger(__name__)
 # мегабайт, а plain JSON раздувает его и диск, и время автосохранения.
 _TEXT_COMPRESSION_THRESHOLD = 16 * 1024
 
+# Текстовые черновики хранятся как неизменяемая база + дельта строк.
+# База пишется один раз в отдельный <key>.<sha>.base, поэтому обычное
+# сохранение перезаписывает только маленький JSON с правками.
+TEXT_DRAFT_FORMAT = "line-delta-v1"
+TEXT_DRAFT_VERSION = 2
+
 # resolved-черновик: уникальные LineSource + сжатый массив индексов на
 # строку и zlib-сжатие крупных текстовых полей.
-RESOLVED_DRAFT_VERSION = 3
+RESOLVED_DRAFT_VERSION = 4
+BASE_FILE_VERSION = 1
 LINE_SOURCE_IDS_VERSION = 2
 
 _ZLIB_BASE64 = "zlib+base64"
+
+
+def _text_sha1(text) -> str:
+    return hashlib.sha1(
+        str(text or "").encode("utf-8", "replace")
+    ).hexdigest()
+
+
+def _draft_base_meta(draft):
+    """Вернуть (original_text, sha1) с кэшем на объекте черновика."""
+    original = str(draft.original_text or "")
+    if getattr(draft, "_base_sha_ref", None) is original:
+        cached = getattr(draft, "_base_sha_value", "")
+        if cached:
+            return original, cached
+    digest = _text_sha1(original)
+    setattr(draft, "_base_sha_ref", original)
+    setattr(draft, "_base_sha_value", digest)
+    return original, digest
+
+
+def _base_filename(stem: str, digest: str) -> str:
+    return "%s.%s.base" % (stem, str(digest)[:16])
+
+
+def _read_base_text(folder, base_file, expected_sha="") -> str:
+    """Прочитать неизменяемую базу черновика из каталога проекта."""
+    name = str(base_file or "")
+    if (
+        not name
+        or "/" in name
+        or "\\" in name
+        or name.startswith(".")
+    ):
+        raise ValueError("Некорректное имя базового файла черновика")
+    base_path = Path(folder) / name
+    data = json.loads(base_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("Повреждённый базовый файл черновика")
+    if int(data.get("version") or 0) != BASE_FILE_VERSION:
+        raise ValueError("Неизвестная версия базового файла черновика")
+    actual = str(data.get("sha1") or "")
+    if expected_sha and actual and actual != str(expected_sha):
+        raise ValueError("Базовый файл черновика не совпадает по sha1")
+    return _read_text_field(data, "text")
 
 
 def _pack_text(value) -> object:
@@ -329,6 +388,86 @@ class DraftStore:
         return Path(project_dir) / DRAFTS_DIR / self.text_filename(path)
 
     @staticmethod
+    def _cached_line_sources_payload(draft):
+        payload = getattr(draft, "_line_sources_payload", None)
+        if (
+            payload is not None
+            and getattr(draft, "_line_sources_ref", None)
+            is draft.line_sources
+        ):
+            return payload
+        return None
+
+    @staticmethod
+    def _remember_line_sources_payload(draft, sources, payload) -> None:
+        setattr(draft, "_line_sources_payload", payload)
+        setattr(draft, "_line_sources_ref", sources)
+
+    @staticmethod
+    def _forget_line_sources_payload(draft) -> None:
+        for name in ("_line_sources_payload", "_line_sources_ref"):
+            try:
+                delattr(draft, name)
+            except AttributeError:
+                pass
+
+    @classmethod
+    def update_line_sources(
+        cls,
+        draft: ProjectResolvedDraft,
+        line_sources,
+        sources_edit=None,
+    ) -> bool:
+        """Обновить line_sources черновика и его кэш сериализации.
+
+        Инкрементальный ``sources_edit`` (одиночная вставка/удаление
+        строки) применяется к уже сжатой карте, чтобы не пересобирать
+        миллион источников в UI-потоке. При любом другом изменении кэш
+        сбрасывается и карта будет пересобрана при сохранении.
+        """
+        normalized = tuple(line_sources)
+        if normalized is draft.line_sources:
+            return False
+        payload = None
+        if sources_edit is not None:
+            cached = cls._cached_line_sources_payload(draft)
+            if cached is not None:
+                payload = update_line_sources_payload(
+                    cached,
+                    draft.line_sources,
+                    normalized,
+                    sources_edit[0],
+                    sources_edit[1],
+                )
+        if payload is not None:
+            cls._remember_line_sources_payload(
+                draft,
+                normalized,
+                payload,
+            )
+        else:
+            cls._forget_line_sources_payload(draft)
+        draft.line_sources = normalized
+        return True
+
+    @classmethod
+    def adopt_resolved_cache(cls, draft, snapshot) -> None:
+        """Перенести кэш сериализации со снимка на живой черновик."""
+        payload = getattr(snapshot, "_line_sources_payload", None)
+        sources_ref = getattr(snapshot, "_line_sources_ref", None)
+        if payload is not None and sources_ref is draft.line_sources:
+            cls._remember_line_sources_payload(
+                draft,
+                draft.line_sources,
+                payload,
+            )
+        packed = getattr(snapshot, "_packed_original", None)
+        packed_ref = getattr(snapshot, "_packed_original_ref", None)
+        if packed is not None and packed_ref is draft.original_text:
+            setattr(draft, "_packed_original", packed)
+            setattr(draft, "_packed_original_ref", packed_ref)
+
+    @staticmethod
     def apply_change_map(payload, change_ranges, revision) -> Dict[str, object]:
         """Записать карту изменений в payload черновика.
 
@@ -355,7 +494,7 @@ class DraftStore:
         revision=None,
     ) -> Dict[str, object]:
         current = str(draft.current_text or "")
-        original = str(draft.original_text or "")
+        original, digest = _draft_base_meta(draft)
         saved = current if saved_text is None else str(saved_text)
         effective_revision = int(
             draft.revision if revision is None else revision
@@ -365,20 +504,30 @@ class DraftStore:
             if change_ranges is None
             else change_ranges
         )
+        stem = cls.text_filename(draft.path)[:-5]
         payload = {
+            "format": TEXT_DRAFT_FORMAT,
+            "version": TEXT_DRAFT_VERSION,
             "path": str(draft.path),
-            "current_text": _pack_text(current),
+            "base_file": _base_filename(stem, digest),
+            "base_sha1": digest,
+            "delta": serialize_line_edits(
+                compute_line_edits(original, current)
+            ),
             "is_new": bool(draft.is_new),
             "revision": effective_revision,
             "updated_at": draft.updated_at,
             "saved_at": (
                 draft.saved_at if saved_at is None else float(saved_at)
             ),
+            # Служебное поле: write_payload атомарно кладёт базу в
+            # отдельный файл и удаляет его из JSON дельты.
+            "_base_text": original,
         }
-        if original != current:
-            payload["original_text"] = _pack_text(original)
         if saved != current:
-            payload["saved_text"] = _pack_text(saved)
+            payload["saved_delta"] = serialize_line_edits(
+                compute_line_edits(original, saved)
+            )
         return cls.apply_change_map(
             payload,
             effective_ranges,
@@ -397,7 +546,16 @@ class DraftStore:
         return result
 
     def delete_target(self, target) -> None:
+        target = Path(target)
         _unlink(target)
+        # Удаляем базовые файлы этого черновика (имя содержит stem цели).
+        try:
+            for base_path in target.parent.glob(
+                target.stem + ".*.base"
+            ):
+                _unlink(base_path)
+        except OSError:
+            pass
 
     def delete_text(self, project_dir, path) -> None:
         self.delete_target(self.text_target(project_dir, path))
@@ -407,19 +565,36 @@ class DraftStore:
         try:
             data = json.loads(draft_path.read_text(encoding="utf-8"))
             path = Path(data["path"])
-            current = _read_text_field(data, "current_text")
-            original = _read_text_field(
-                data,
-                "original_text",
-                default=current,
-            )
-            saved = _read_text_field(
-                data,
-                "saved_text",
-                default=current,
-            )
             revision = int(data.get("revision") or 0)
-            return ProjectDraft(
+            legacy = data.get("format") != TEXT_DRAFT_FORMAT
+            if legacy:
+                current = _read_text_field(data, "current_text")
+                original = _read_text_field(
+                    data,
+                    "original_text",
+                    default=current,
+                )
+                saved = _read_text_field(
+                    data,
+                    "saved_text",
+                    default=current,
+                )
+            else:
+                original = _read_base_text(
+                    draft_path.parent,
+                    data.get("base_file"),
+                    data.get("base_sha1"),
+                )
+                edits = deserialize_line_edits(data.get("delta"))
+                current = apply_line_edits(original, edits)
+                if "saved_delta" in data:
+                    saved = apply_line_edits(
+                        original,
+                        deserialize_line_edits(data.get("saved_delta")),
+                    )
+                else:
+                    saved = current
+            draft = ProjectDraft(
                 path=path,
                 original_text=original,
                 current_text=current,
@@ -433,6 +608,10 @@ class DraftStore:
                     revision,
                 ),
             )
+            if legacy:
+                setattr(draft, "_legacy_storage", True)
+                setattr(draft, "_legacy_storage_path", Path(draft_path))
+            return draft
         except Exception as exc:
             log.warning(
                 "Проект: не удалось прочитать черновик %s: %s",
@@ -557,10 +736,9 @@ class DraftStore:
         saved_at=None,
         change_ranges=None,
         revision=None,
-        line_sources_payload=None,
     ) -> Dict[str, object]:
         current = str(draft.current_text or "")
-        original = str(draft.original_text or "")
+        original, digest = _draft_base_meta(draft)
         saved = current if saved_text is None else str(saved_text)
         if saved == current + current:
             saved = current
@@ -572,44 +750,44 @@ class DraftStore:
             if change_ranges is None
             else change_ranges
         )
+        line_sources_payload = cls._cached_line_sources_payload(draft)
         if line_sources_payload is None:
             line_sources_payload = _serialize_line_sources(
                 draft.line_sources
             )
+            cls._remember_line_sources_payload(
+                draft,
+                draft.line_sources,
+                line_sources_payload,
+            )
 
+        key = resolved_key(draft.tab_id, draft.root_path)
+        stem = hashlib.sha1(
+            key.encode("utf-8", "replace")
+        ).hexdigest()
         data = {
+            "format": TEXT_DRAFT_FORMAT,
             "version": RESOLVED_DRAFT_VERSION,
             "tab_id": draft.tab_id,
             "root_path": str(draft.root_path),
             "title": draft.title,
-            "current_text": _pack_text(current),
+            "base_file": _base_filename(stem, digest),
+            "base_sha1": digest,
+            "delta": serialize_line_edits(
+                compute_line_edits(original, current)
+            ),
             "line_sources": line_sources_payload,
             "revision": effective_revision,
             "updated_at": draft.updated_at,
             "saved_at": (
                 draft.saved_at if saved_at is None else float(saved_at)
             ),
+            "_base_text": original,
         }
-        # Обычный случай после автосохранения: original == current.
-        # Не храним вторую копию; при чтении восстановим её.
-        if original != current:
-            packed_original = getattr(
-                draft,
-                "_packed_original",
-                None,
-            )
-            packed_ref = getattr(
-                draft,
-                "_packed_original_ref",
-                None,
-            )
-            if packed_original is None or packed_ref is not original:
-                packed_original = _pack_text(original)
-                setattr(draft, "_packed_original", packed_original)
-                setattr(draft, "_packed_original_ref", original)
-            data["original_text"] = packed_original
         if saved != current:
-            data["saved_text"] = _pack_text(saved)
+            data["saved_delta"] = serialize_line_edits(
+                compute_line_edits(original, saved)
+            )
         return cls.apply_change_map(
             data,
             effective_ranges,
@@ -639,26 +817,45 @@ class DraftStore:
     ) -> Optional[ProjectResolvedDraft]:
         try:
             data = json.loads(draft_path.read_text(encoding="utf-8"))
-            raw_current = _read_text_field(data, "current_text")
-            original_text = _read_text_field(
-                data,
-                "original_text",
-                default=raw_current,
-            )
+            legacy = data.get("format") != TEXT_DRAFT_FORMAT
+            if legacy:
+                raw_current = _read_text_field(data, "current_text")
+                original_text = _read_text_field(
+                    data,
+                    "original_text",
+                    default=raw_current,
+                )
+                saved_raw = _read_text_field(
+                    data,
+                    "saved_text",
+                    default=raw_current,
+                )
+            else:
+                original_text = _read_base_text(
+                    draft_path.parent,
+                    data.get("base_file"),
+                    data.get("base_sha1"),
+                )
+                raw_current = apply_line_edits(
+                    original_text,
+                    deserialize_line_edits(data.get("delta")),
+                )
+                if "saved_delta" in data:
+                    saved_raw = apply_line_edits(
+                        original_text,
+                        deserialize_line_edits(data.get("saved_delta")),
+                    )
+                else:
+                    saved_raw = raw_current
             current_text = collapse_duplicated_text(
                 raw_current,
                 original_text,
             )
-            saved_text = _read_text_field(
-                data,
-                "saved_text",
-                default=raw_current,
-            )
-            if saved_text == raw_current:
+            if saved_raw == raw_current:
                 saved_text = current_text
             else:
                 saved_text = collapse_duplicated_text(
-                    saved_text,
+                    saved_raw,
                     original_text,
                 )
             revision = int(data.get("revision") or 0)
@@ -680,6 +877,9 @@ class DraftStore:
                     revision,
                 ),
             )
+            if legacy:
+                setattr(draft, "_legacy_storage", True)
+                setattr(draft, "_legacy_storage_path", Path(draft_path))
             if isinstance(raw_sources, dict):
                 # Компактная карта уже есть в файле: не сериализуем
                 # миллион источников заново при первом автосохранении.
@@ -689,15 +889,10 @@ class DraftStore:
                     raw_sources.get("version") == LINE_SOURCE_IDS_VERSION
                     and len(line_sources) == expected
                 ):
-                    setattr(
+                    DraftStore._remember_line_sources_payload(
                         draft,
-                        "_line_sources_payload",
-                        raw_sources,
-                    )
-                    setattr(
-                        draft,
-                        "_line_sources_ref",
                         line_sources,
+                        raw_sources,
                     )
             return draft
         except Exception as exc:
@@ -710,13 +905,41 @@ class DraftStore:
 
     # -------------------------------------------------- запись
     def write_payload(self, target, payload) -> None:
-        """Атомарно записать черновик под общим замком проекта."""
+        """Атомарно записать черновик под общим замком проекта.
+
+        Для дельта-формата сначала лениво пишется неизменяемая база, а в
+        итоговый JSON попадает только сама дельта без служебного текста.
+        """
         with self._write_lock:
+            if (
+                isinstance(payload, dict)
+                and payload.get("format") == TEXT_DRAFT_FORMAT
+                and "_base_text" in payload
+            ):
+                clean = dict(payload)
+                base_text = clean.pop("_base_text")
+                base_file = clean.get("base_file")
+                if base_file:
+                    base_path = Path(target).parent / Path(
+                        base_file
+                    ).name
+                    if not base_path.is_file():
+                        base_payload = {
+                            "version": BASE_FILE_VERSION,
+                            "sha1": str(clean.get("base_sha1") or ""),
+                            "text": _pack_text(base_text),
+                        }
+                        write_json_atomic(base_path, base_payload)
+                write_json_atomic(target, clean)
+                return
             write_json_atomic(target, payload)
 
 
 __all__ = [
+    "BASE_FILE_VERSION",
     "DraftStore",
     "LINE_SOURCE_IDS_VERSION",
     "RESOLVED_DRAFT_VERSION",
+    "TEXT_DRAFT_FORMAT",
+    "TEXT_DRAFT_VERSION",
 ]

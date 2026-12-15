@@ -2,8 +2,8 @@
 """Обнаружение, загрузка и выгрузка модулей.
 
 Загрузчик читает и валидирует ``module.json`` до импорта кода, строит
-граф зависимостей по ``requires``/``optional_requires`` и
-``provides``/``needs``, проверяет версии, ведёт явное состояние каждого
+граф зависимостей по ``requires`` и ``provides``/``needs``/``optional_needs``,
+проверяет версии, ведёт явное состояние каждого
 модуля и умеет его выгрузить/перезагрузить. Class-manifest и
 ``create_module()`` не поддерживаются (ADR-31).
 
@@ -276,14 +276,11 @@ class ModuleLoader:
             )
             return None
 
-        optional_dependencies = {
-            value.id
-            for value in normalize_requirements(manifest.optional_requires)
-        }
+        optional_dependencies = set()
         for capability, _min_version in _capability_requirements(
             manifest.optional_needs
         ):
-            provider = self.capabilities.get(capability)
+            provider = self._declared_capability_provider(capability)
             if provider:
                 optional_dependencies.add(provider)
         return ModuleRecord(
@@ -294,6 +291,26 @@ class ModuleLoader:
             needs=_capability_values(manifest.needs),
             optional_dependencies=tuple(sorted(optional_dependencies)),
         )
+
+    def _declared_capability_provider(self, capability):
+        """Найти провайдера capability по манифестам, даже неактивного."""
+        provider = self.capabilities.get(capability)
+        if provider:
+            return provider
+        if capability in self.capability_conflicts:
+            return None
+        names = set()
+        records = list(self.records.values())
+        records.extend(self._candidates.values())
+        for record in records:
+            for name, _version in _capability_specs(
+                record.manifest.provides
+            ):
+                if name == capability:
+                    names.add(record.manifest.id)
+        if not names:
+            return None
+        return sorted(names)[0]
 
     def _reject(
         self,
@@ -483,27 +500,6 @@ class ModuleLoader:
                     )
                     continue
                 connect(value.id, name)
-
-            for value in normalize_requirements(
-                manifest.optional_requires
-            ):
-                provider = candidates.get(value.id)
-                if provider is None:
-                    continue
-                provider_version = str(provider.manifest.version)
-                if (
-                    value.min_version
-                    and not version_at_least(
-                        provider_version,
-                        value.min_version,
-                    )
-                ):
-                    log(
-                        "Модуль %s: optional-зависимость %s несовместима"
-                        % (name, value.id)
-                    )
-                    continue
-                connect(value.id, name, required=False)
 
             for capability, min_version in _capability_requirements(
                 manifest.needs
@@ -1694,6 +1690,7 @@ class ModuleLoader:
         provider = self.records.get(provider_id)
         if provider is None:
             return
+        self._compute_dependents()
         for name in list(self._active_optional_dependents(provider)):
             record = self.records.get(name)
             if record is None or record.state not in (

@@ -3,20 +3,13 @@
 
 from pathlib import Path
 
-from sdk import FileOpenHandler
+from sdk import FileOpenHandler, RawTextMetadata
+from sdk.features.documents import make_tab_id
+
+from .tasks import TaskRunnerMixin
 
 
-def resolved_tab_id(relative_path) -> str:
-    """Единый id resolved-вкладки базового модуля."""
-    return "base.resolved:%s" % relative_path
-
-
-def raw_tab_id(relative_path) -> str:
-    """Единый id сырой вкладки базового модуля."""
-    return "base.raw:%s" % relative_path
-
-
-class LtxFileOpener:
+class LtxFileOpener(TaskRunnerMixin):
     """Показывает .ltx так, как его видит игра, либо как исходный патч."""
 
     def __init__(self, ctx, session):
@@ -36,7 +29,14 @@ class LtxFileOpener:
             return False
 
         if path.name.lower().startswith("mod_"):
-            return self.open_raw(path)
+            return bool(
+                self.ctx.ui.open_document(
+                    path,
+                    context="view",
+                    raw=True,
+                    request_id=self._current_request_id() or None,
+                )
+            )
 
         return self._open_resolved(path)
 
@@ -44,10 +44,11 @@ class LtxFileOpener:
         """id запроса открытия для асинхронного продолжения."""
         return int(self.ctx.ui.current_file_request_id() or 0)
 
-    def _open_failed(self, path, request_id=0):
+    def _open_failed(self, path, request_id=0, reason=""):
         """Сообщить платформе, что открытие этого пути не состоится."""
         self.ctx.ui.notify_file_open_failed(
             path,
+            reason=reason,
             request_id=request_id or None,
         )
 
@@ -78,7 +79,12 @@ class LtxFileOpener:
             return False
 
         try:
-            activated = bool(ui.open_resolved_document(tab_id, line_number))
+            activated = bool(
+                self.ctx.documents.open_resolved_document(
+                    tab_id,
+                    line_number,
+                )
+            )
         except Exception as exc:
             ui.log("Не удалось активировать вкладку %s: %s" % (tab_id, exc))
             return False
@@ -91,7 +97,7 @@ class LtxFileOpener:
     def _activate_existing(self, path, line_number=None) -> bool:
         """Переключиться на уже открытую вкладку файла, если она есть."""
         rel = self._relative(path)
-        tab_id = resolved_tab_id(rel)
+        tab_id = make_tab_id("resolved", rel)
         if not self._focus_open_tab(tab_id, line_number):
             return False
         self.ctx.ui.set_status("Файл уже открыт: %s" % rel, 3000)
@@ -99,91 +105,24 @@ class LtxFileOpener:
         return True
 
     # -------------------------------------------------- сырой просмотр
-    def open_raw(self, path, line_number=None) -> bool:
-        """Единственная точка входа для сырого просмотра.
+    def raw_metadata(self, path) -> RawTextMetadata:
+        """Метаданные сырого просмотра; текст читает платформа.
 
         Для ``mod_*`` добавляется шапка DLTX-патча, для остальных —
-        шапка сырого файла. Патч можно править в проекте: он всегда
-        сохраняется полной заменой файла. Обычный сырой файл остаётся
-        доступен только для чтения.
-
-        Чтение файла и шапка патча выполняются в задаче; UI получает
-        готовый текст.
+        шапка сырого файла. Патч можно править в проекте, обычный
+        сырой файл только для чтения. Обработчик не читает файл и не
+        показывает вкладку: показ идёт через ``ctx.ui.show_raw_text``.
         """
         path = Path(path)
-        if not self.session.has_tree:
-            self._open_failed(path)
-            self.ctx.ui.show_error(
-                "Дерево не построено: дождитесь окончания сборки."
-            )
-            return False
-
         is_patch = path.name.lower().startswith("mod_")
-        label = "Патч" if is_patch else "Сырой файл"
-        self.ctx.ui.set_status("%s: %s…" % (label, path.name))
-        self.ctx.ui.log("%s: %s" % (label, path.name))
-
-        forest = self.session.forest
-        rel = self.ctx.services.relative_path(forest, path)
-        line = int(line_number) if line_number is not None else None
-
-        def work(_log):
-            raw_content = self._read_raw(path)
-            header, title = self._raw_header(
-                path,
-                rel,
-                is_patch,
-            )
-            return raw_content, header, title
-
-        def done(result, error):
-            if error is not None:
-                self._open_failed(path)
-                self.ctx.ui.show_error(
-                    "Не удалось прочитать: %s" % error
-                )
-                return
-            if not result:
-                return
-            raw_content, header, title = result
-            self.ctx.ui.show_text(
-                raw_content,
-                title,
-                readonly=not is_patch,
-                source_path=path,
-                line_number=line,
-                syntax=True,
-                notice="\n".join(header).strip(),
-                tab_id=raw_tab_id(rel),
-            )
-            self.ctx.ui.set_status(
-                "Открыт %s: %s" % (label.lower(), rel),
-                5000,
-            )
-
-        return self._run_task(
-            work,
-            done,
-            operation_key="base.ltx.raw:%s" % self._path_key(path),
-            title="LTX сырой просмотр: %s" % path.name,
+        rel = self._relative(path)
+        header, title = self._raw_header(path, rel, is_patch)
+        return RawTextMetadata(
+            title=title,
+            tab_id=make_tab_id("raw", rel),
+            readonly=not is_patch,
+            notice="\n".join(header).strip(),
         )
-
-    def _path_key(self, path):
-        return self.ctx.paths.key(path)
-
-    def _run_task(self, work, on_done, operation_key, title):
-        """Выполнить чтение в фоне через ``ctx.tasks``."""
-        try:
-            self.ctx.tasks.run(
-                work,
-                on_done=on_done,
-                operation_key=operation_key,
-                title=title,
-            )
-        except Exception as exc:
-            on_done(None, exc)
-            return False
-        return True
 
     def _raw_header(self, path: Path, rel: str, is_patch: bool):
         """Шапка сырого просмотра. Одна для патчей и обычных файлов."""
@@ -200,7 +139,9 @@ class LtxFileOpener:
             ], "[Raw]%s" % rel
 
         forest = self.session.forest
-        root = self.ctx.services.patch_target(forest, path)
+        root = None
+        if forest is not None:
+            root = self.ctx.services.patch_target(forest, path)
         header = [
             "; ═══════════════════════════════════════════════════════════",
             ";                    DLTX-ПАТЧ",
@@ -232,23 +173,7 @@ class LtxFileOpener:
             title = "⚠️ " + title
         return header, title
 
-    def _read_raw(self, path: Path):
-        # Виртуальный черновик проекта может ещё не существовать на
-        # диске, поэтому сначала спрашиваем текст у платформы.
-        raw_content = self.ctx.documents.read_project_text(path)
-        if not raw_content and Path(path).is_file():
-            raw_content = self.ctx.services.read_text(path)
-        return raw_content or ""
-
     # -------------------------------------------------- резолв
-    def open_resolved_at_line(self, path, line_number) -> bool:
-        """Принудительно открыть резолв файла и перейти к строке.
-
-        Нужно графу связей: он ищет по итоговым файлам резолвера,
-        в том числе для mod_*-файлов.
-        """
-        return self._open_resolved(path, line_number=line_number)
-
     def _open_resolved(self, path: Path, line_number=None) -> bool:
         # Уже открытая вкладка не требует повторного резолва: достаточно
         # сделать её активной (и перейти к строке, если он задан).
@@ -274,27 +199,27 @@ class LtxFileOpener:
                 overlay=overlay,
             )
 
-        try:
-            self.ctx.tasks.run(
-                work,
-                on_done=lambda result, err: self._on_resolved(
-                    path,
-                    result,
-                    err,
-                    line_number,
-                    request_id,
-                ),
-                on_log=self.ctx.ui.log,
-                operation_key="base.ltx.resolve:%s" % self.ctx.paths.key(path),
-                title="LTX-резолв: %s" % path.name,
-            )
-        except Exception as exc:
+        def start_error(exc):
             self._open_failed(path, request_id)
             self.ctx.ui.show_error(
                 "Не удалось запустить сборку %s:\n%s" % (path.name, exc)
             )
-            return False
-        return True
+
+        handle = self._run_task(
+            work,
+            lambda result, err: self._on_resolved(
+                path,
+                result,
+                err,
+                line_number,
+                request_id,
+            ),
+            operation_key="base.ltx.resolve:%s" % self.ctx.paths.key(path),
+            title="LTX-резолв: %s" % path.name,
+            on_log=self.ctx.ui.log,
+            on_error=start_error,
+        )
+        return handle is not False
 
     def _on_resolved(self, path: Path, result, err, line_number=None,
                      request_id=0):
@@ -315,7 +240,7 @@ class LtxFileOpener:
         rel = self._relative(path)
 
         # Уникальный tab_id — чтобы можно было держать несколько резолвов открытыми
-        tab_id = resolved_tab_id(rel)
+        tab_id = make_tab_id("resolved", rel)
         self.ctx.documents.open_resolved_tab(
             tab_id,
             "[Res]%s" % rel,
@@ -324,6 +249,7 @@ class LtxFileOpener:
             str(path),
             line_number=line_number,
             request_id=request_id or None,
+            document_format="ltx",
         )
         self.ctx.ui.set_status("Открыт резолв: %s" % rel, 5000)
         self.ctx.ui.log("Резолв готов: %s" % rel)
@@ -342,3 +268,6 @@ class ResolvedLtxHandler(FileOpenHandler):
 
     def open(self, path, api):
         return self._opener.open(path)
+
+    def raw_metadata(self, path):
+        return self._opener.raw_metadata(path)

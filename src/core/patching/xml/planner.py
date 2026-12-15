@@ -16,12 +16,12 @@ from core.patching.models import (
 )
 from core.patching.targets import (
     preferred_suffix,
-    sanitize_name,
     xml_patch_file_rel,
     xml_relative_path,
     xml_root_candidates,
     xml_root_virtual_names,
 )
+from core.tools.text import safe_filename_component
 from core.patching.xml.diff import (
     XmlDiffIssue,
     XmlDocumentDiff,
@@ -105,11 +105,10 @@ def _new_xml_name(source_path: Path, options: PatchOptions) -> str:
         return options.xml_new_file_name
     tag = options.project_tag or "ace"
     base = Path(source_path).stem
-    from core.patching.targets import sanitize_name
 
     return "%s_ace_%s.xml" % (
-        sanitize_name(base, "xml"),
-        sanitize_name(tag, "ace"),
+        safe_filename_component(base, "xml"),
+        safe_filename_component(tag, "ace"),
     )
 
 

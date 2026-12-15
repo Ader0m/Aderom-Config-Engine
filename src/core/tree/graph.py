@@ -8,12 +8,16 @@ from enum import Enum
 from pathlib import Path
 from typing import Optional
 
+from runtime_guard import heavy_operation
+
+from core.patching.ltx.document import parse_key_line, parse_section_header
 from core.tools.cache import ObjectCache, file_stamp
 from core.tools.fs import (
     TEXT_FILE_SUFFIXES,
     normalize_path,
     read_text_safe,
     scan_files,
+    strip_comments,
 )
 from core.tools.paths import path_key
 from core.tools.vfs import (
@@ -225,6 +229,7 @@ class ReferenceGraphBuilder:
                 GRAPH_SECTION_NAMESPACE,
             )
 
+    @heavy_operation("ReferenceGraphBuilder.build_for_section")
     def build_for_section(
         self,
         forest,
@@ -294,6 +299,7 @@ class ReferenceGraphBuilder:
             ).graph
         )
 
+    @heavy_operation("ReferenceGraphBuilder._build_graph")
     def _build_graph(
         self,
         forest,
@@ -320,6 +326,7 @@ class ReferenceGraphBuilder:
             _GRAPH_READ_ERRORS.reset(token)
         return _GraphBuild(graph, bool(complete and not errors))
 
+    @heavy_operation("ReferenceGraphBuilder._build_for_section")
     def _build_for_section(
         self,
         forest,
@@ -373,6 +380,7 @@ class ReferenceGraphBuilder:
             cancel_check=cancel_check,
         ), True
 
+    @heavy_operation("ReferenceGraphBuilder._build_raw")
     def _build_raw(
         self,
         forest,
@@ -464,6 +472,7 @@ class ReferenceGraphBuilder:
             children=children,
         )
 
+    @heavy_operation("ReferenceGraphBuilder._build_resolved")
     def _build_resolved(
         self,
         forest,
@@ -814,6 +823,7 @@ class ReferenceGraphBuilder:
 
     # ------------------------------------------------------------ режим VFS
 
+    @heavy_operation("ReferenceGraphBuilder.build_for_section_vfs")
     def build_for_section_vfs(self, forest, section_name: str,
                               log=None, cancel_check=None) -> SectionGraph:
         """Построить граф по всем текстовым файлам VFS, без фильтра LtxForest.
@@ -1022,21 +1032,25 @@ class ReferenceGraphBuilder:
         assets = []
 
         for i in range(start_idx, len(lines)):
-            s = lines[i].strip()
+            cleaned = strip_comments(str(lines[i] or "")).strip()
 
-            if not s or s.startswith(";"):
+            if not cleaned:
                 continue
 
             # начало следующей секции — тело закончилось
-            if s.startswith("[") or s.startswith("![") or s.startswith("@[") or s.startswith("!!["):
+            if parse_section_header(cleaned) is not None:
                 break
 
-            if "=" not in s:
+            parsed = parse_key_line(cleaned)
+            if parsed is None:
+                continue
+            operation, key, raw_value, has_value = parsed
+
+            if operation != "set" or not has_value:
                 continue
 
-            key, raw = s.split("=", 1)
-            key = key.strip().lower()
-            raw = raw.strip()
+            key = str(key or "").strip().lower()
+            raw = str(raw_value or "").strip()
             if not raw:
                 continue
 
@@ -1119,12 +1133,16 @@ class ReferenceGraphBuilder:
 
     def _is_declaration(self, line: str, section: str) -> bool:
         """Проверяет, является ли строка объявлением секции."""
-        stripped = line.strip()
-        if stripped.startswith(f"[{section}]"):
-            return True
-        if stripped.startswith(f"[{section}]:"):
-            return True
-        return False
+        header = parse_section_header(
+            strip_comments(str(line or "")).strip()
+        )
+        if header is None:
+            return False
+        kind, name, _parents, _rest = header
+        return (
+            kind == "base"
+            and name == str(section or "").strip().lower()
+        )
 
     # ------------------------------------------------------------ сканирование .ltx
 
@@ -1188,11 +1206,17 @@ class ReferenceGraphBuilder:
 
     @staticmethod
     def _is_asset_line(line: str) -> bool:
-        s = line.strip()
-        if "=" not in s:
+        parsed = parse_key_line(
+            strip_comments(str(line or "")).strip()
+        )
+        if parsed is None:
             return False
-        key = s.split("=", 1)[0].strip().lower()
-        return key in ("icons_texture", "visual")
+        operation, key, _raw_value, _has_value = parsed
+        return (
+            operation == "set"
+            and str(key or "").strip().lower()
+            in ("icons_texture", "visual")
+        )
 
     def _classify_ltx_line(self, line: str, section: str) -> EdgeType:
         """Классифицирует строку .ltx файла."""
@@ -1217,28 +1241,19 @@ class ReferenceGraphBuilder:
     def _parse_inheritance(line: str):
         """Разобрать заголовок ``[ребенок]:родитель1,родитель2``.
 
-        Возвращает ``(child, parents)`` или ``(None, [])``, если строка
-        не является заголовком с наследованием. Имена приводятся к
-        нижнему регистру; комментарии после списка отбрасываются.
+        Использует канонический парсер заголовков ядра. Возвращает
+        ``(child, parents)`` или ``(None, [])``, если строка не является
+        заголовком с наследованием.
         """
-        stripped = line.strip()
-        if not stripped.startswith("["):
+        header = parse_section_header(
+            strip_comments(str(line or "")).strip()
+        )
+        if header is None:
             return None, []
-
-        bracket_end = stripped.find("]:")
-        if bracket_end == -1:
+        kind, child, parents, _rest = header
+        if kind != "base":
             return None, []
-
-        child = stripped[1:bracket_end].strip().lower()
-        parents_part = stripped[bracket_end + 2:]
-        parents_part = parents_part.split(";", 1)[0]
-        parents_part = parents_part.split("//", 1)[0]
-        parents = [
-            parent.strip().lower()
-            for parent in parents_part.split(",")
-            if parent.strip()
-        ]
-        return child, parents
+        return child, list(parents)
 
     @staticmethod
     def _index_declarations(text: str, file_path, index: dict):
@@ -1250,15 +1265,12 @@ class ReferenceGraphBuilder:
         if not text:
             return
         for line_num, line in enumerate(text.splitlines(), 1):
-            stripped = line.strip()
-            while stripped.startswith(("!", "@")):
-                stripped = stripped[1:].lstrip()
-            if not stripped.startswith("["):
+            header = parse_section_header(
+                strip_comments(str(line or "")).strip()
+            )
+            if header is None:
                 continue
-            end = stripped.find("]")
-            if end == -1:
-                continue
-            name = stripped[1:end].strip().lower()
+            _kind, name, _parents, _rest = header
             if name and name not in index:
                 index[name] = (file_path, line_num)
 

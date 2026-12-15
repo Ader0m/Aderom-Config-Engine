@@ -17,6 +17,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Mapping, Optional
 
+from runtime_guard import heavy_operation
+
 from core.tools.fs import (
     TEXT_FILE_SUFFIXES,
     normalize_path,
@@ -120,7 +122,14 @@ def collect_text_search_targets(root_dir, source_files=None, suffixes=None):
     )
 
 
-def scan_text_file(path, relative_path, text, needle, case_sensitive):
+def scan_text_file(
+    path,
+    relative_path,
+    text,
+    needle,
+    case_sensitive,
+    cancel_check=None,
+):
     """Проверить один уже прочитанный текст файла."""
     compare_case = bool(case_sensitive)
     needle_cmp = needle if compare_case else needle.casefold()
@@ -130,11 +139,42 @@ def scan_text_file(path, relative_path, text, needle, case_sensitive):
         needle_cmp,
         compare_case,
         None,
-        None,
+        cancel_check,
         relative_path=relative_path,
     )
 
 
+@heavy_operation("search_text_file_job")
+def search_text_file_job(payload, cancel_check=None):
+    """Проверить один файл поиска (в процессе или в текущем потоке).
+
+    Возвращает ``(match_or_none, scanned_count, error_or_none)``.
+    Top-level и picklable, поэтому используется как worker общего
+    ``ProcessExecutor`` и как единственная реализация проверки цели.
+    """
+    path, relative_path, text, query, case_sensitive = payload
+    path = Path(path)
+    if text is None:
+        try:
+            text = read_text_safe(path)
+        except OSError as exc:
+            return (
+                None,
+                0,
+                "не удалось прочитать %s: %s" % (path, exc),
+            )
+    match = scan_text_file(
+        path,
+        relative_path,
+        text,
+        query,
+        case_sensitive,
+        cancel_check=cancel_check,
+    )
+    return match, 1, None
+
+
+@heavy_operation("search_text_files")
 def search_text_files(
     root_dir,
     query,
@@ -148,23 +188,25 @@ def search_text_files(
     snapshot_id: str = "",
     overlay_revision: str = "",
     max_files: Optional[int] = DEFAULT_MAX_RESULT_FILES,
+    executor: Optional[Callable] = None,
 ) -> TextSearchResult:
     """Найти литеральную подстроку во всех текстовых файлах VFS.
 
-    ``root_dir`` — каталог сканирования VFS (``forest.scan_dir``).
-    ``source_files`` — карта ``{path: text}`` из overlay проекта.
-    ``snapshot_id``/``overlay_revision`` привязывают результат к снимку.
-    ``cancel_check`` вызывается перед чтением каждого файла и внутри
-    строк; ``progress(done, total, message)`` — по мере обхода.
-    ``max_files`` ограничивает число файлов в ``matches``; ``0``/``None``
-    — без ограничения. Полные счётчики сохраняются в результате.
+    Единый канонический движок и агрегация для синхронного и
+    процессного поиска: сбор целей, проверка параметров, проверка
+    каждого файла через ``search_text_file_job`` и итоговый результат
+    строятся только здесь. ``executor`` — необязательный адаптер
+    исполнения пачки задач (например, ``ProcessExecutor.map``);
+    без него файлы проверяются в текущем потоке с кооперативной
+    отменой. ``root_dir`` — каталог сканирования VFS
+    (``forest.scan_dir``). ``source_files`` — карта ``{path: text}`` из
+    overlay проекта. ``snapshot_id``/``overlay_revision`` привязывают
+    результат к снимку. ``max_files`` ограничивает число файлов в
+    ``matches``; ``0``/``None`` — без ограничения. Полные счётчики
+    сохраняются в результате.
     """
     snapshot_id = str(snapshot_id or "")
     overlay_revision = str(overlay_revision or "")
-    limit = int(max_files or 0)
-    if limit < 0:
-        limit = 0
-
     needle = str(query or "")
     if not needle:
         return TextSearchResult(
@@ -185,50 +227,88 @@ def search_text_files(
             overlay_revision=overlay_revision,
         )
 
-    compare_case = bool(case_sensitive)
-    needle_cmp = needle if compare_case else needle.casefold()
     targets = collect_text_search_targets(root, source_files, suffixes)
-    total = len(targets)
+    jobs = [
+        (
+            str(path),
+            relative_path,
+            overlay_text,
+            needle,
+            bool(case_sensitive),
+        )
+        for path, relative_path, overlay_text in targets
+    ]
+    if executor is None:
+        outcomes = _run_jobs_in_process(
+            jobs,
+            root,
+            cancel_check=cancel_check,
+            progress=progress,
+        )
+    else:
+        outcomes = executor(
+            jobs,
+            progress=progress,
+            should_stop=cancel_check,
+            label="Поиск по VFS",
+        )
+    return _aggregate_text_search_results(
+        needle,
+        outcomes,
+        snapshot_id=snapshot_id,
+        overlay_revision=overlay_revision,
+        max_files=max_files,
+        log=log,
+    )
+
+
+def _run_jobs_in_process(jobs, root, *, cancel_check=None, progress=None):
+    total = len(jobs)
+    outcomes = []
+    for index, job in enumerate(jobs, 1):
+        _raise_if_cancelled(cancel_check)
+        outcomes.append(
+            search_text_file_job(job, cancel_check=cancel_check)
+        )
+        _report_progress(
+            progress,
+            index,
+            total,
+            Path(job[0]),
+            root,
+        )
+    return outcomes
+
+
+def _aggregate_text_search_results(
+    query,
+    outcomes,
+    *,
+    snapshot_id,
+    overlay_revision,
+    max_files,
+    log,
+):
+    limit = int(max_files or 0)
+    if limit < 0:
+        limit = 0
     found = []
     matched_files = 0
     matched_total = 0
     scanned = 0
-
-    for index, (path, relative_path, overlay_text) in enumerate(targets, 1):
-        _raise_if_cancelled(cancel_check)
-
-        text = overlay_text
-        if text is None:
-            try:
-                text = read_text_safe(path)
-            except OSError as exc:
-                if log is not None:
-                    log(
-                        "поиск по VFS: не удалось прочитать %s: %s"
-                        % (path, exc)
-                    )
-                _report_progress(progress, index, total, path, root)
-                continue
-
-        scanned += 1
-        match = _scan_text(
-            path,
-            text,
-            needle_cmp,
-            compare_case,
-            root,
-            cancel_check,
-            relative_path=relative_path,
-        )
-        if match is not None:
-            matched_files += 1
-            matched_total += match.matches
-            if not limit or len(found) < limit:
-                found.append(match)
-        _report_progress(progress, index, total, path, root)
+    for match, scanned_count, error in outcomes:
+        scanned += int(scanned_count or 0)
+        if error and log is not None:
+            log("поиск по VFS: %s" % error)
+        if match is None:
+            continue
+        matched_files += 1
+        matched_total += match.matches
+        if not limit or len(found) < limit:
+            found.append(match)
 
     result = TextSearchResult(
-        query=needle,
+        query=query,
         files_scanned=scanned,
         matches=tuple(found),
         snapshot_id=snapshot_id,
@@ -333,5 +413,6 @@ __all__ = [
     "TextSearchResult",
     "collect_text_search_targets",
     "scan_text_file",
+    "search_text_file_job",
     "search_text_files",
 ]

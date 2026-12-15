@@ -14,6 +14,7 @@ from tests.qt_support import qapp
 from tests.support import SRC  # noqa: F401
 
 from sdk.contracts.events import Events
+from sdk.features.documents import EffectiveBytes, EffectiveText
 from sdk.features.items import ITEM_SECTION_MIME, encode_item_section
 from ui.platform.module_manifest import read_module_manifest
 from tests.test_ogg_comment import _make_file
@@ -94,15 +95,50 @@ class _Ui:
         self.window = window
         return True
 
-    def read_project_asset(self, path):
-        return None
+    def read_effective_text(self, path):
+        target = Path(path)
+        if str(target) in self.saved and isinstance(
+            self.saved[str(target)],
+            str,
+        ):
+            return EffectiveText(
+                text=self.saved[str(target)],
+                has_draft=True,
+                exists=True,
+            )
+        if target.is_file():
+            return EffectiveText(
+                text=target.read_text(encoding="utf-8", errors="replace"),
+                has_draft=False,
+                exists=True,
+            )
+        return EffectiveText(text="", has_draft=False, exists=False)
+
+    def read_effective_bytes(self, path):
+        target = Path(path)
+        stored = self.saved.get(str(target))
+        if isinstance(stored, (bytes, bytearray)):
+            return EffectiveBytes(
+                data=bytes(stored),
+                has_draft=True,
+                exists=True,
+            )
+        if target.is_file():
+            return EffectiveBytes(
+                data=target.read_bytes(),
+                has_draft=False,
+                exists=True,
+            )
+        return EffectiveBytes(data=b"", has_draft=False, exists=False)
 
     def update_project_asset(self, path, data):
         self.saved[str(path)] = data
         return True
 
-    def save_project_asset(self, path, data=None):
+    def save_project_asset(self, path, data=None, *, on_done=None):
         self.saved[str(path)] = data
+        if on_done is not None:
+            on_done(True, None)
         return True
 
     def project_asset_drafts(self):
@@ -243,7 +279,7 @@ class OggEditorUiTest(unittest.TestCase):
     def test_module_manifest_and_extension_filter(self):
         manifest = read_module_manifest(SRC / "modules" / "ogg_editor")
         self.assertEqual(manifest.id, "ogg_editor")
-        self.assertEqual(manifest.sdk_min, "0.13.0")
+        self.assertEqual(manifest.sdk_min, "0.26.0")
         self.assertEqual(
             tuple(item.id for item in manifest.requires),
             ("base",),

@@ -8,18 +8,23 @@
 
 from __future__ import annotations
 
-import re
+import hashlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Mapping, Optional, Tuple
 
+from runtime_guard import heavy_operation
+
+from core.cache.service import CacheService
+from core.tools.cache import file_stamp
 from core.tools.paths import path_key
-from core.tools.fs import read_text_safe
+from core.tools.fs import forest_config_dir, read_text_safe
+from core.xml.text import iter_tag_attributes
+
+COLORS_CATALOG_NAMESPACE = "catalog.colors"
 
 Color = Tuple[int, int, int, int]
 
-_COLOR_DEF_RE = re.compile(r"<color\b([^>]*)>", re.IGNORECASE)
-_ATTR_RE = re.compile(r"""([\w:.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
 CATALOG_VERSION = "1"
 
 
@@ -63,15 +68,7 @@ def _byte(value) -> int:
 def parse_color_definitions(text) -> Dict[str, Color]:
     """Разобрать ``color_defs.xml`` по правилам движка."""
     result: Dict[str, Color] = {}
-    for match in _COLOR_DEF_RE.finditer(str(text or "")):
-        attrs = {}
-        for attr in _ATTR_RE.finditer(match.group(1)):
-            key = attr.group(1).lower()
-            value = attr.group(2)
-            if value is None:
-                value = attr.group(3)
-            attrs[key] = value
-
+    for attrs in iter_tag_attributes(text, "color"):
         name = str(attrs.get("name", "")).strip()
         if not name:
             continue
@@ -108,74 +105,65 @@ def _overlay_text(overlay_files, path) -> Optional[str]:
     return None if item is None else item[1]
 
 
-def _file_stamp(path: Path) -> str:
-    try:
-        stat = path.stat()
-    except OSError:
-        return "missing"
-    return "%d:%d" % (stat.st_mtime_ns, stat.st_size)
-
-
 class ColorCatalog:
     """Ленивый кэш цветов по снимку проекта."""
 
-    def __init__(self):
-        self._key = None
-        self._value = EMPTY_COLORS
+    def __init__(self, cache_service=None):
+        self._cache_service = cache_service or CacheService()
 
-    @staticmethod
-    def _config_dir(forest, config_dir=None) -> Optional[Path]:
-        value = config_dir
-        if value is None and forest is not None:
-            value = getattr(forest, "scan_dir", None)
-        return Path(value) if value else None
-
+    @heavy_operation("ColorCatalog.load")
     def load(
         self,
         forest,
         overlay=None,
         config_dir=None,
     ) -> ColorSet:
-        cfg = self._config_dir(forest, config_dir)
+        cfg = forest_config_dir(forest, config_dir)
         if cfg is None:
             return EMPTY_COLORS
 
         path = cfg / "ui" / "color_defs.xml"
         overlay_files = _overlay_files(overlay)
-        text = _overlay_text(overlay_files, path)
-        if text is not None:
-            overlay_key = "overlay:%d" % hash(text)
+        overlay_text = _overlay_text(overlay_files, path)
+        if overlay_text is not None:
+            overlay_key = "overlay:%s" % hashlib.sha1(
+                overlay_text.encode("utf-8", "replace")
+            ).hexdigest()
         else:
-            overlay_key = "file:%s" % _file_stamp(path)
+            overlay_key = "file:%s" % file_stamp(path)
+        snapshot_id = str(getattr(forest, "cache_id", "") or "")
         key = (
             CATALOG_VERSION,
-            str(getattr(forest, "cache_id", "") or ""),
-            str(path).lower(),
+            path_key(path),
             overlay_key,
         )
-        if key == self._key:
-            return self._value
 
-        if text is None:
-            try:
-                text = read_text_safe(path)
-            except Exception:
-                text = ""
+        def compute():
+            if overlay_text is None:
+                try:
+                    text = read_text_safe(path)
+                except Exception:
+                    text = ""
+            else:
+                text = overlay_text
+            colors = parse_color_definitions(text)
+            entries = []
+            for name, rgba in colors.items():
+                entries.append(ColorDef(name=name, rgba=rgba, path=path))
+            entries.sort(key=lambda item: item.name)
+            return ColorSet(
+                by_name={item.name: item for item in entries},
+                entries=tuple(entries),
+                signature=str((CATALOG_VERSION, snapshot_id) + key[1:]),
+            )
 
-        colors = parse_color_definitions(text)
-        entries = []
-        for name, rgba in colors.items():
-            entries.append(ColorDef(name=name, rgba=rgba, path=path))
-        entries.sort(key=lambda item: item.name)
-        value = ColorSet(
-            by_name={item.name: item for item in entries},
-            entries=tuple(entries),
-            signature=str(key),
+        return self._cache_service.get_or_compute(
+            COLORS_CATALOG_NAMESPACE,
+            key,
+            compute,
+            deps=(path,),
+            snapshot_id=snapshot_id,
         )
-        self._key = key
-        self._value = value
-        return value
 
     def clear(self):
-        self._key = None
-        self._value = EMPTY_COLORS
+        self._cache_service.clear_namespace(COLORS_CATALOG_NAMESPACE)

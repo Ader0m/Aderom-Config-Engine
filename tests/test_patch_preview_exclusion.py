@@ -9,7 +9,7 @@ from unittest.mock import patch
 from PyQt5.QtWidgets import QMessageBox
 
 from tests.qt_support import qapp
-from tests.support import SRC  # noqa: F401
+from tests.support import SRC, TEST_PATHS  # noqa: F401
 
 from app.patching.models import PreviewItem, ProjectPatchPreview
 from app.projects import Project
@@ -76,7 +76,7 @@ def _preview(excluded=False):
 class PatchPreviewExclusionTest(unittest.TestCase):
     def test_toggle_excluded_marks_only_preview_item(self):
         preview = _preview()
-        dialog = ProjectPreviewDialog(preview)
+        dialog = ProjectPreviewDialog(preview, paths=TEST_PATHS)
         path = _patch_path(preview.items[0])
         entry = _file_item(dialog, path)
 
@@ -123,6 +123,7 @@ class PatchPreviewExclusionTest(unittest.TestCase):
             preview,
             on_write=on_write,
             write_enabled=True,
+            paths=TEST_PATHS,
         )
         entry = _file_item(dialog, _patch_path(preview.items[0]))
         dialog._toggle_excluded(entry)
@@ -147,7 +148,7 @@ class PatchPreviewExclusionTest(unittest.TestCase):
             captured["item"] = item
             return True
 
-        dialog = ProjectPreviewDialog(preview, on_rollback=on_rollback)
+        dialog = ProjectPreviewDialog(preview, on_rollback=on_rollback, paths=TEST_PATHS)
         entry = _file_item(dialog, _patch_path(preview.items[0]))
 
         with patch(
@@ -162,6 +163,26 @@ class PatchPreviewExclusionTest(unittest.TestCase):
         self.assertIs(captured["item"], preview.items[0])
         self.assertEqual(len(dialog.patch_paths()), 0)
 
+    def test_rollback_targets_ignore_path_form(self):
+        preview = _preview()
+        dialog = ProjectPreviewDialog(preview, paths=TEST_PATHS)
+        item = preview.items[0]
+        original = item.rollback_paths[0]
+        forms = (
+            Path(str(original).replace("\\", "/")),
+            Path(str(original).upper()),
+            original.parent / ".." / original.parent.name / original.name,
+        )
+        expected = TEST_PATHS.key(original)
+        try:
+            for form in forms:
+                paths, _resolved = dialog._rollback_targets(
+                    replace(item, rollback_paths=(form,))
+                )
+                self.assertEqual(paths, {expected})
+        finally:
+            dialog.force_close()
+
     def test_rollback_cancelled_keeps_item(self):
         preview = _preview()
         called = []
@@ -170,7 +191,7 @@ class PatchPreviewExclusionTest(unittest.TestCase):
             called.append(item)
             return True
 
-        dialog = ProjectPreviewDialog(preview, on_rollback=on_rollback)
+        dialog = ProjectPreviewDialog(preview, on_rollback=on_rollback, paths=TEST_PATHS)
         entry = _file_item(dialog, _patch_path(preview.items[0]))
 
         with patch(

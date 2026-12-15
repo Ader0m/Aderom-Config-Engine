@@ -9,6 +9,8 @@ from types import SimpleNamespace
 from tests.support import SRC  # noqa: F401
 from tests.semantic_support import build_service, write_ltx
 
+from sdk.contracts import ProjectOverlay
+
 
 class SemanticProvenanceTest(unittest.TestCase):
     def _fixture(self, files):
@@ -284,7 +286,7 @@ class SemanticProvenanceTest(unittest.TestCase):
         cfg, forest, service = self._fixture(
             {"system.ltx": original}
         )
-        overlay = SimpleNamespace(
+        overlay = ProjectOverlay(
             source_files={},
             resolved_edits={
                 cfg / "system.ltx": (original, edited, ()),
@@ -315,7 +317,7 @@ class SemanticProvenanceTest(unittest.TestCase):
 
     def test_overlay_source_file_is_reflected_in_provenance(self):
         cfg, forest, service = self._standard()
-        overlay = SimpleNamespace(
+        overlay = ProjectOverlay(
             source_files={
                 cfg / "extra.ltx": "[extra]\ne = 99\n",
             },

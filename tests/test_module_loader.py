@@ -46,7 +46,6 @@ class _Manifest:
         provides=(),
         needs=(),
         optional_needs=(),
-        optional_requires=(),
     ):
         self.id = module_id
         self.name = module_id
@@ -54,7 +53,6 @@ class _Manifest:
         self.sdk_min = "0.1.0"
         self.sdk_max = ""
         self.requires = tuple(requires)
-        self.optional_requires = tuple(optional_requires)
         self.provides = tuple(provides)
         self.needs = tuple(needs)
         self.optional_needs = tuple(optional_needs)
@@ -751,7 +749,6 @@ class ModuleConfigIntegrationTest(unittest.TestCase):
             "aconsumer",
             _manifest(
                 "aconsumer",
-                optional_requires=[{"id": "zprovider"}],
                 optional_needs=[
                     {"name": "demo.cap", "min_version": "1.0.0"}
                 ],
@@ -800,7 +797,6 @@ class ModuleConfigIntegrationTest(unittest.TestCase):
             "optional",
             _manifest(
                 "optional",
-                optional_requires=[{"id": "aprovider"}],
                 optional_needs=[
                     {"name": "demo.cap", "min_version": "1.0.0"}
                 ],

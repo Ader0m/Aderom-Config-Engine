@@ -10,5 +10,10 @@ def is_xml_path(path) -> bool:
 
 
 def is_ltx_path(path) -> bool:
-    """True для путей, которые открываются LTX-путём (не XML)."""
-    return Path(path).suffix.lower() != ".xml"
+    """True для файлов с расширением .ltx."""
+    return Path(path).suffix.lower() == ".ltx"
+
+
+def is_ltx_or_xml_path(path) -> bool:
+    """True для документов, которые обрабатывает базовый модуль."""
+    return is_ltx_path(path) or is_xml_path(path)

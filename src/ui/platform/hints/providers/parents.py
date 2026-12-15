@@ -10,16 +10,7 @@ from sdk.ui.hints import (
     HintItem,
     HintResult,
 )
-
-
-def _description(info):
-    if info is None:
-        return ""
-    if info.is_deleted:
-        return "удалена в DLTX"
-    if info.path is not None:
-        return "%s:%d" % (info.path.name, info.line or 0)
-    return ""
+from ui.platform.hints.helpers import section_description
 
 
 class ParentNameProvider:
@@ -50,7 +41,7 @@ class ParentNameProvider:
                     HintItem(
                         label=info.name,
                         insert_text=info.name,
-                        description=_description(info),
+                        description=section_description(info),
                         kind=KIND_SECTION,
                         sort_key=info.name,
                     )

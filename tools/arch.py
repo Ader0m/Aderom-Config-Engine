@@ -26,30 +26,11 @@ from tools.arch_rules import (  # noqa: E402
     count_by_file,
     format_counts_diff,
     load_baseline,
+    load_layer_matrix,
     load_rules,
+    validate_registry,
     write_baseline,
 )
-
-
-ALLOWED_IMPORTS = {
-    "core": "только core",
-    "sdk": "только sdk",
-    "app": "app, core.api.*, sdk",
-    "platform": "platform, sdk",
-    "ui": "ui, platform, app, sdk",
-    "modules": "свой пакет modules.<id>, sdk, PyQt",
-    "composition": "все слои",
-}
-
-FORBIDDEN_IMPORTS = {
-    "core": "sdk, app, platform, ui, modules",
-    "sdk": "core, app, platform, ui, modules",
-    "app": "ui, platform, modules",
-    "platform": "ui",
-    "ui": "core (напрямую), modules",
-    "modules": "core, app, platform, ui, другой модуль",
-    "composition": "нет",
-}
 
 
 def layer_for(path_text: str) -> str:
@@ -83,6 +64,13 @@ def applicable_rules(rules, layer: str):
 
 def command_plan(args) -> int:
     rules = load_rules()
+    errors = validate_registry(rules)
+    if errors:
+        print("REGISTRY FAILED")
+        for error in errors:
+            print("  " + error)
+        return 1
+    matrix = load_layer_matrix()
     layers = {}
     for path in args.paths:
         layers.setdefault(layer_for(path), []).append(path)
@@ -90,8 +78,9 @@ def command_plan(args) -> int:
         print("Слой: %s" % layer)
         for path in paths:
             print("  %s" % path)
-        print("Можно импортировать: %s" % ALLOWED_IMPORTS.get(layer, "?"))
-        print("Запрещено: %s" % FORBIDDEN_IMPORTS.get(layer, "?"))
+        info = matrix.get(layer, {})
+        print("Можно импортировать: %s" % info.get("allowed", "?"))
+        print("Запрещено: %s" % info.get("forbidden", "?"))
         print("Правила:")
         for rule in applicable_rules(rules, layer):
             print("  %-8s %s" % (rule.id, rule.statement))
@@ -101,8 +90,23 @@ def command_plan(args) -> int:
     return 0
 
 
+def format_failure_details(rule, violations, actual, expected):
+    """Подробный вывод нового нарушения: ID, файл, строка, сообщение."""
+    lines = []
+    for violation in violations:
+        if actual.get(violation.path, 0) != expected.get(violation.path, 0):
+            lines.append("%s %s" % (rule.id, violation.as_text()))
+    return lines
+
+
 def command_check(args) -> int:
     rules = load_rules()
+    registry_errors = validate_registry(rules)
+    if registry_errors:
+        print("REGISTRY FAILED: %d ошибок" % len(registry_errors))
+        for error in registry_errors:
+            print("  " + error)
+        return 1
     baseline = load_baseline()
     selected = set(args.rule or ())
     failures = []
@@ -117,14 +121,16 @@ def command_check(args) -> int:
         expected = baseline.get(rule.id, {})
         total_legacy += sum(actual.values())
         if actual != expected:
-            failures.append((rule, actual, expected))
+            failures.append((rule, violations, actual, expected))
             continue
         if args.verbose and actual:
             print("%-8s %s: legacy %d" % (rule.id, rule.statement, sum(actual.values())))
             for violation in violations:
                 print("  " + violation.as_text())
-    for rule, actual, expected in failures:
+    for rule, violations, actual, expected in failures:
         print(format_counts_diff(rule, actual, expected))
+        for line in format_failure_details(rule, violations, actual, expected):
+            print("  " + line)
         print("  правило: %s" % rule.statement)
         print("  документ: %s" % rule.doc)
         print()

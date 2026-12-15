@@ -8,7 +8,8 @@ from types import SimpleNamespace
 
 from tests.support import SRC  # noqa: F401
 
-from modules.base.ltx_open import LtxFileOpener
+from sdk.features.documents import EffectiveText
+from modules.base.ltx_open import LtxFileOpener, ResolvedLtxHandler
 
 
 class _Session:
@@ -20,8 +21,10 @@ class _Session:
 class _Services:
     def __init__(self, path):
         self.path = path
+        self.reads = []
 
     def read_text(self, path):
+        self.reads.append(Path(path))
         return Path(path).read_text(encoding="utf-8")
 
     def relative_path(self, _forest, path):
@@ -33,30 +36,21 @@ class _Services:
 
 class _Ui:
     def __init__(self):
-        self.text = ""
-        self.label = ""
-        self.notice = ""
-        self.line = None
-        self.readonly = None
-        self.tab_id = None
-        self.tab_ids = []
+        self.opened = []
         self.logs = []
 
-    def show_text(self, text, label, readonly=True, source_path=None,
-                  line_number=None, syntax=True, notice=None, tab_id=None):
-        self.text = text
-        self.label = label
-        self.notice = notice or ""
-        self.line = line_number
-        self.readonly = readonly
-        self.tab_id = tab_id
-        self.tab_ids.append(tab_id)
+    def raw_show_calls(self):
+        raise AssertionError("raw-обработчик не должен показывать текст сам")
 
     def project_overlay(self):
         return None
 
     def current_file_request_id(self):
         return 0
+
+    def open_document(self, path, **kwargs):
+        self.opened.append((Path(path), kwargs))
+        return True
 
     def request_tab(self, tab_id):
         return False
@@ -98,11 +92,15 @@ class _FocusUi(_Ui):
 class _Documents:
     """Project text API для сырого просмотра LTX."""
 
-    def read_project_text(self, path):
+    def read_effective_text(self, path):
         path = Path(path)
         if path.is_file():
-            return path.read_text(encoding="utf-8")
-        return ""
+            return EffectiveText(
+                text=path.read_text(encoding="utf-8"),
+                has_draft=False,
+                exists=True,
+            )
+        return EffectiveText(text="", has_draft=False, exists=False)
 
 
 class _Tasks:
@@ -129,8 +127,8 @@ class _Ctx:
         )
 
 
-class LtxRawOpenTest(unittest.TestCase):
-    def _open(self, name, line_number):
+class LtxRawMetadataTest(unittest.TestCase):
+    def _metadata(self, name):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / name
             path.write_text(
@@ -139,27 +137,28 @@ class LtxRawOpenTest(unittest.TestCase):
             )
             ctx = _Ctx(path)
             opener = LtxFileOpener(ctx, _Session())
-            self.assertTrue(opener.open_raw(path, line_number))
-            lines = ctx.ui.text.splitlines()
-            self.assertEqual(
-                lines[ctx.ui.line - 1],
-                "first=1",
-            )
-            return ctx.ui
+            metadata = opener.raw_metadata(path)
+            return metadata, ctx
 
-    def test_raw_file_line_accounts_for_header(self):
-        ui = self._open("items.ltx", 2)
-        self.assertEqual(ui.label, "[Raw]items.ltx")
-        self.assertEqual(ui.tab_id, "base.raw:items.ltx")
-        self.assertIn("СЫРОЙ ФАЙЛ", ui.notice)
-        self.assertTrue(ui.readonly)
+    def test_raw_file_metadata(self):
+        metadata, ctx = self._metadata("items.ltx")
+        self.assertEqual(metadata.title, "[Raw]items.ltx")
+        self.assertEqual(metadata.tab_id, "base.raw:items.ltx")
+        self.assertIn("СЫРОЙ ФАЙЛ", metadata.notice)
+        self.assertTrue(metadata.readonly)
+        # Метаданные не читают файл и не показывают вкладку: это делает
+        # платформенный raw-presenter.
+        self.assertEqual(ctx.services.reads, [])
 
-    def test_patch_file_line_accounts_for_header(self):
-        ui = self._open("mod_items_patch.ltx", 2)
-        self.assertTrue(ui.label.startswith("DLTX PATCH:"))
-        self.assertEqual(ui.tab_id, "base.raw:mod_items_patch.ltx")
-        self.assertIn("DLTX-ПАТЧ", ui.notice)
-        self.assertFalse(ui.readonly)
+    def test_patch_file_metadata(self):
+        metadata, _ctx = self._metadata("mod_items_patch.ltx")
+        self.assertTrue(metadata.title.startswith("DLTX PATCH:"))
+        self.assertEqual(
+            metadata.tab_id,
+            "base.raw:mod_items_patch.ltx",
+        )
+        self.assertIn("DLTX-ПАТЧ", metadata.notice)
+        self.assertFalse(metadata.readonly)
 
     def test_two_patches_get_different_tab_ids(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -170,12 +169,34 @@ class LtxRawOpenTest(unittest.TestCase):
 
             ctx = _Ctx(first)
             opener = LtxFileOpener(ctx, _Session())
-            self.assertTrue(opener.open_raw(first))
-            self.assertTrue(opener.open_raw(second))
-
+            handler = ResolvedLtxHandler(opener)
             self.assertEqual(
-                ctx.ui.tab_ids,
+                [
+                    handler.raw_metadata(first).tab_id,
+                    handler.raw_metadata(second).tab_id,
+                ],
                 ["base.raw:mod_items_a.ltx", "base.raw:mod_items_b.ltx"],
+            )
+
+    def test_mod_patch_open_delegates_to_canonical_raw_open(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mod_items_patch.ltx"
+            path.write_text("[a]\nx = 1\n", encoding="utf-8")
+            ctx = _Ctx(path)
+            opener = LtxFileOpener(ctx, _Session())
+            self.assertTrue(opener.open(path))
+            self.assertEqual(
+                ctx.ui.opened,
+                [
+                    (
+                        path,
+                        {
+                            "context": "view",
+                            "raw": True,
+                            "request_id": None,
+                        },
+                    )
+                ],
             )
 
 
@@ -190,6 +211,7 @@ class LtxAlreadyOpenTest(unittest.TestCase):
                 raise AssertionError("повторный резолв не должен запускаться")
 
         ctx.tasks = Tasks()
+        ctx.documents.open_resolved_document = ctx.ui.open_resolved_document
         return ctx, LtxFileOpener(ctx, _Session()), path
 
     def test_open_existing_resolved_tab_skips_resolution(self):
@@ -200,13 +222,14 @@ class LtxAlreadyOpenTest(unittest.TestCase):
 
         self.assertEqual(ctx.ui.focused, [tab_id])
         self.assertEqual(ctx.ui.activated, [(tab_id, None)])
+        self.assertFalse(hasattr(ctx.ui, "open_resolved_tab"))
         self.assertIn("Файл уже открыт", "\n".join(ctx.ui.logs))
 
     def test_open_existing_resolved_tab_keeps_line_navigation(self):
         tab_id = "base.resolved:evaluation.ltx"
         ctx, opener, path = self._opener(tab_id)
 
-        self.assertTrue(opener.open_resolved_at_line(path, 42))
+        self.assertTrue(opener._open_resolved(path, line_number=42))
 
         self.assertEqual(ctx.ui.activated, [(tab_id, 42)])
 

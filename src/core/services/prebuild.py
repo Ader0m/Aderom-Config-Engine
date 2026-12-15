@@ -29,7 +29,7 @@ class PrebuildServices:
         self._lock = threading.RLock()
         self._forest = None
         self._config_dir = None
-        self._overlay = {}
+        self._overlay = None
         self._stale = False
         self._roots = None
 
@@ -48,7 +48,7 @@ class PrebuildServices:
         with self._lock:
             self._forest = forest
             self._config_dir = config_dir
-            self._overlay = overlay or {}
+            self._overlay = overlay
             self._stale = False
             self._roots = (
                 {Path(path) for path in roots}

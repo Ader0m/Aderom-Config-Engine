@@ -98,12 +98,12 @@ class _Documents:
         pass
 
     def open_resolved_tab(self, *args, **kwargs):
-        pass
+        return True
 
     def open_resolved_document(self, *args, **kwargs):
-        pass
+        return True
 
-    def ensure_resolved_document(self, *args, **kwargs):
+    def update_resolved_draft(self, *args, **kwargs):
         return True
 
     def retain_resolved_document(self, tab_id):

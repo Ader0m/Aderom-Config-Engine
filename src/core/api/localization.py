@@ -7,7 +7,9 @@ from core.localization import (
     LocalizationEntry,
     LocalizationService,
     LocalizationTable,
+    append_localization_strings,
     edit_localization_text,
+    localization_string_ids,
 )
 
 __all__ = [
@@ -16,5 +18,7 @@ __all__ = [
     "LocalizationIndex",
     "LocalizationService",
     "LocalizationTable",
+    "append_localization_strings",
     "edit_localization_text",
+    "localization_string_ids",
 ]

@@ -11,15 +11,21 @@ from pathlib import Path
 
 from sdk.contracts.events import PLATFORM_OWNER
 
+from .task_runner import TaskRunnerMixin
 
-class CommonActions:
+
+class CommonActions(TaskRunnerMixin):
     def __init__(self, api, services, tasks):
         self.api = api
         self.services = services
         self.tasks = tasks
 
     def open_raw(self, path):
-        self.api.request_open_file_raw(path)
+        return self.api.open_document(
+            path,
+            context="edit",
+            raw=True,
+        )
 
     def open_in_external_editor(self, path):
         self.api.log("Открытие в Notepad++: %s" % Path(path).name)
@@ -47,13 +53,19 @@ class CommonActions:
                 raise RuntimeError(message)
             return out
 
-        self.tasks.run(
+        def start_error(exc):
+            self.api.set_status("Ошибка")
+            self.api.log("Не удалось запустить сборку: %s" % exc)
+            self.api.show_error(str(exc))
+
+        self._run_task(
             work,
-            on_done=self._on_assemble_done,
+            self._on_assemble_done,
             on_log=self.api.log,
             operation_key="platform.assemble:%s" % self.api.paths.key(path),
             title="Сборка: %s" % path.name,
             owner=PLATFORM_OWNER,
+            on_error=start_error,
         )
 
     def _on_assemble_done(self, out, err):
@@ -72,15 +84,3 @@ class CommonActions:
         else:
             text = str(path)
         self.api.clipboard_set(text)
-
-    def sort_tree_by_files_desc(self, path=None):
-        self.api.sort_file_tree_by_files_desc()
-
-    def undo(self):
-        self.api.commands.execute("ui.editor_undo")
-
-    def redo(self):
-        self.api.commands.execute("ui.editor_redo")
-
-    def find(self):
-        self.api.commands.execute("ui.editor_find")

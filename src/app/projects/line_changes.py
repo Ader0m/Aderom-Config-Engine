@@ -110,6 +110,12 @@ def changed_line_numbers(
     return changed
 
 
+def changed_line_ranges_job(payload):
+    """Top-level job для ProcessExecutor: diff текста вне UI-потока."""
+    original_text, current_text = payload
+    return changed_line_ranges(original_text, current_text)
+
+
 def changed_line_ranges(
     original_text,
     current_text,
@@ -171,6 +177,7 @@ __all__ = [
     "LINE_CHANGE_MAP_VERSION",
     "changed_line_numbers",
     "changed_line_ranges",
+    "changed_line_ranges_job",
     "deserialize_change_map",
     "serialize_change_map",
 ]

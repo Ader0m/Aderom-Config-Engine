@@ -22,6 +22,8 @@ import difflib
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
+from runtime_guard import heavy_operation
+
 from core.patching.ltx.diff import DocumentChange, DiffIssue, diff_documents
 from core.patching.ltx.document import LtxDocument, parse_ltx_document
 from core.patching.ltx.changes import _line_source_label, line_context
@@ -514,6 +516,7 @@ def _summary_notes(
     return notes
 
 
+@heavy_operation("analyze_multiline_edit")
 def analyze_multiline_edit(
     original_text: str,
     edited_text: str,

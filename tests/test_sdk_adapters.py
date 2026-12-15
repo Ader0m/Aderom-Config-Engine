@@ -72,8 +72,8 @@ class _OwnerPlatform:
         self.calls.append(("close_module_window", key, owner))
         return True
 
-    def show_text(self, text, label, **kwargs):
-        self.calls.append(("show_text", label, kwargs.get("owner")))
+    def show_raw_text(self, text, label, **kwargs):
+        self.calls.append(("show_raw_text", label, kwargs.get("owner")))
         return True
 
     def set_editor_tab_dirty(self, tab_id, dirty, owner=None):
@@ -146,9 +146,16 @@ class _DocumentOwnerPlatform:
                           owner=None):
         return self._record("sync_tab", owner)
 
-    def ensure_resolved_document(self, tab_id, root_path, title="", text="",
-                                 line_sources=(), owner=None):
-        return self._record("ensure", owner)
+    def open_resolved_tab(self, tab_id, title, text, line_sources, root_path,
+                          line_number=None, request_id=None,
+                          document_format=None, owner=None):
+        self.calls.append(
+            ("open_resolved_tab", document_format, owner)
+        )
+        return True
+
+    def open_resolved_document(self, tab_id, line_number=None, owner=None):
+        return self._record("open_resolved_document", owner)
 
 
 class _Services:
@@ -276,12 +283,12 @@ class SdkAdapterTest(unittest.TestCase):
         self.assertTrue(bus.has("test.event", owner="second"))
         self.assertFalse(bus.has("test.event", owner="first"))
 
-    def test_publish_warns_on_foreign_namespace(self):
+    def test_publish_rejects_foreign_namespace(self):
         bus = EventBus()
         events = EventApiAdapter(bus)
         events.bind_owner("demo")
 
-        with self.assertLogs("ui.platform.sdk_bridge", level="WARNING"):
+        with self.assertRaises(ValueError):
             events.publish("other_module.event", None)
 
     def test_command_adapter_reports_missing_and_failing_handlers(self):
@@ -351,7 +358,16 @@ class SdkAdapterTest(unittest.TestCase):
         )
         ui.close_editor_tab("demo.tab")
         ui.close_module_window("demo.window")
-        ui.show_text("text", "Label", source_path="a.ltx")
+        ui.show_raw_text(
+            "text",
+            "Label",
+            source_path="a.ltx",
+            tab_id="base.raw:a.ltx",
+            readonly=True,
+            notice="notice",
+            line_number=3,
+            request_id=7,
+        )
         ui.set_editor_tab_dirty("demo.tab", True)
         ui.set_editor_tab_busy("demo.tab", True)
         ui.save_state("state.key", {"a": 1})
@@ -365,7 +381,7 @@ class SdkAdapterTest(unittest.TestCase):
                 "open_dock",
                 "close_editor_tab",
                 "close_module_window",
-                "show_text",
+                "show_raw_text",
                 "set_editor_tab_dirty",
                 "set_editor_tab_busy",
                 "save_state",
@@ -439,10 +455,15 @@ class SdkAdapterTest(unittest.TestCase):
             (),
             Path("root.ltx"),
         ))
-        self.assertTrue(documents.ensure_resolved_document(
+        self.assertTrue(documents.open_resolved_tab(
             "tab",
-            Path("root.ltx"),
+            "Title",
+            "text",
+            (),
+            Path("root.xml"),
+            document_format="xml",
         ))
+        self.assertTrue(documents.open_resolved_document("tab", 3))
 
         self.assertEqual(
             [call[0] for call in platform.calls],
@@ -459,12 +480,16 @@ class SdkAdapterTest(unittest.TestCase):
                 "release",
                 "update_draft",
                 "sync_tab",
-                "ensure",
+                "open_resolved_tab",
+                "open_resolved_document",
             ],
         )
+        self.assertEqual(platform.calls[-2], ("open_resolved_tab", "xml", "demo"))
         self.assertTrue(
             all(call[-1] == "demo" for call in platform.calls)
         )
+        for name in ("ensure_resolved_document", "open_xml_resolved_tab"):
+            self.assertFalse(hasattr(documents, name), name)
 
 
 class CanonicalRedirectTest(unittest.TestCase):
@@ -501,10 +526,6 @@ class CanonicalRedirectTest(unittest.TestCase):
             self.calls.append(("resolver", forest, config_dir, log))
             return "done"
 
-        def read_text(self, path):
-            self.calls.append(("read", path))
-            return "text"
-
         def open_external_editor(self, path):
             self.calls.append(("editor", path))
             return True, ""
@@ -521,7 +542,6 @@ class CanonicalRedirectTest(unittest.TestCase):
         self.assertIsInstance(info, PatchTargetInfo)
         self.assertEqual(info.root_path, Path("root.ltx"))
         self.assertEqual(adapter.run_resolver(forest, "cfg"), "done")
-        self.assertEqual(adapter.read_text("a.ltx"), "text")
         self.assertEqual(
             adapter.open_external_editor("a.ltx"),
             (True, ""),
@@ -534,7 +554,6 @@ class CanonicalRedirectTest(unittest.TestCase):
                 "root",
                 "target",
                 "resolver",
-                "read",
                 "editor",
             ],
         )
@@ -596,8 +615,8 @@ class CanonicalRedirectTest(unittest.TestCase):
             adapter.resolve_scan_dir("cfg")
         with self.assertRaises(AttributeError):
             adapter.game_root(object())
-        with self.assertRaises(AttributeError):
-            adapter.read_text("a.ltx")
+        self.assertFalse(hasattr(adapter, "read_text"))
+        self.assertFalse(hasattr(adapter, "read_xml_text"))
 
     def test_contributors_are_shared_without_setattr(self):
         class SlottedProvider:

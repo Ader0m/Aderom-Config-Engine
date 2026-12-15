@@ -10,6 +10,10 @@ from unittest.mock import patch
 from tests.support import SRC  # noqa: F401
 
 from tests.qt_support import qapp
+from app.documents import (
+    prepare_field_edit_target_job,
+    prepare_line_edit_target_job,
+)
 from core.patching.ltx.document import parse_ltx_document as real_parse
 from ui.bus import EventBus
 from ui.editor_tabs import EditorTabs
@@ -92,6 +96,21 @@ class _DeferredTasks:
                 on_done(result, None)
 
 
+class _RecordingExecutor:
+    """Процессный исполнитель без реального spawn: пишет payload'ы."""
+
+    def __init__(self):
+        self.calls = []
+
+    def workers(self):
+        return 2
+
+    def map(self, worker, jobs, **_kwargs):
+        jobs = list(jobs)
+        self.calls.append((worker, jobs))
+        return [worker(job) for job in jobs]
+
+
 class ResolvedAsyncEditTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -167,9 +186,76 @@ class ResolvedAsyncEditTest(unittest.TestCase):
         # следующей операцией, которой действительно нужен разбор.
         self.assertIsNone(self.document.parsed_document())
 
+    def _open_large_document(self):
+        tab_id = "base.resolved:large.ltx"
+        text = "[item]\nkind = i_food\ncost = 10\n" + ("\n" * 400_000)
+        sources = tuple([None] * (text.count("\n") + 1))
+        self.api.open_resolved_tab(
+            tab_id,
+            "[Res]large.ltx",
+            text,
+            sources,
+            Path(self._tmp.name) / "large.ltx",
+        )
+        self.api.process_executor = _RecordingExecutor()
+        return tab_id, self.api.resolved_document(tab_id)
+
+    def test_large_field_edit_process_payload_has_no_source_map(self):
+        tab_id, document = self._open_large_document()
+        sources = document.line_sources
+        result = []
+
+        self.assertTrue(
+            self.api.apply_resolved_field_edit_async(
+                tab_id,
+                "item",
+                "cost",
+                "20",
+                on_done=lambda ok, error: result.append((ok, error)),
+            )
+        )
+
+        executor = self.api.process_executor
+        self.assertEqual(len(executor.calls), 1)
+        worker, jobs = executor.calls[0]
+        self.assertIs(worker, prepare_field_edit_target_job)
+        self.assertEqual(len(jobs[0]), 5)
+        self.assertNotIn(sources, jobs[0])
+        self.assertIn("cost = 20", document.current_text)
+        self.assertIs(document.line_sources, sources)
+        self.assertIsNone(document.parsed_document())
+        self.assertEqual(result, [(True, None)])
+
+    def test_large_line_edit_process_payload_has_no_source_map(self):
+        tab_id, document = self._open_large_document()
+        sources = document.line_sources
+        result = []
+
+        self.assertTrue(
+            self.api.apply_resolved_line_edit_async(
+                tab_id,
+                "replace",
+                3,
+                "cost = 30",
+                section="item",
+                on_done=lambda ok, error: result.append((ok, error)),
+            )
+        )
+
+        executor = self.api.process_executor
+        self.assertEqual(len(executor.calls), 1)
+        worker, jobs = executor.calls[0]
+        self.assertIs(worker, prepare_line_edit_target_job)
+        self.assertEqual(len(jobs[0]), 5)
+        self.assertNotIn(sources, jobs[0])
+        self.assertIn("cost = 30", document.current_text)
+        self.assertIs(document.line_sources, sources)
+        self.assertIsNone(document.parsed_document())
+        self.assertEqual(result, [(True, None)])
+
     def test_line_edit_with_known_section_does_not_parse_ltx(self):
         with patch(
-            "app.documents.parse_ltx_document",
+            "core.patching.ltx.document.parse_ltx_document",
             side_effect=AssertionError("полный разбор не нужен"),
         ):
             self.assertTrue(
@@ -186,7 +272,7 @@ class ResolvedAsyncEditTest(unittest.TestCase):
 
     def test_second_edit_reuses_parsed_document(self):
         with patch(
-            "app.documents.parse_ltx_document",
+            "core.patching.ltx.document.parse_ltx_document",
             side_effect=real_parse,
         ) as parser:
             self.api.apply_resolved_field_edit_async(
@@ -398,9 +484,13 @@ class ResolvedAsyncEditTest(unittest.TestCase):
             )
         )
         self.assertFalse(
-            self.api.ensure_resolved_document(
+            self.api.update_resolved_draft(
                 tab_id,
                 document.root_path,
+                document.title,
+                document.original_text,
+                document.current_text,
+                document.line_sources,
                 owner="mod_b",
             )
         )
@@ -425,11 +515,12 @@ class ResolvedAsyncEditTest(unittest.TestCase):
     def test_foreign_owner_can_open_document_without_stealing_it(self):
         tab_id = "base.resolved:shared.ltx"
         root = Path(self._tmp.name) / "shared.ltx"
-        self.assertIsNotNone(
-            self.api.ensure_resolved_document(
+        self.assertTrue(
+            self.api.update_resolved_draft(
                 tab_id,
                 root,
                 "[Res]shared.ltx",
+                "[item]\nkind = i_food\ncost = 10\n",
                 "[item]\nkind = i_food\ncost = 10\n",
                 (None, None, None),
                 owner="item_browser",

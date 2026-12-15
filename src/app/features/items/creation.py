@@ -11,14 +11,17 @@ import re
 
 from pathlib import Path
 
+from core.api.localization import (
+    append_localization_strings,
+    localization_string_ids,
+)
+from core.api.vfs import safe_filename_component
 from sdk.features.items.models import ItemCreationPlan
 
 
 def project_tag(name) -> str:
     """Безопасный тег проекта для имён файлов и ключей локализации."""
-    value = str(name or "").strip().lower()
-    value = re.sub(r"[^\w.-]+", "_", value, flags=re.UNICODE)
-    return value.strip("._-") or "project"
+    return safe_filename_component(name, "project")
 
 
 def creation_paths(scan_dir, project_name):
@@ -115,48 +118,6 @@ def _append_item_section(text: str, block: str, newline: str = "\n") -> str:
     return text.rstrip() + newline + newline + block + newline
 
 
-def _xml_string_entries(
-    name_key: str,
-    description_key: str,
-    newline: str = "\n",
-) -> str:
-    lines = []
-    for key in (name_key, description_key):
-        lines.extend((
-            '\t<string id="%s">' % key,
-            "\t\t<text></text>",
-            "\t</string>",
-        ))
-    return newline.join(lines)
-
-
-def _append_xml_strings(
-    text: str,
-    name_key: str,
-    description_key: str,
-    newline: str = "\n",
-) -> str:
-    block = _xml_string_entries(name_key, description_key, newline)
-    text = str(text or "")
-
-    if not text.strip():
-        return newline.join((
-            '<?xml version="1.0" encoding="windows-1251"?>',
-            "",
-            "<string_table>",
-            block,
-            "</string_table>",
-            "",
-        ))
-
-    marker = "</string_table>"
-    index = text.lower().rfind(marker)
-    if index == -1:
-        return text.rstrip() + newline + newline + block + newline
-
-    return text[:index].rstrip() + newline + block + newline + text[index:]
-
-
 def plan_item_creation(
     item_text: str,
     xml_text: str,
@@ -184,11 +145,7 @@ def plan_item_creation(
     xml_newline = "\r\n" if "\r\n" in xml_text else "\n"
 
     base_key = "st_ace_%s" % tag
-    existing_ids = re.findall(
-        r'<string\s+id\s*=\s*"([^"]+)"',
-        xml_text,
-        flags=re.IGNORECASE,
-    )
+    existing_ids = localization_string_ids(xml_text)
     key_base = _next_localization_base(base_key, existing_ids)
     name_key = key_base + "_name"
     description_key = key_base + "_descr"
@@ -206,11 +163,13 @@ def plan_item_creation(
         block,
         newline=item_newline,
     )
-    xml_text = _append_xml_strings(
+    xml_text = append_localization_strings(
         xml_text,
-        name_key,
-        description_key,
+        ((name_key, ""), (description_key, "")),
         newline=xml_newline,
+        create_document=True,
+        allow_fragment_append=True,
+        multiline=True,
     )
     return ItemCreationPlan(
         section=section,

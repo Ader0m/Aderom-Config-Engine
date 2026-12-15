@@ -10,6 +10,7 @@ from tests.support import SRC  # noqa: F401
 
 from core.models import LineSource
 from app.projects import ProjectResolvedDraft, ProjectService
+from app.projects.models import resolved_key
 
 
 class ResolvedDraftStorageTest(unittest.TestCase):
@@ -56,14 +57,16 @@ class ResolvedDraftStorageTest(unittest.TestCase):
 
             target = self._draft_file(project)
             payload = json.loads(target.read_text(encoding="utf-8"))
-            self.assertEqual(payload["version"], 3)
+            self.assertEqual(payload["version"], 4)
+            self.assertEqual(payload["format"], "line-delta-v1")
+            self.assertNotIn("current_text", payload)
+            self.assertNotIn("original_text", payload)
+            self.assertTrue((target.parent / payload["base_file"]).is_file())
             self.assertEqual(len(payload["line_sources"]["sources"]), 2)
             self.assertNotIsInstance(payload["line_sources"], list)
-            # Крупный текст сжат, а original == current не дублируется.
-            self.assertIsInstance(payload["current_text"], dict)
-            self.assertNotIn("original_text", payload)
-            # Старый формат для этого текста весил бы несколько мегабайт.
-            self.assertLess(target.stat().st_size, 250_000)
+            # Старый формат для этого текста весил бы несколько мегабайт;
+            # текст лежит в базе, а JSON дельты остаётся компактным.
+            self.assertLess(target.stat().st_size, 50_000)
 
             project_id = project.id
             service.close()
@@ -145,7 +148,7 @@ class ResolvedDraftStorageTest(unittest.TestCase):
             self.assertIsNone(draft.line_sources[0])
             self.assertIs(draft.line_sources[1], draft.line_sources[2])
 
-            # При следующем сохранении старый формат мигрирует в v3.
+            # При следующем сохранении старый формат мигрирует в v4.
             service.save_resolved_draft("resolved:legacy")
             payload = json.loads(
                 (project.root_dir / "resolved" / "legacy.json").read_text(
@@ -153,7 +156,9 @@ class ResolvedDraftStorageTest(unittest.TestCase):
                 )
             )
             self.assertNotIsInstance(payload["line_sources"], list)
-            self.assertEqual(payload["version"], 3)
+            self.assertEqual(payload["version"], 4)
+            self.assertEqual(payload["format"], "line-delta-v1")
+            self.assertNotIn("current_text", payload)
 
 
 class CorruptedResolvedDraftTest(unittest.TestCase):
@@ -197,8 +202,8 @@ class ResolvedDraftKeyTest(unittest.TestCase):
                 "[a]\nx = 1\n",
                 "[a]\nx = 2\n",
             )
-            key = ProjectService.resolved_key("", root)
-            self.assertEqual(service.resolved_key("", root), key)
+            key = resolved_key("", root)
+            self.assertEqual(resolved_key("", root), key)
             self.assertIs(service.active.resolved_drafts[key], draft)
             self.assertIs(service.get_resolved_draft(key), draft)
 

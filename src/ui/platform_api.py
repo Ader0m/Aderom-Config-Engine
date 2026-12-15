@@ -40,10 +40,11 @@ from app.settings import AppSettings
 from app.workspace import SnapshotService, WorkspaceSession
 
 from .app_settings import AppSettingsDialog
-from .file_open_router import FileOpenRouter
+from .file_open_router import FileOpenRouter, normalize_context
 from .input_bindings import MouseBindingManager, ShortcutManager
 from .module_windows import ModuleWindowManager
 from .controllers.project_controller import ProjectControllerMixin
+from .controllers.project_save_queue import ProjectSaveQueue
 from .controllers.resolved import ResolvedDocumentMixin
 from .controllers.section_card import SectionCardMixin
 from .platform.operations import OperationRegistry
@@ -160,6 +161,7 @@ class PlatformApi(
             asset_registry=self.asset_types,
             file_readers=self.file_readers,
             process_executor=process_executor,
+            cache_service=getattr(services, "cache_service", None),
         )
         self.workspace = WorkspaceSession(
             getattr(services, "tree", services) if services is not None else None,
@@ -172,7 +174,6 @@ class PlatformApi(
         # после него пункт меню называется «Пересобрать патч».
         self._patch_preview_ready = False
         # Асинхронная запись патч-мода: один активный проход.
-        self._patch_write_running = False
         self._patch_preview_dialog = None
         self._patch_preview_theme_sub = None
         # Окно предпросмотра живёт между открытиями: инвалидация файлов
@@ -184,26 +185,15 @@ class PlatformApi(
         self._patch_preview_epoch = 0
         self._patch_log_lines = []
         self._close_pending = False
-        self._close_flush_running = False
-        self._close_cleanup_running = False
         self._close_flush_project = None
         self._close_flush_failed = False
         self._closing = False
         self._prebuild_last_state = "idle"
         self._prebuild_last_signature = None
-        # Асинхронное сохранение (Ctrl+S, автосохранение, закрытие
-        # вкладки): один активный проход и один отложенный. Повторные
-        # запросы объединяются, отложенный запускается только если после
-        # активного прохода остались реальные изменения.
-        self._autosave_running = False
-        self._autosave_pending = False
-        self._autosave_project = None
-        self._autosave_pending_project = None
-        self._save_reason = ""
-        self._save_pending_reason = ""
-        # Пока проект активируется, закрытие вкладок не должно
-        # запускать сохранение старого проекта.
-        self._project_activation_running = False
+        # Единое состояние очереди сохранения проекта (общий проход
+        # autosave/request_project_save, текстовые записи, отложенные
+        # замены и ожидающие asset-callback'и).
+        self._save_queue = ProjectSaveQueue()
         # «Сформировать патч» ждёт завершения сохранения и повторяется.
         self._patch_preview_after_save = False
 
@@ -213,7 +203,7 @@ class PlatformApi(
         self._file_request_seq = 0
         self._pending_file_actions = {}
         self._pending_file_request_ids = {}
-        self._active_file_request_ids = []
+        self._active_file_contexts = []
 
         # Живые resolved-документы: один владелец текста на tab_id.
         self._resolved_documents = {}
@@ -225,13 +215,6 @@ class PlatformApi(
         # Очереди фоновых правок resolved-документов по tab_id.
         self._resolved_edit_queues = {}
         self._resolved_edit_active = set()
-
-        # Фоновые записи текстовых черновиков: не более одной на файл.
-        # ``_text_save_pending`` хранит последний текст, пришедший во
-        # время уже выполняющейся записи.
-        self._text_save_jobs = {}
-        self._text_save_pending = {}
-        self._text_batch_active = set()
 
         self._file_opened_sub = events.subscribe(
             Events.FILE_OPENED,
@@ -257,18 +240,10 @@ class PlatformApi(
             self._on_project_changed,
         )
 
-        commands.register("ui.open_file", self.request_open_file)
-        commands.register("ui.open_file_raw", self.request_open_file_raw)
         commands.register("ui.editor_undo", self.request_editor_undo)
         commands.register("ui.editor_redo", self.request_editor_redo)
         commands.register("ui.editor_find", self.request_editor_find)
         commands.register("ui.item_card_at_cursor", self.request_item_card_at_cursor)
-        commands.register("ui.open_file_at_line", self.request_open_file_at_line)
-        commands.register(
-            "ui.open_file_raw_at_line",
-            self.request_open_file_raw_at_line,
-        )
-        commands.register("ui.open_file_with_search", self.request_open_file_with_search)
 
 
     # -------------------------------------------------- запросы открытия
@@ -280,12 +255,18 @@ class PlatformApi(
         self._file_request_seq += 1
         return self._file_request_seq
 
-    def _queue_file_action(self, path, kind, value):
+    def _queue_file_action(self, path, kind, value, request_id=None):
         """Запомнить навигацию и вернуть id запроса открытия."""
-        request_id = self._next_file_request_id()
+        if request_id is None:
+            request_id = self._next_file_request_id()
+        request_id = int(request_id)
+        if request_id > self._file_request_seq:
+            self._file_request_seq = request_id
         key = self._path_key(path)
         self._pending_file_actions[request_id] = (key, kind, value)
-        self._pending_file_request_ids.setdefault(key, []).append(request_id)
+        ids = self._pending_file_request_ids.setdefault(key, [])
+        if request_id not in ids:
+            ids.append(request_id)
         return request_id
 
     def _discard_file_request(self, request_id):
@@ -316,13 +297,21 @@ class PlatformApi(
         return int(ids[0]) if ids else 0
 
     def _active_file_request_id(self):
-        if not self._active_file_request_ids:
+        if not self._active_file_contexts:
             return 0
-        return int(self._active_file_request_ids[-1] or 0)
+        return int(self._active_file_contexts[-1]["request_id"] or 0)
 
     def current_file_request_id(self):
         """id текущего запроса открытия (0 вне обработчика)."""
         return self._active_file_request_id()
+
+    def current_file_owner(self):
+        """Владелец текущего запроса открытия (<platform> вне обработчика)."""
+        if not self._active_file_contexts:
+            return PLATFORM_OWNER
+        return str(
+            self._active_file_contexts[-1]["owner"] or PLATFORM_OWNER
+        )
 
     def _resolve_file_request_id(self, path, request_id=None, claim=False):
         """Выбрать request_id для события открытия.
@@ -340,14 +329,31 @@ class PlatformApi(
             return self._oldest_file_request_id(path)
         return 0
 
-    def _run_file_request(self, request_id, opener):
-        """Выполнить открытие, привязав к нему request_id."""
-        self._active_file_request_ids.append(int(request_id or 0))
+    def _make_file_request_context(
+        self,
+        request_id,
+        owner=None,
+        path=None,
+    ):
+        return {
+            "request_id": int(request_id or 0),
+            "owner": str(owner or PLATFORM_OWNER),
+            "path_key": self._path_key(path) if path is not None else None,
+            "failed": False,
+        }
+
+    def _run_file_request_context(self, context, opener):
+        self._active_file_contexts.append(context)
         try:
             return bool(opener())
         finally:
-            if self._active_file_request_ids:
-                self._active_file_request_ids.pop()
+            if self._active_file_contexts:
+                self._active_file_contexts.pop()
+
+    def _run_file_request(self, request_id, opener, owner=None):
+        """Выполнить открытие, привязав к нему request_id и владельца."""
+        context = self._make_file_request_context(request_id, owner)
+        return self._run_file_request_context(context, opener)
 
     def _pop_oldest_file_request(self, path):
         key = self._path_key(path)
@@ -534,22 +540,50 @@ class PlatformApi(
         self._update_project_status()
 
     # -------------------------------------------------- проект
-    def _invalidate_resolver_cache(self, *, mark_preview_stale=True):
+    def _mark_invalidation_preview_stale(
+        self,
+        mark_preview_stale,
+        reason=None,
+    ):
+        """Единая политика :meth:`_mark_patch_preview_stale`."""
+        if not mark_preview_stale:
+            return
+        if reason is None:
+            self._mark_patch_preview_stale()
+        else:
+            self._mark_patch_preview_stale(reason)
+
+    def _invalidate_resolver_cache(
+        self,
+        *,
+        mark_preview_stale=True,
+        preview_stale_reason=None,
+    ):
         """Сбросить кеш и пометить предсборку устаревшей."""
         # Полная инвалидация отменяет и точечный набор корней: иначе
         # следующая предсборка соберёт только старый «затронутый» корень
         # и оставит остальной кеш пустым.
-        if mark_preview_stale:
-            self._mark_patch_preview_stale()
+        self._mark_invalidation_preview_stale(
+            mark_preview_stale,
+            preview_stale_reason,
+        )
         self._project_prebuild_roots = None
         self.services.cache_control.invalidate_resolver_cache()
 
-    def _invalidate_paths(self, paths, *, mark_preview_stale=True):
+    def _invalidate_paths(
+        self,
+        paths,
+        *,
+        mark_preview_stale=True,
+        preview_stale_reason=None,
+    ):
         """Инвалидировать только корни, в поддеревья которых входят пути."""
         paths = [Path(path) for path in (paths or ()) if path is not None]
         roots = self.workspace.roots_for(paths)
-        if mark_preview_stale:
-            self._mark_patch_preview_stale()
+        self._mark_invalidation_preview_stale(
+            mark_preview_stale,
+            preview_stale_reason,
+        )
         if roots:
             self.services.cache_control.invalidate_paths(roots)
             self._project_prebuild_roots = roots
@@ -563,9 +597,7 @@ class PlatformApi(
         else:
             reason = "сервис не поддерживает точечную инвалидацию"
         self.log("Проект: полная инвалидация кэша (%s)" % reason)
-        self._invalidate_resolver_cache(
-            mark_preview_stale=mark_preview_stale,
-        )
+        self._invalidate_resolver_cache(mark_preview_stale=False)
         return False
 
 
@@ -886,41 +918,251 @@ class PlatformApi(
             )
             return False
 
-    def request_file_open(self, path):
+    # -------------------------------------------------- каноническое открытие
+    def open_document(
+        self,
+        path,
+        *,
+        context,
+        line=None,
+        search=None,
+        raw=False,
+        quiet=False,
+        request_id=None,
+        owner=None,
+    ) -> bool:
+        """Единый вход открытия файла для дерева, меню, модулей и SDK.
+
+        ``context`` — контекст маршрутизации обработчиков; ``line`` и
+        ``search`` задают отложенную навигацию по ``FILE_OPENED``;
+        ``raw=True`` открывает исходный текст через единый raw-presenter
+        ``show_raw_text`` с метаданными ``FileOpenHandler.raw_metadata``.
+        По ``owner`` платформа
+        помнит, от чьего имени идёт запрос, а задачи получают этого
+        владельца. Результат — ``True``, если запрос принят обработчиком.
+        """
         path = Path(path)
-        if self.dispatch_action(Events.UI_FILE_OPEN_REQUESTED, path):
-            return True
         try:
-            return bool(self.commands.execute("ui.open_file", path))
-        except Exception:
+            context = normalize_context(context)
+        except ValueError as exc:
+            self.log("open_document: %s" % exc)
+            return False
+        if line is not None and search is not None:
             self.log(
-                "request_file_open(%s): ошибка открытия:\n%s"
+                "open_document: нельзя одновременно задать line и search"
+            )
+            return False
+        try:
+            line_value = None if line is None else int(line)
+            search_value = None if search is None else str(search)
+            request_id_value = (
+                None if request_id is None else int(request_id)
+            )
+        except (TypeError, ValueError) as exc:
+            self.log("open_document: недопустимые параметры: %s" % exc)
+            return False
+        has_navigation = (
+            line_value is not None or search_value is not None
+        )
+        if not raw and not has_navigation:
+            if self.dispatch_action(Events.UI_FILE_OPEN_REQUESTED, path):
+                return True
+
+        pending_id = 0
+        if has_navigation:
+            kind = "line" if line_value is not None else "search"
+            value = line_value if kind == "line" else search_value
+            if request_id_value is None or request_id_value <= 0:
+                pending_id = self._queue_file_action(path, kind, value)
+            else:
+                pending_id = self._queue_file_action(
+                    path,
+                    kind,
+                    value,
+                    request_id=request_id_value,
+                )
+        elif request_id_value is not None:
+            pending_id = request_id_value
+        else:
+            # Открытие без навигации отменяет ожидавшие её запросы.
+            self._discard_file_requests_for_path(path)
+
+        request_context = self._make_file_request_context(
+            pending_id,
+            owner=owner,
+            path=path,
+        )
+        try:
+            if raw:
+                ok = self._run_file_request_context(
+                    request_context,
+                    lambda: self._open_raw_document(
+                        path,
+                        context=context,
+                        line=line_value,
+                        quiet=quiet,
+                    ),
+                )
+            else:
+                ok = self._run_file_request_context(
+                    request_context,
+                    lambda: self.router.open(
+                        path,
+                        self,
+                        context=context,
+                    ),
+                )
+        except Exception as exc:
+            self.log(
+                "open_document(%s): ошибка открытия:\n%s"
                 % (path, traceback.format_exc())
             )
-            return False
+            if pending_id:
+                self._discard_file_request(pending_id)
+            ok = False
+            request_context["error"] = exc
 
-    # -------------------------------------------------- команды платформы
-    def request_open_file(self, path, context="view", quiet=False):
-        # Явное открытие без навигации отменяет ожидавшие её запросы.
-        self._discard_file_requests_for_path(path)
-        try:
-            ok = self._run_file_request(
-                0,
-                lambda: self.router.open(path, self, context=context),
-            )
-        except ValueError as exc:
-            self.log("request_open_file: %s" % exc)
-            return False
-        if not ok and not quiet:
+        if ok:
+            return True
+
+        if pending_id:
+            self._discard_file_request(pending_id)
+        already_failed = bool(request_context.get("failed"))
+        error = request_context.get("error")
+        if error is not None:
+            reason = "Ошибка открытия: %s" % error
+        elif raw:
+            reason = "Не найден raw-обработчик исходного файла"
+        else:
+            reason = "Не найден обработчик для открытия файла"
+        if not already_failed:
             self.notify_file_open_failed(
                 path,
-                "Не найден обработчик для открытия файла",
-                request_id=0,
+                reason,
+                request_id=pending_id or None,
             )
-            self.show_error(
-                "Не найден обработчик для открытия файла: %s" % path
+        if not quiet:
+            if error is not None:
+                self.show_error("Не удалось открыть %s: %s" % (path, error))
+            else:
+                self.show_error("%s: %s" % (reason, path))
+        return False
+
+    def _open_raw_document(
+        self,
+        path,
+        *,
+        context="view",
+        line=None,
+        quiet=False,
+    ):
+        """Открыть исходный файл через единый raw-presenter.
+
+        Метаданные формата отдаёт ``FileOpenHandler.raw_metadata``;
+        платформа читает текст фоновой задачей и показывает его через
+        ``show_raw_text``. Для форматов без raw-метаданных используется
+        generic default-обработчик (``TextEditorHandler``).
+        """
+        path = Path(path)
+        request_id = int(self.current_file_request_id() or 0)
+        owner = str(self.current_file_owner() or PLATFORM_OWNER)
+
+        def present(metadata, text):
+            return bool(
+                self.show_raw_text(
+                    text,
+                    metadata.title,
+                    source_path=path,
+                    tab_id=metadata.tab_id,
+                    readonly=metadata.readonly,
+                    notice=metadata.notice or None,
+                    line_number=line,
+                    request_id=request_id or None,
+                    owner=owner,
+                )
             )
-        return ok
+
+        def work(_log):
+            metadata = self.router.raw_metadata(
+                path,
+                self,
+                context=context,
+            )
+            if metadata is None:
+                return None
+            return metadata, self.read_effective_text(path).text
+
+        def failed(error):
+            self.notify_file_open_failed(
+                path,
+                reason=str(error),
+                request_id=request_id or None,
+            )
+            if not quiet:
+                self.show_error(
+                    "Не удалось прочитать %s: %s" % (path.name, error)
+                )
+
+        def not_presented(metadata):
+            self.notify_file_open_failed(
+                path,
+                reason="Файл не показан в raw-представлении",
+                request_id=request_id or None,
+            )
+            if not quiet:
+                self.show_error(
+                    "Не удалось показать %s: %s"
+                    % (path.name, metadata.title)
+                )
+
+        def done(result, error):
+            if error is not None:
+                failed(error)
+                return
+            if result is None:
+                fallback = self._make_file_request_context(
+                    request_id,
+                    owner=owner,
+                    path=path,
+                )
+                try:
+                    self._run_file_request_context(
+                        fallback,
+                        lambda: self.router.open_default(
+                            path,
+                            self,
+                            context=context,
+                        ),
+                    )
+                except Exception as exc:
+                    failed(exc)
+                return
+            metadata, text = result
+            if not present(metadata, text):
+                not_presented(metadata)
+
+        tasks = self.tasks
+        if tasks is None:
+            metadata = self.router.raw_metadata(
+                path,
+                self,
+                context=context,
+            )
+            if metadata is None:
+                return bool(
+                    self.router.open_default(path, self, context=context)
+                )
+            text = self.read_effective_text(path).text
+            return present(metadata, text)
+
+        tasks.run(
+            work,
+            on_done=done,
+            operation_key="ui.open_raw:%s" % self._path_key(path),
+            title="Открытие исходного файла: %s" % path.name,
+            owner=owner,
+        )
+        return True
 
     # -------------------------------------------------- регистрации (SDK)
     def register_open_handler(self, handler, context=None, owner=None):
@@ -1036,11 +1278,19 @@ class PlatformApi(
             return False
         if not owner_value:
             owner_value = PLATFORM_OWNER
+        if spec.request_id is not None:
+            request_id = int(spec.request_id)
+        else:
+            request_id = self._resolve_file_request_id(
+                spec.source_path,
+                claim=spec.source_path is not None,
+            )
         opened = self.window.editor.open_tab(
             spec.id,
             spec.title or spec.id,
             widget,
             source_path=spec.source_path,
+            request_id=request_id,
             owner=owner_value,
         )
         if not opened:
@@ -1316,9 +1566,20 @@ class PlatformApi(
         return closer(owner)
 
     # -------------------------------------------------- ui-сервисы
-    def show_text(self, text, label, readonly=True, source_path=None,
-                  line_number=None, syntax=True, notice=None,
-                  request_id=None, tab_id=None, owner=None):
+    def show_raw_text(
+        self,
+        text,
+        label,
+        *,
+        source_path=None,
+        tab_id=None,
+        readonly=True,
+        notice=None,
+        line_number=None,
+        request_id=None,
+        owner=None,
+    ):
+        """Единственный платформенный raw-presenter текста."""
         if self.window is not None:
             editor = self.window.editor
             if not editor.can_manage_tab(tab_id, owner):
@@ -1335,8 +1596,8 @@ class PlatformApi(
                 claim=source_path is not None,
             )
             # Карту изменений даёт app, а не тот, кто показывает текст:
-            # raw-вью модуля и восстановленная вкладка получают одни и те
-            # же «насечки» без отдельной ветки. UI diff не считает.
+            # raw-вью и восстановленная вкладка получают одни и те же
+            # «насечки» без отдельной ветки. UI diff не считает.
             baseline_text = None
             change_ranges = None
             if source_path is not None:
@@ -1348,7 +1609,7 @@ class PlatformApi(
                 readonly=readonly,
                 source_path=source_path,
                 line_number=line_number,
-                syntax=syntax,
+                syntax=True,
                 notice=notice,
                 request_id=resolved_id,
                 tab_id=tab_id,
@@ -1356,26 +1617,25 @@ class PlatformApi(
                 baseline_text=baseline_text,
                 change_ranges=change_ranges,
             ))
-        self._log_buffer.append("[show_text до окна] %s" % label)
+        self._log_buffer.append("[show_raw_text до окна] %s" % label)
         return False
-
-    def request_open_file_raw(self, path):
-        self._discard_file_requests_for_path(path)
-        ok = self._run_file_request(
-            0,
-            lambda: self.router.open_default(path, self, context="edit"),
-        )
-        if not ok:
-            self.notify_file_open_failed(
-                path,
-                "Нет обработчика по умолчанию",
-                request_id=0,
-            )
-            self.show_error("Нет обработчика по умолчанию для: %s" % path)
-        return ok
 
     def notify_file_open_failed(self, path, reason="", request_id=None):
         """Опубликовать факт неудачного открытия от имени платформы."""
+        path = Path(path)
+        path_key = self._path_key(path)
+        for context in reversed(self._active_file_contexts):
+            if (
+                context.get("path_key") in (None, path_key)
+                and context.get("request_id") in (
+                    None,
+                    0,
+                    request_id,
+                    self._active_file_request_id(),
+                )
+            ):
+                context["failed"] = True
+                break
         resolved_id = self._resolve_file_request_id(
             path,
             request_id,
@@ -1384,7 +1644,7 @@ class PlatformApi(
         self.events.publish(
             Events.FILE_OPEN_FAILED,
             FileOpenFailed(
-                path=Path(path),
+                path=path,
                 request_id=resolved_id,
                 reason=str(reason or ""),
             ),
@@ -1437,61 +1697,6 @@ class PlatformApi(
             text=initial,
         )
         return text if ok and text else ""
-
-    def _request_open_with_action(
-        self,
-        path,
-        kind,
-        value,
-        opener,
-        missing_message,
-    ):
-        """Запросить открытие с отложенной навигацией.
-
-        У каждого запроса свой id: два запроса на один путь не затирают
-        друг друга и получают ровно своё событие открытия.
-        """
-        path = Path(path)
-        request_id = self._queue_file_action(path, kind, value)
-        ok = self._run_file_request(request_id, opener)
-        if not ok:
-            self._discard_file_request(request_id)
-            self.notify_file_open_failed(
-                path,
-                missing_message,
-                request_id=request_id,
-            )
-            self.show_error("%s: %s" % (missing_message, path))
-        return ok
-
-    def request_open_file_at_line(self, path, line_number: int):
-        """Открыть файл и перейти к указанной строке.
-
-        Навигация применяется не сразу: файл может открываться асинхронно
-        (резолв .ltx). Запрос ждёт события :attr:`Events.FILE_OPENED`
-        с собственным ``request_id``.
-        """
-        return self._request_open_with_action(
-            path,
-            "line",
-            int(line_number),
-            lambda: self.router.open(path, self),
-            "Не найден обработчик для открытия файла",
-        )
-
-    def request_open_file_with_search(self, path, search_text):
-        """Открыть файл и перейти к первому вхождению ``search_text``.
-
-        Навигация откладывается до факта открытия именно этого пути:
-        для резолва .ltx виджет создаётся позже, после фоновой сборки.
-        """
-        return self._request_open_with_action(
-            path,
-            "search",
-            search_text,
-            lambda: self.router.open(path, self),
-            "Не найден обработчик для открытия файла",
-        )
 
     # -------------------------------------------------- факты открытия
     def _on_file_opened(self, opened):
@@ -1546,7 +1751,7 @@ class PlatformApi(
                     )
             else:
                 self.log(
-                    "[open_file_with_search] активная вкладка не поддерживает "
+                    "[open_document] активная вкладка не поддерживает "
                     "поиск: %s" % type(widget).__name__
                 )
         elif kind == "line":
@@ -1554,7 +1759,7 @@ class PlatformApi(
                 widget.goto_line(value)
             else:
                 self.log(
-                    "[open_file_at_line] активная вкладка не поддерживает "
+                    "[open_document] активная вкладка не поддерживает "
                     "переход к строке: %s" % type(widget).__name__
                 )
 
@@ -1594,29 +1799,3 @@ class PlatformApi(
                 "[%s] отрисовка %.2f s (контент %.2f, вкладка %.2f): %s"
                 % (kind, total, content_elapsed, tab_elapsed, title)
             )
-
-    def request_open_file_raw_at_line(self, path, line_number: int):
-        """Открыть файл сырым текстом и перейти к указанной строке.
-
-        В отличие от :meth:`request_open_file_at_line`, обходит
-        зарегистрированные обработчики (например, XML-резолв) и всегда
-        открывает исходный файл. Это нужно для перехода к объявлению
-        строки локализации: ``line`` относится к исходному XML.
-        """
-        return self._request_open_with_action(
-            path,
-            "line",
-            int(line_number),
-            lambda: self.router.open_default(path, self, context="edit"),
-            "Нет обработчика по умолчанию",
-        )
-
-    def request_open_file_raw_with_search(self, path, search_text):
-        """Открыть файл как сырой текст и перейти к строке поиска."""
-        return self._request_open_with_action(
-            path,
-            "search",
-            search_text,
-            lambda: self.router.open_default(path, self, context="edit"),
-            "Нет обработчика по умолчанию",
-        )

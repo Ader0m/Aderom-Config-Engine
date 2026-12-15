@@ -75,8 +75,6 @@ class ModuleManifest:
     author: str = ""
     # Обязательные зависимости по id модуля.
     requires: tuple = ()
-    # Необязательные зависимости: отсутствие модуля не блокирует загрузку.
-    optional_requires: tuple = ()
     # Capability, которые модуль предоставляет.
     provides: tuple = ()
     # Capability, которые модулю нужны.

@@ -2,7 +2,7 @@
 """UI-контракты SDK: протокол платформы, файлы, подсказки."""
 
 from .api import UiApi
-from .files import FileOpenHandler, FileReader
+from .files import FileOpenHandler, FileReader, RawTextMetadata
 from .windows import DockSpec, TabSpec, WindowSpec
 from .hints import (
     KIND_COLOR,
@@ -40,6 +40,7 @@ __all__ = [
     "TabSpec",
     "FileOpenHandler",
     "FileReader",
+    "RawTextMetadata",
     "HintContext",
     "HintItem",
     "HintProvider",

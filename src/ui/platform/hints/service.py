@@ -89,115 +89,84 @@ class HintCatalogs:
                 log.exception("Ошибка обновления после сборки каталога")
 
     # -------------------------------------------------- сборка
+    _EMPTY_VALUES = {
+        "colors": EMPTY_COLORS,
+        "includes": EMPTY_INCLUDES,
+        "localization": EMPTY_LOCALIZATION,
+        "sections": EMPTY_SECTIONS,
+    }
+    _ERROR_MESSAGES = {
+        "colors": "Не удалось собрать каталог цветов: %s",
+        "includes": "Не удалось собрать каталог include-путей: %s",
+        "localization": "Не удалось собрать индекс локализации: %s",
+        "sections": "Не удалось собрать каталог секций: %s",
+    }
+
+    def _refresh_catalog(self, key, loader, background):
+        forest, overlay = self._state()
+        if forest is None or self._services is None:
+            setattr(self, key, self._EMPTY_VALUES[key])
+            return
+        generation = str(getattr(forest, "cache_id", "") or "")
+
+        def build():
+            return loader(forest, overlay)
+
+        def apply(value, error):
+            self._pending.discard(key)
+            self._handles.pop(key, None)
+            if error is not None:
+                log.error(self._ERROR_MESSAGES[key], error)
+                return
+            current = self._forest_getter() if callable(self._forest_getter) else None
+            if str(getattr(current, "cache_id", "") or "") != generation:
+                return
+            if value is not None:
+                setattr(self, key, value)
+                self._notify_changed()
+
+        self._run(key, build, apply, background)
+
     def refresh_colors(self, background=True):
-        forest, overlay = self._state()
-        if forest is None or self._services is None:
-            self.colors = EMPTY_COLORS
-            return
-        generation = str(getattr(forest, "cache_id", "") or "")
-
-        def build():
-            return self._services.data.color_set(forest, overlay=overlay)
-
-        def apply(value, error):
-            self._pending.discard("colors")
-            self._handles.pop("colors", None)
-            if error is not None:
-                log.error("Не удалось собрать каталог цветов: %s", error)
-                return
-            current = self._forest_getter() if callable(self._forest_getter) else None
-            if str(getattr(current, "cache_id", "") or "") != generation:
-                return
-            if value is not None:
-                self.colors = value
-                self._notify_changed()
-
-        self._run("colors", build, apply, background)
-
-    def refresh_includes(self, background=True):
-        forest, overlay = self._state()
-        if forest is None or self._services is None:
-            self.includes = EMPTY_INCLUDES
-            return
-        generation = str(getattr(forest, "cache_id", "") or "")
-
-        def build():
-            return self._services.data.include_set(forest, overlay=overlay)
-
-        def apply(value, error):
-            self._pending.discard("includes")
-            self._handles.pop("includes", None)
-            if error is not None:
-                log.error(
-                    "Не удалось собрать каталог include-путей: %s",
-                    error,
-                )
-                return
-            current = self._forest_getter() if callable(self._forest_getter) else None
-            if str(getattr(current, "cache_id", "") or "") != generation:
-                return
-            if value is not None:
-                self.includes = value
-                self._notify_changed()
-
-        self._run("includes", build, apply, background)
-
-    def refresh_localization(self, background=True):
-        forest, overlay = self._state()
-        if forest is None or self._services is None:
-            self.localization = EMPTY_LOCALIZATION
-            return
-        generation = str(getattr(forest, "cache_id", "") or "")
-
-        def build():
-            return self._services.data.localization_set(
+        self._refresh_catalog(
+            "colors",
+            lambda forest, overlay: self._services.data.color_set(
                 forest,
                 overlay=overlay,
-            )
+            ),
+            background,
+        )
 
-        def apply(value, error):
-            self._pending.discard("localization")
-            self._handles.pop("localization", None)
-            if error is not None:
-                log.error("Не удалось собрать индекс локализации: %s", error)
-                return
-            current = self._forest_getter() if callable(self._forest_getter) else None
-            if str(getattr(current, "cache_id", "") or "") != generation:
-                return
-            if value is not None:
-                self.localization = value
-                self._notify_changed()
+    def refresh_includes(self, background=True):
+        self._refresh_catalog(
+            "includes",
+            lambda forest, overlay: self._services.data.include_set(
+                forest,
+                overlay=overlay,
+            ),
+            background,
+        )
 
-        self._run("localization", build, apply, background)
+    def refresh_localization(self, background=True):
+        self._refresh_catalog(
+            "localization",
+            lambda forest, overlay: self._services.data.localization_set(
+                forest,
+                overlay=overlay,
+            ),
+            background,
+        )
 
     def refresh_sections(self, background=True):
-        forest, overlay = self._state()
-        if forest is None or self._services is None:
-            self.sections = EMPTY_SECTIONS
-            return
-        generation = str(getattr(forest, "cache_id", "") or "")
-
-        def build():
-            return self._services.data.section_set(
+        self._refresh_catalog(
+            "sections",
+            lambda forest, overlay: self._services.data.section_set(
                 forest,
                 overlay=overlay,
                 deadline=time.monotonic() + 1.5,
-            )
-
-        def apply(value, error):
-            self._pending.discard("sections")
-            self._handles.pop("sections", None)
-            if error is not None:
-                log.error("Не удалось собрать каталог секций: %s", error)
-                return
-            current = self._forest_getter() if callable(self._forest_getter) else None
-            if str(getattr(current, "cache_id", "") or "") != generation:
-                return
-            if value is not None:
-                self.sections = value
-                self._notify_changed()
-
-        self._run("sections", build, apply, background)
+            ),
+            background,
+        )
 
     def refresh_all(self, background=True):
         self.refresh_colors(background=background)

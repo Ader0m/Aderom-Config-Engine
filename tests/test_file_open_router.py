@@ -1,24 +1,33 @@
 # -*- coding: utf-8 -*-
 """Тесты маршрутизации открытия файлов."""
 
+import inspect
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
 
-from tests.support import SRC  # noqa: F401
+from tests.support import SRC, TEST_PATHS  # noqa: F401
 
-from sdk.ui import FileOpenHandler
+from sdk.contracts.events import PLATFORM_OWNER
+from sdk.features.documents import EffectiveText
+from sdk.ui import FileOpenHandler, RawTextMetadata
 from ui.file_open_router import FileOpenRouter, TextEditorHandler
 from ui.platform.file_open_preferences import PREFERENCES_VERSION
 
 
 class _Api:
+    paths = TEST_PATHS
+
     def __init__(self):
         self.logs = []
 
     def log(self, message):
         self.logs.append(message)
+
+    def current_file_owner(self):
+        return PLATFORM_OWNER
 
 
 class _Handler(FileOpenHandler):
@@ -151,6 +160,85 @@ class FileOpenRouterTest(unittest.TestCase):
         self.assertTrue(router.open_default(Path("a.ltx"), self.api))
         self.assertEqual(handler.calls, [])
         self.assertEqual(default.calls, [Path("a.ltx")])
+
+    def test_raw_metadata_uses_format_handler_by_priority(self):
+        router = FileOpenRouter()
+        low = _Handler("low", priority=10)
+        high = _Handler("high", priority=20)
+        low.raw_metadata = lambda _path: RawTextMetadata(
+            title="low",
+            tab_id="raw:low",
+        )
+        high.raw_metadata = lambda _path: RawTextMetadata(
+            title="high",
+            tab_id="raw:high",
+        )
+        router.register(low)
+        router.register(high)
+
+        metadata = router.raw_metadata(Path("a.ltx"), self.api)
+        self.assertEqual(metadata.title, "high")
+        self.assertEqual(metadata.tab_id, "raw:high")
+        self.assertEqual(low.calls, [])
+        self.assertEqual(high.calls, [])
+
+    def test_raw_metadata_skips_none_and_uses_default_metadata(self):
+        router = FileOpenRouter()
+        handler = _Handler("handler", priority=10)
+        default = _Handler("default")
+        handler.raw_metadata = lambda _path: None
+        default.raw_metadata = lambda _path: RawTextMetadata(
+            title="default",
+        )
+        router.register(handler)
+        router.set_default(default)
+
+        metadata = router.raw_metadata(Path("a.ltx"), self.api)
+        self.assertEqual(metadata.title, "default")
+        self.assertIsNone(metadata.tab_id)
+        self.assertEqual(handler.calls, [])
+        self.assertEqual(default.calls, [])
+
+    def test_router_open_has_no_raw_bypass(self):
+        router = FileOpenRouter()
+        with self.assertRaises(TypeError):
+            router.open(
+                Path("a.ltx"),
+                self.api,
+                context="edit",
+                raw=True,
+            )
+
+    def test_handler_contract_is_explicit_abstract_class(self):
+        class Incomplete(FileOpenHandler):
+            pass
+
+        with self.assertRaises(TypeError):
+            Incomplete()
+        self.assertTrue(inspect.isabstract(FileOpenHandler))
+        from typing import get_type_hints
+
+        self.assertIs(
+            get_type_hints(FileOpenHandler.open)["return"],
+            bool,
+        )
+        self.assertIs(
+            get_type_hints(FileOpenHandler.can_open)["return"],
+            bool,
+        )
+        self.assertTrue(
+            isinstance(_Handler("ok"), FileOpenHandler)
+        )
+
+    def test_default_handler_must_follow_contract(self):
+        router = FileOpenRouter()
+
+        class PlainHandler:
+            def open(self, path, api):
+                return True
+
+        with self.assertRaises(TypeError):
+            router.set_default(PlainHandler())
 
     def test_context_limits_registered_handlers(self):
         router = FileOpenRouter()
@@ -421,6 +509,29 @@ class FileOpenRouterTest(unittest.TestCase):
         self.assertEqual(high.calls, [Path("a.ltx")])
 
 
+class _DeferredTasks:
+    """TaskService-подобная заглушка, не выполняющая работу сразу."""
+
+    def __init__(self):
+        self.jobs = []
+
+    def run(self, fn, on_done=None, on_log=None, **kwargs):
+        self.jobs.append((fn, on_done, kwargs))
+        return None
+
+    def complete(self, index=0, error=None):
+        fn, on_done, _kwargs = self.jobs[index]
+        try:
+            result = fn(lambda _message: None)
+        except Exception as exc:
+            on_done(None, exc)
+            return
+        if error is not None:
+            on_done(None, error)
+            return
+        on_done(result, None)
+
+
 class TextEditorHandlerTest(unittest.TestCase):
     def test_open_passes_project_original_as_change_baseline(self):
         calls = []
@@ -440,8 +551,14 @@ class TextEditorHandlerTest(unittest.TestCase):
                 return True
 
         class _TextApi(_Api):
-            def document_text(self, _path):
-                return "current"
+            tasks = None
+
+            def read_effective_text(self, _path):
+                return EffectiveText(
+                    text="current",
+                    has_draft=False,
+                    exists=True,
+                )
 
             def document_original_text(self, _path):
                 return "original"
@@ -461,6 +578,191 @@ class TextEditorHandlerTest(unittest.TestCase):
             calls,
             [("a.ltx", "current", 0, "original", ((1, 2),))],
         )
+
+    def test_async_open_captures_request_id_before_task(self):
+        calls = []
+        reads = []
+
+        class _Editor:
+            def open_file(self, path, text=None, request_id=0,
+                          baseline_text=None, change_ranges=None):
+                calls.append((path, text, request_id))
+                return True
+
+        class _TextApi(_Api):
+            def __init__(self):
+                super().__init__()
+                self.tasks = _DeferredTasks()
+                self.request_ids = [7, 0]
+
+            def read_effective_text(self, _path):
+                reads.append(_path)
+                return EffectiveText(
+                    text="async text",
+                    has_draft=False,
+                    exists=True,
+                )
+
+            def document_original_text(self, _path):
+                return "original"
+
+            def document_change_ranges(self, _path):
+                return None
+
+            def can_edit_documents(self):
+                return True
+
+            def current_file_request_id(self):
+                if len(self.request_ids) > 1:
+                    return self.request_ids.pop(0)
+                return self.request_ids[0]
+
+        api = _TextApi()
+        handler = TextEditorHandler(_Editor())
+        self.assertTrue(handler.open(Path("a.ltx"), api))
+
+        # Чтение файла не выполняется синхронно в UI-потоке.
+        self.assertEqual(reads, [])
+        self.assertEqual(calls, [])
+        self.assertEqual(len(api.tasks.jobs), 1)
+        self.assertEqual(
+            api.tasks.jobs[0][2]["operation_key"],
+            "ui.open_text:%s" % TEST_PATHS.key(Path("a.ltx")),
+        )
+
+        # К моменту завершения задачи активного запроса уже нет.
+        api.tasks.complete()
+        self.assertEqual(reads, [Path("a.ltx")])
+        self.assertEqual(calls, [("a.ltx", "async text", 7)])
+
+    def test_async_operation_key_is_same_for_path_forms(self):
+        class _Editor:
+            def open_file(self, *_args, **_kwargs):
+                return True
+
+        class _TextApi(_Api):
+            def __init__(self):
+                super().__init__()
+                self.tasks = _DeferredTasks()
+
+            def read_effective_text(self, _path):
+                return EffectiveText(
+                    text="",
+                    has_draft=False,
+                    exists=False,
+                )
+
+            def document_original_text(self, _path):
+                return None
+
+            def document_change_ranges(self, _path):
+                return None
+
+            def can_edit_documents(self):
+                return True
+
+            def current_file_request_id(self):
+                return 0
+
+        api = _TextApi()
+        handler = TextEditorHandler(_Editor())
+        absolute = TEST_PATHS.app_dir / "configs" / "system.ltx"
+        relative = Path(os.path.relpath(str(absolute), str(Path.cwd())))
+        forms = (
+            absolute,
+            Path(str(absolute).replace("\\", "/")),
+            Path(str(absolute).replace("\\", "/").upper()),
+            absolute.parent / "sub" / ".." / absolute.name,
+            relative,
+        )
+        keys = []
+        for form in forms:
+            self.assertTrue(handler.open(form, api))
+            keys.append(api.tasks.jobs[-1][2]["operation_key"])
+
+        expected = "ui.open_text:%s" % TEST_PATHS.key(absolute)
+        self.assertEqual(keys, [expected] * len(forms))
+
+    def test_async_read_error_publishes_file_open_failed(self):
+        calls = []
+        failed = []
+        errors = []
+
+        class _Editor:
+            def open_file(self, *_args, **_kwargs):
+                calls.append((_args, _kwargs))
+                return True
+
+        class _TextApi(_Api):
+            def __init__(self):
+                super().__init__()
+                self.tasks = _DeferredTasks()
+
+            def read_effective_text(self, _path):
+                raise OSError("unreadable")
+
+            def document_original_text(self, _path):
+                return None
+
+            def document_change_ranges(self, _path):
+                return None
+
+            def can_edit_documents(self):
+                return True
+
+            def current_file_request_id(self):
+                return 5
+
+            def notify_file_open_failed(self, path, reason="",
+                                        request_id=None):
+                failed.append((Path(path), reason, request_id))
+
+            def show_error(self, message):
+                errors.append(str(message))
+
+        api = _TextApi()
+        handler = TextEditorHandler(_Editor())
+        self.assertTrue(handler.open(Path("a.ltx"), api))
+        api.tasks.complete()
+
+        self.assertEqual(calls, [])
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(failed[0][0], Path("a.ltx"))
+        self.assertIn("unreadable", failed[0][1])
+        self.assertEqual(failed[0][2], 5)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("unreadable", errors[0])
+
+    def test_tasks_launch_failure_does_not_read_in_ui_thread(self):
+        reads = []
+        errors = []
+
+        class _FailingTasks:
+            def run(self, *_args, **_kwargs):
+                raise RuntimeError("no workers")
+
+        class _TextApi(_Api):
+            tasks = _FailingTasks()
+
+            def read_effective_text(self, path):
+                reads.append(path)
+                return EffectiveText(
+                    text="must not be read",
+                    has_draft=False,
+                    exists=True,
+                )
+
+            def current_file_request_id(self):
+                return 0
+
+            def show_error(self, message):
+                errors.append(str(message))
+
+        handler = TextEditorHandler(object())
+        self.assertFalse(handler.open(Path("a.ltx"), _TextApi()))
+        self.assertEqual(reads, [])
+        self.assertEqual(len(errors), 1)
+        self.assertIn("no workers", errors[0])
 
 
 if __name__ == "__main__":

@@ -6,7 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from tests.qt_support import qapp
-from tests.support import SRC  # noqa: F401
+from tests.support import SRC, TEST_PATHS  # noqa: F401
 
 from app.patching.models import PreviewItem, ProjectPatchPreview
 from app.projects import (
@@ -86,7 +86,7 @@ class PatchPreviewTreeTest(unittest.TestCase):
                 ),
             )
         )
-        dialog = ProjectPreviewDialog(preview)
+        dialog = ProjectPreviewDialog(preview, paths=TEST_PATHS)
         try:
             file_item = dialog.tree.item_for_path(
                 Path("configs/wpo/weapons/importer.ltx")
@@ -121,6 +121,7 @@ class PatchPreviewTreeTest(unittest.TestCase):
         dialog = ProjectPreviewDialog(
             preview,
             log_lines=("Патч: подготовка",),
+            paths=TEST_PATHS,
         )
         try:
             path = Path("configs/wpo/weapons/importer.ltx")
@@ -183,7 +184,7 @@ class PatchPreviewTreeTest(unittest.TestCase):
             project=Project(id="p1", name="Demo", root_dir=Path(".")),
             items=(item,),
         )
-        dialog = ProjectPreviewDialog(preview)
+        dialog = ProjectPreviewDialog(preview, paths=TEST_PATHS)
         try:
             self.assertTrue(dialog.select_patch_path(relative))
             self.assertTrue(
@@ -253,7 +254,7 @@ class PatchPreviewTreeTest(unittest.TestCase):
             project=Project(id="p1", name="Demo", root_dir=Path(".")),
             items=(item,),
         )
-        dialog = ProjectPreviewDialog(preview)
+        dialog = ProjectPreviewDialog(preview, paths=TEST_PATHS)
         try:
             self.assertTrue(dialog.select_patch_path(relative))
             self.assertTrue(
@@ -267,11 +268,26 @@ class PatchPreviewTreeTest(unittest.TestCase):
         finally:
             dialog.force_close()
 
+    def test_select_patch_path_accepts_path_forms(self):
+        preview = _preview(((Path("configs/a.ltx"), "[a]\n"),))
+        dialog = ProjectPreviewDialog(preview, paths=TEST_PATHS)
+        try:
+            path = Path("configs/a.ltx")
+            forms = (
+                Path(str(path).replace("/", "\\")),
+                Path(str(path).upper()),
+                path.parent / "sub" / ".." / path.name,
+            )
+            for form in forms:
+                self.assertTrue(dialog.select_patch_path(form))
+        finally:
+            dialog.force_close()
+
     def test_close_is_visual_and_keeps_instance(self):
         preview = _preview(
             ((Path("configs/a.ltx"), "[a]\nx = 1\n"),)
         )
-        dialog = ProjectPreviewDialog(preview)
+        dialog = ProjectPreviewDialog(preview, paths=TEST_PATHS)
         try:
             dialog.show()
             self.assertTrue(dialog.isVisible())
@@ -293,6 +309,7 @@ class PatchPreviewStaleTest(unittest.TestCase):
             _preview(((Path("configs/a.ltx"), "[a]\n"),)),
             on_write=calls.append,
             write_enabled=True,
+            paths=TEST_PATHS,
         )
         try:
             self.assertTrue(dialog.write_button.isEnabled())
@@ -313,6 +330,7 @@ class PatchPreviewStaleTest(unittest.TestCase):
             preview,
             on_write=lambda _preview: True,
             write_enabled=True,
+            paths=TEST_PATHS,
         )
         try:
             dialog.set_stale(True, "Проект изменился")
@@ -329,7 +347,7 @@ class PatchPreviewStaleTest(unittest.TestCase):
 class PatchPreviewWriteStyleTest(unittest.TestCase):
     def test_write_button_uses_primary_role(self):
         preview = _preview(((Path("configs/a.ltx"), "[a]\n"),))
-        dialog = ProjectPreviewDialog(preview)
+        dialog = ProjectPreviewDialog(preview, paths=TEST_PATHS)
         try:
             self.assertEqual(
                 dialog.write_button.property("role"),
@@ -400,10 +418,9 @@ class _ReuseController(ProjectControllerMixin):
             is_active=True,
             update_draft=lambda _path, _text: None,
         )
-        self._autosave_running = False
-        self._autosave_pending = False
-        self._text_save_jobs = {}
-        self._close_flush_running = False
+        from ui.controllers.project_save_queue import ProjectSaveQueue
+
+        self._save_queue = ProjectSaveQueue()
         self._resolved_edit_active = set()
         self._resolved_edit_queues = {}
         self._forest = forest

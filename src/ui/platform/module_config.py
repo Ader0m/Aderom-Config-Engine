@@ -14,6 +14,8 @@ import threading
 import time
 from pathlib import Path
 
+from app.json_io import write_json_atomic
+
 CONFIG_SCHEMA_VERSION = 1
 
 
@@ -179,21 +181,4 @@ class ModuleConfigStore:
                 for key, value in sorted(self._modules.items())
             },
         }
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self._path.with_name(
-            self._path.name
-            + ".tmp.%d.%d" % (os.getpid(), threading.get_ident())
-        )
-        try:
-            temporary.write_text(
-                json.dumps(payload, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            os.replace(str(temporary), str(self._path))
-        except Exception:
-            try:
-                if temporary.is_file():
-                    temporary.unlink()
-            except OSError:
-                pass
-            raise
+        write_json_atomic(self._path, payload, indent=2)

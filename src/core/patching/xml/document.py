@@ -27,6 +27,8 @@ from pathlib import Path
 from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 from xml.parsers import expat
 
+from runtime_guard import heavy_operation
+
 from core.tools.fs import read_xml_text
 from core.xml.errors import XmlModelError
 from core.xml.selectors import selector_segments
@@ -364,6 +366,7 @@ def _parse_with_expat(
     parser.Parse(body, True)
 
 
+@heavy_operation("parse_xml_document")
 def parse_xml_document(text: str, source_path=None) -> XmlDocument:
     """Разобрать XML-текст в :class:`XmlDocument`.
 
@@ -527,6 +530,7 @@ def _reindex_paths(node: XmlNode, path: Tuple[Tuple[str, int], ...]) -> None:
         _reindex_paths(child, path + ((child.tag, index),))
 
 
+@heavy_operation("parse_xml_file")
 def parse_xml_file(path) -> XmlDocument:
     path = Path(path)
     return parse_xml_document(read_xml_text(path), source_path=path)

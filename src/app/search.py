@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
-"""Процессный полнотекстовый поиск по VFS.
+"""Процессный адаптер единого движка полнотекстового поиска по VFS.
 
-Список файлов и overlay собираются в родителе, а чтение и сравнение
-каждого файла выполняются в общем ``ProcessExecutor``. Так прогресс и
-отмена остаются у ``TaskService``, а CPU-часть поиска не держит GIL.
+Сбор целей, проверка запроса, проверка файлов, агрегация и ограничение
+результата принадлежат ``core.tools.text_search.search_text_files``.
+Здесь только исполнение пачки файлов в общем ``ProcessExecutor``: прогресс
+и отмена остаются у ``TaskService``, а CPU-часть поиска не держит GIL.
 """
 
 from __future__ import annotations
@@ -11,8 +12,8 @@ from __future__ import annotations
 from core.api.search_jobs import (
     DEFAULT_MAX_RESULT_FILES,
     TextSearchResult,
-    collect_text_search_targets,
     search_text_file_job,
+    search_text_files,
 )
 
 
@@ -23,7 +24,7 @@ class VfsSearchService:
         self._process_executor = process_executor
         self._chunksize = max(1, int(chunksize or 1))
 
-    def search(
+    def search_text(
         self,
         forest,
         query,
@@ -37,95 +38,36 @@ class VfsSearchService:
         overlay_revision="",
         max_files=DEFAULT_MAX_RESULT_FILES,
     ) -> TextSearchResult:
-        needle = str(query or "")
-        snapshot_id = str(snapshot_id or "")
-        overlay_revision = str(overlay_revision or "")
-        if not needle:
-            return TextSearchResult(
-                query="",
-                files_scanned=0,
-                matches=(),
-                snapshot_id=snapshot_id,
-                overlay_revision=overlay_revision,
-            )
-        root = getattr(forest, "scan_dir", None)
-        if root is None:
-            return TextSearchResult(
-                query=needle,
-                files_scanned=0,
-                matches=(),
-                snapshot_id=snapshot_id,
-                overlay_revision=overlay_revision,
-            )
         if self._process_executor is None:
             raise RuntimeError("Процессный поиск по VFS недоступен")
-
-        targets = collect_text_search_targets(
+        root = getattr(forest, "scan_dir", None)
+        return search_text_files(
             root,
+            query,
             source_files=source_files,
+            case_sensitive=case_sensitive,
+            log=log,
+            cancel_check=should_stop,
+            progress=progress,
+            snapshot_id=snapshot_id,
+            overlay_revision=overlay_revision,
+            max_files=max_files,
+            executor=self._run_jobs,
         )
-        if not targets:
-            return TextSearchResult(
-                query=needle,
-                files_scanned=0,
-                matches=(),
-                snapshot_id=snapshot_id,
-                overlay_revision=overlay_revision,
-            )
 
-        jobs = [
-            (
-                str(path),
-                relative_path,
-                overlay_text,
-                needle,
-                bool(case_sensitive),
-            )
-            for path, relative_path, overlay_text in targets
-        ]
-        results = self._process_executor.map(
+    def _run_jobs(
+        self,
+        jobs,
+        *,
+        progress=None,
+        should_stop=None,
+        label="",
+    ):
+        return self._process_executor.map(
             search_text_file_job,
             jobs,
             chunksize=self._chunksize,
             progress=progress,
             should_stop=should_stop,
-            label="Поиск по VFS",
+            label=label,
         )
-
-        found = []
-        matched_files = 0
-        matched_total = 0
-        scanned = 0
-        limit = int(max_files or 0)
-        for match, scanned_count, error in results:
-            scanned += int(scanned_count or 0)
-            if error and log is not None:
-                log("поиск по VFS: %s" % error)
-            if match is None:
-                continue
-            matched_files += 1
-            matched_total += match.matches
-            if not limit or len(found) < limit:
-                found.append(match)
-
-        result = TextSearchResult(
-            query=needle,
-            files_scanned=scanned,
-            matches=tuple(found),
-            snapshot_id=snapshot_id,
-            overlay_revision=overlay_revision,
-            matched_files=matched_files,
-            matched_total=matched_total,
-            truncated=bool(limit and matched_files > len(found)),
-        )
-        if log is not None:
-            log(
-                "поиск по VFS: проверено файлов %d, совпадений %d в %d"
-                % (result.files_scanned, result.total_matches, result.files_matched)
-            )
-            if result.truncated:
-                log(
-                    "поиск по VFS: показано файлов %d из %d"
-                    % (len(result.matches), result.files_matched)
-                )
-        return result

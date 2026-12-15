@@ -9,9 +9,10 @@
 
 import json
 import logging
-import os
 import threading
 from pathlib import Path
+
+from app.json_io import write_json_atomic
 
 log = logging.getLogger(__name__)
 
@@ -73,20 +74,14 @@ class FileOpenPreferences:
             return
         try:
             with self._lock:
-                payload = json.dumps(
+                write_json_atomic(
+                    self._path,
                     {
                         "version": PREFERENCES_VERSION,
                         "preferences": dict(self._values),
                     },
-                    ensure_ascii=False,
                     indent=2,
                 )
-                self._path.parent.mkdir(parents=True, exist_ok=True)
-                temporary = self._path.with_suffix(
-                    self._path.suffix + ".tmp"
-                )
-                temporary.write_text(payload, encoding="utf-8")
-                os.replace(str(temporary), str(self._path))
         except Exception as exc:
             log.warning(
                 "Не удалось сохранить предпочтения открытия %s: %s",

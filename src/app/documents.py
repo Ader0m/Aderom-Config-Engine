@@ -13,14 +13,19 @@ resolved-файла: текста, карты источников, ревизи
 
 from __future__ import annotations
 
-import copy
 import logging
 import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
-from core.api.documents import parse_ltx_document
+from core.api.documents import (
+    apply_line_edit,
+    edit_ltx_field,
+    fit_sources,
+    parse_ltx_document,
+    prepare_ltx_line_edit,
+)
 from sdk.features.documents import ResolvedDraftInfo
 from sdk.contracts.events import Events
 
@@ -58,74 +63,6 @@ def collapse_duplicated_text(text, original=""):
     return value[:half]
 
 
-def fit_sources(sources, count):
-    """Дополнить/обрезать карту источников до числа строк."""
-    values = tuple(sources or ())
-    if len(values) == count:
-        return values
-    result = list(values)
-    if len(result) < count:
-        result.extend([None] * (count - len(result)))
-    else:
-        del result[count:]
-    return tuple(result)
-
-
-def apply_line_edit(
-    text,
-    line_sources,
-    action,
-    line_number,
-    new_line="",
-):
-    """Чистая правка одной строки.
-
-    Возвращает ``(new_text, new_sources)``. При некорректной строке
-    бросает :class:`ValueError`; состояние документа не меняется.
-    """
-    normalized = normalize_text(text)
-    lines = normalized.split("\n")
-    fitted_sources = fit_sources(line_sources, len(lines))
-    sources = list(fitted_sources)
-
-    try:
-        line_number = int(line_number)
-    except (TypeError, ValueError):
-        raise ValueError("Некорректный номер строки: %r" % (line_number,))
-
-    body = str(new_line or "").rstrip("\r\n")
-    if "\n" in body or "\r" in body:
-        raise ValueError("Правка строки не должна содержать переводы строк")
-
-    if action == "replace":
-        index = line_number - 1
-        if index < 0 or index >= len(lines):
-            raise ValueError("Строка %s не найдена" % line_number)
-        lines[index] = body
-        # Замена значения не меняет карту источников: сохраняем тот же
-        # tuple, чтобы автосохранение не пересобирало миллион записей.
-        return "\n".join(lines), fitted_sources
-
-    elif action == "delete":
-        index = line_number - 1
-        if index < 0 or index >= len(lines):
-            raise ValueError("Строка %s не найдена" % line_number)
-        del lines[index]
-        del sources[index]
-
-    elif action == "insert":
-        if line_number < 0 or line_number > len(lines):
-            raise ValueError("Строка %s не найдена" % line_number)
-        index = line_number
-        lines.insert(index, body)
-        sources.insert(index, None)
-
-    else:
-        raise ValueError("Неизвестное действие правки: %r" % (action,))
-
-    return "\n".join(lines), tuple(sources)
-
-
 @dataclass(frozen=True)
 class PreparedFieldEdit:
     """Результат фоновой подготовки правки поля.
@@ -152,82 +89,49 @@ def prepare_field_edit(
     old_key=None,
     parsed=None,
 ):
-    """Подготовить правку поля/переименование без изменения документа.
-
-    Тяжёлый разбор ``system.ltx`` выполняется здесь, поэтому функцию
-    можно вызывать в фоновом потоке. Если у документа уже есть
-    разобранная структура, она переиспользуется для замены значения:
-    номера строк при ``replace`` не меняются.
-    """
-    text = normalize_text(text)
-    section = str(section or "").strip()
-    if not section:
-        raise ValueError("Не задана секция")
-
-    searched_key = old_key if old_key is not None else key
-    if parsed is not None and getattr(parsed, "text", None) != text:
-        parsed = None
-    base = parsed if parsed is not None else parse_ltx_document(text)
-    if base.section_bounds(section) is None:
-        raise ValueError("Секция [%s] не найдена" % section)
-
-    line_number = base.field_line(section, searched_key)
-    if old_key is not None and line_number <= 0:
-        # Семантика rename_field: если старого ключа нет, поле
-        # добавляется под новым именем.
-        line_number = base.field_line(section, key)
-
-    body = "%s = %s" % (str(key), str(value).rstrip("\r\n"))
-    if line_number > 0:
-        action = "replace"
-    else:
-        action = "insert"
-        block = base.section_block(section)
-        if block is None:
-            raise ValueError("Секция [%s] не найдена" % section)
-        block_text, offset = block
-        line_number = offset + 1
-        for index, line in enumerate(block_text.split("\n"), 1):
-            if line.strip():
-                line_number = offset + index
-
-    new_text, new_sources = apply_line_edit(
-        text,
+    """Подготовить правку поля/переименование без изменения документа."""
+    result = edit_ltx_field(
+        normalize_text(text),
         line_sources,
-        action,
-        line_number,
-        body,
+        section,
+        key,
+        value,
+        action="set",
+        old_key=old_key,
+        parsed=parsed,
     )
-
-    if (
-        action == "insert"
-        or str(key).strip().lower() != str(searched_key).strip().lower()
-    ):
-        # Вставка или переименование меняют структуру/ключи секции:
-        # разбираем новый текст в этом же рабочем потоке.
-        new_parsed = parse_ltx_document(new_text)
-    else:
-        # Структура секций и номера строк не изменились: копируем
-        # разобранное представление и подменяем текст. Полный повторный
-        # разбор не нужен.
-        new_parsed = copy.copy(base)
-        new_parsed.text = new_text
-        new_parsed._line_offsets_cache = None
-
     return PreparedFieldEdit(
-        action=action,
-        line_number=int(line_number),
-        body=body,
-        new_text=new_text,
-        new_sources=new_sources,
-        parsed=new_parsed,
-        section=section,
+        action=result.action,
+        line_number=int(result.line_number),
+        body=result.body,
+        new_text=result.new_text,
+        new_sources=result.new_sources,
+        parsed=result.parsed,
+        section=result.section,
     )
 
 
 def prepare_field_edit_job(payload):
     """Top-level worker: подготовить правку поля в дочернем процессе."""
     return prepare_field_edit(*payload)
+
+
+@dataclass(frozen=True)
+class PreparedEditTarget:
+    """Минимальный результат подготовки правки для ProcessExecutor.
+
+    В дочерний процесс нельзя передавать карту ``line_sources`` (для
+    system.ltx это миллион ссылок) и нельзя возвращать разобранный LTX
+    (сотни мегабайт pickle): и передача, и приём держат GIL Python на
+    несколько секунд. Поэтому процесс возвращает только адрес правки и
+    новый текст, а карта источников остаётся в родителе.
+    """
+
+    action: str
+    line_number: int
+    body: str
+    section: str
+    new_text: str
 
 
 @dataclass(frozen=True)
@@ -243,17 +147,51 @@ class PreparedLineEdit:
     section: str
 
 
-def _replace_line_text(text, line_sources, line_number, body):
-    """Заменить строку без полного разбора LTX."""
-    lines = text.split("\n")
-    index = int(line_number) - 1
-    if index < 0 or index >= len(lines):
-        raise ValueError("Строка %s не найдена" % line_number)
-    body = str(body or "").rstrip("\r\n")
-    if "\n" in body or "\r" in body:
-        raise ValueError("Правка строки не должна содержать переводы строк")
-    lines[index] = body
-    return "\n".join(lines), tuple(line_sources or ())
+def prepare_field_edit_target_job(payload) -> PreparedEditTarget:
+    """Top-level worker: найти адрес правки поля и новый текст.
+
+    ``line_sources`` намеренно не передаются: карта источников не
+    влияет на поиск строки и остаётся в родительском процессе.
+    """
+    text, section, key, value, old_key = payload
+    result = edit_ltx_field(
+        normalize_text(text),
+        (),
+        section,
+        key,
+        value,
+        action="set",
+        old_key=old_key,
+        parsed=None,
+    )
+    return PreparedEditTarget(
+        action=result.action,
+        line_number=int(result.line_number),
+        body=result.body,
+        section=result.section,
+        new_text=result.new_text,
+    )
+
+
+def prepare_line_edit_target_job(payload) -> PreparedEditTarget:
+    """Top-level worker: найти адрес правки строки и новый текст."""
+    text, action, line_number, new_line, section = payload
+    result = prepare_ltx_line_edit(
+        normalize_text(text),
+        (),
+        action,
+        line_number,
+        new_line,
+        parsed=None,
+        section=section,
+    )
+    return PreparedEditTarget(
+        action=result.action,
+        line_number=int(result.line_number),
+        body=result.body,
+        section=result.section,
+        new_text=result.new_text,
+    )
 
 
 def prepare_line_edit(
@@ -265,53 +203,24 @@ def prepare_line_edit(
     parsed=None,
     section="",
 ):
-    """Подготовить правку строки без изменения документа.
-
-    Новый текст и источники считаются здесь, поэтому функцию можно
-    вызывать в рабочем потоке. Полный разбор нового LTX не выполняется:
-    структурный индекс будет пересобран только той операцией, которой
-    он действительно нужен.
-    """
-    text = normalize_text(text)
-    action = str(action or "").lower()
-    try:
-        line_number = int(line_number)
-    except (TypeError, ValueError):
-        raise ValueError("Некорректный номер строки: %r" % (line_number,))
-
-    body = str(new_line or "").rstrip("\r\n")
-    if action == "replace":
-        new_text, new_sources = _replace_line_text(
-            text,
-            line_sources,
-            line_number,
-            body,
-        )
-    else:
-        new_text, new_sources = apply_line_edit(
-            text,
-            line_sources,
-            action,
-            line_number,
-            body,
-        )
-
-    section = str(section or "").strip()
-    if not section:
-        if parsed is not None and getattr(parsed, "text", None) != text:
-            parsed = None
-        base = parsed if parsed is not None else parse_ltx_document(text)
-        probe = max(1, line_number) if action == "insert" else line_number
-        section = base.section_at_line(probe) or ""
-
-    return PreparedLineEdit(
-        action=action,
-        line_number=line_number,
-        body=body,
-        new_text=new_text,
-        new_sources=new_sources,
-        parsed=None,
+    """Подготовить правку строки без изменения документа."""
+    result = prepare_ltx_line_edit(
+        normalize_text(text),
+        line_sources,
+        action,
+        line_number,
+        new_line,
+        parsed=parsed,
         section=section,
+    )
+    return PreparedLineEdit(
+        action=result.action,
+        line_number=int(result.line_number),
+        body=result.body,
+        new_text=result.new_text,
+        new_sources=result.new_sources,
+        parsed=None,
+        section=result.section,
     )
 
 
@@ -857,45 +766,49 @@ class ResolvedDocumentSession:
         return ok
 
     # -------------------------------------------------- семантика полей
+    def _apply_field_result(self, result, persist=True) -> bool:
+        return self.apply_line_edit(
+            result.action,
+            result.line_number,
+            result.body,
+            section=result.section,
+            persist=persist,
+            prepared=(result.new_text, result.new_sources),
+            parsed=result.parsed,
+        )
+
     def apply_field_edit(self, section, key, new_value, persist=True) -> bool:
         """Заменить значение поля или добавить его в секцию."""
         key = str(key or "").strip()
         if not key:
             return False
-        bounds = self.section_bounds(section)
-        if bounds is None:
-            return False
-
-        line = self.field_line(section, key)
-        body = "%s = %s" % (key, str(new_value).rstrip("\r\n"))
-        if line > 0:
-            return self.apply_line_edit(
-                "replace",
-                line,
-                body,
-                section=section,
-                persist=persist,
+        try:
+            result = edit_ltx_field(
+                self._text,
+                self._line_sources,
+                section,
+                key,
+                new_value,
+                action="set",
+                parsed=self._parsed,
             )
-
-        insert_after = self._insert_after_line(section)
-        return self.apply_line_edit(
-            "insert",
-            insert_after,
-            body,
-            section=section,
-            persist=persist,
-        )
+        except ValueError:
+            return False
+        return self._apply_field_result(result, persist)
 
     def delete_field(self, section, key, persist=True) -> bool:
-        line = self.field_line(section, key)
-        if line <= 0:
+        try:
+            result = edit_ltx_field(
+                self._text,
+                self._line_sources,
+                section,
+                key,
+                action="delete",
+                parsed=self._parsed,
+            )
+        except ValueError:
             return False
-        return self.apply_line_edit(
-            "delete",
-            line,
-            section=section,
-            persist=persist,
-        )
+        return self._apply_field_result(result, persist)
 
     def rename_field(
         self,
@@ -909,21 +822,20 @@ class ResolvedDocumentSession:
         new_key = str(new_key or "").strip()
         if not new_key:
             return False
-        line = self.field_line(section, old_key)
-        if line <= 0:
-            return self.apply_field_edit(
+        try:
+            result = edit_ltx_field(
+                self._text,
+                self._line_sources,
                 section,
                 new_key,
                 new_value,
-                persist=persist,
+                action="set",
+                old_key=old_key,
+                parsed=self._parsed,
             )
-        return self.apply_line_edit(
-            "replace",
-            line,
-            "%s = %s" % (new_key, str(new_value).rstrip("\r\n")),
-            section=section,
-            persist=persist,
-        )
+        except ValueError:
+            return False
+        return self._apply_field_result(result, persist)
 
     def insert_field(
         self,
@@ -936,40 +848,20 @@ class ResolvedDocumentSession:
         key = str(key or "").strip()
         if not key:
             return False
-        bounds = self.section_bounds(section)
-        if bounds is None:
+        try:
+            result = edit_ltx_field(
+                self._text,
+                self._line_sources,
+                section,
+                key,
+                value,
+                action="insert",
+                after_key=after_key,
+                parsed=self._parsed,
+            )
+        except ValueError:
             return False
-
-        body = "%s = %s" % (key, str(value).rstrip("\r\n"))
-        if after_key:
-            line = self.field_line(section, after_key)
-            if line > 0:
-                return self.apply_line_edit(
-                    "insert",
-                    line,
-                    body,
-                    section=section,
-                    persist=persist,
-                )
-
-        return self.apply_line_edit(
-            "insert",
-            self._insert_after_line(section),
-            body,
-            section=section,
-            persist=persist,
-        )
-
-    def _insert_after_line(self, section):
-        block = self.section_block(section)
-        if block is None:
-            return 0
-        block_text, offset = block
-        last = offset + 1
-        for index, line in enumerate(block_text.split("\n"), 1):
-            if line.strip():
-                last = offset + index
-        return last
+        return self._apply_field_result(result, persist)
 
     # -------------------------------------------------- индекс секций
     def _build_spans(self):
@@ -1036,6 +928,10 @@ class ResolvedDocumentSession:
         new_saved = normalize_text(
             self._text if text is None else text
         )
+        # Устаревший текст сохранения не должен откатывать baseline
+        # документа, который уже ушёл вперёд.
+        if new_saved != self._text:
+            return False
         if new_saved == self._saved_text:
             return False
         self._saved_text = new_saved

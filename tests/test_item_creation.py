@@ -11,9 +11,10 @@ from tests.support import SRC  # noqa: F401
 from tests.qt_support import qapp
 from core.api.documents import (
     declared_sections,
-    edit_section_text,
+    edit_ltx_section_text,
     parse_ltx_document,
 )
+from sdk.features.documents import EffectiveText
 from sdk.features.items import ItemCatalog, ItemEntry, ItemField, ItemSection
 from sdk.contracts import ProjectOverlay
 from ui.bus import EventBus
@@ -68,31 +69,31 @@ class _Documents:
     def has_resolved_document(self, tab_id):
         return self.resolved is not None
 
-    def read_project_text(self, path):
-        return self.files.get(Path(path), "")
+    def read_effective_text(self, path):
+        key = Path(path)
+        present = key in self.files
+        return EffectiveText(
+            text=self.files.get(key, ""),
+            has_draft=present,
+            exists=present,
+        )
 
-    def write_project_text(self, path, text):
-        self.files[Path(path)] = str(text)
-        return True
-
-    def write_project_texts_async(self, files, on_done=None):
-        for path, text in files:
+    def save_text_draft(
+        self,
+        path,
+        text=None,
+        *,
+        on_done=None,
+        original_text=None,
+    ):
+        if isinstance(path, (tuple, list)):
+            for item_path, item_text in path:
+                self.files[Path(item_path)] = str(item_text)
+        else:
             self.files[Path(path)] = str(text)
         if on_done is not None:
             on_done(True, None)
         return True
-
-    def write_project_text_async(
-        self,
-        path,
-        text,
-        on_done=None,
-        original_text=None,
-    ):
-        ok = self.write_project_text(path, text)
-        if on_done is not None:
-            on_done(ok, None if ok else "write failed")
-        return ok
 
 
 class _Items:
@@ -146,7 +147,7 @@ class _Services:
         new_line=None,
         after_key=None,
     ):
-        return edit_section_text(
+        return edit_ltx_section_text(
             text,
             section,
             key,

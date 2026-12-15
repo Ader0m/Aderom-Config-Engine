@@ -9,8 +9,9 @@ from PyQt5.QtTest import QTest
 from tests.support import SRC  # noqa: F401
 
 from tests.qt_support import qapp
+from sdk.features.documents import section_block
 from sdk.features.items import ItemCatalog, ItemEntry, ItemField
-from modules.item_browser.item_viewer import ItemViewerFeature, ItemViewerWindow
+from modules.item_browser.item_viewer import ItemViewerWindow
 
 _app = qapp()
 
@@ -168,7 +169,7 @@ class ItemKindFilterTest(unittest.TestCase):
             "[next]\n"
             "kind = c\n"
         )
-        block, offset = ItemViewerFeature._section_block(text, "ITEM")
+        block, offset = section_block(text, "ITEM")
 
         self.assertTrue(block.startswith("!![item]"))
         self.assertIn("kind = b", block)

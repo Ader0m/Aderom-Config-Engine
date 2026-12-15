@@ -3,6 +3,7 @@
 
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 from tests.support import SRC  # noqa: F401
 
@@ -35,6 +36,7 @@ class _Api:
         self.errors = []
         self.ready = []
         self.closing = False
+        self.project = SimpleNamespace(content_revision=0)
 
     def log(self, message):
         self.logs.append(str(message))

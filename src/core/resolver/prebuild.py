@@ -86,15 +86,9 @@ def _worker_resolve(job):
 
 def _xml_overlay(overlay):
     """Оставить в overlay только XML-черновики проекта."""
-    source_files = getattr(overlay, "source_files", None)
-    if source_files is None:
-        return overlay if isinstance(overlay, dict) and overlay else None
-    filtered = {
-        Path(path): str(text or "")
-        for path, text in source_files.items()
-        if Path(path).suffix.lower() == ".xml"
-    }
-    return filtered or None
+    from core.xml.overlay import xml_overlay_scope
+
+    return xml_overlay_scope(overlay)
 
 
 def _init_xml_worker(config_dir, overlay=None):
@@ -107,11 +101,12 @@ def _init_xml_worker(config_dir, overlay=None):
 
 def _worker_resolve_xml(job):
     """Резолв одного XML-файла в дочернем процессе."""
-    path, key = job
+    path, key, snapshot_id = job
     try:
         value = _WORKER_STATE["xml"].resolve_output(
             path,
             overlay=_WORKER_STATE.get("xml_overlay"),
+            snapshot_id=snapshot_id,
         )
         return path, key, value, None
     except Exception as exc:
@@ -178,7 +173,7 @@ class PrebuildService:
             self._pending = (
                 forest,
                 config_dir,
-                overlay or {},
+                overlay,
                 roots,
                 generation,
             )
@@ -198,8 +193,9 @@ class PrebuildService:
                 thread.start()
 
         logger.info(
-            "Фоновая сборка поставлена в очередь: ревизия %d%s",
+            "Фоновая сборка поставлена в очередь: ревизия %d, roots=%s%s",
             generation,
+            "all" if roots is None else len(roots),
             " (только затронутые корни)" if roots is not None else "",
         )
 
@@ -228,8 +224,20 @@ class PrebuildService:
         ``timeout`` — защита от вечного ожидания: зависший один корень не
         должен блокировать граф связей навсегда.
         """
+        started_at = time.monotonic()
         if log:
-            log("Ожидание фоновой сборки…")
+            snapshot = self.status()
+            log(
+                "Ожидание фоновой сборки… (state=%s, done=%s/%s, "
+                "pending=%s, generation=%s)"
+                % (
+                    snapshot.get("state"),
+                    snapshot.get("done"),
+                    snapshot.get("total"),
+                    "да" if snapshot.get("pending") else "нет",
+                    snapshot.get("generation"),
+                )
+            )
 
         deadline = (
             time.monotonic() + float(timeout)
@@ -247,9 +255,13 @@ class PrebuildService:
             if deadline is not None and time.monotonic() >= deadline:
                 if log:
                     log(
-                        "Фоновая сборка не завершилась за %.0f с; "
-                        "граф продолжит работу по кэшу/по требованию"
-                        % float(timeout)
+                        "Фоновая сборка не завершилась за %.0f с "
+                        "(ожидание %.2f с); граф продолжит работу "
+                        "по кэшу/по требованию"
+                        % (
+                            float(timeout),
+                            time.monotonic() - started_at,
+                        )
                     )
                 return
 
@@ -261,7 +273,17 @@ class PrebuildService:
                 time.sleep(0.05)
 
         if log:
-            log("Фоновая сборка завершена")
+            final = self.status()
+            log(
+                "Фоновая сборка завершена за %.2f с "
+                "(state=%s, done=%s/%s)"
+                % (
+                    time.monotonic() - started_at,
+                    final.get("state"),
+                    final.get("done"),
+                    final.get("total"),
+                )
+            )
 
     def status(self):
         with self._lock:
@@ -378,10 +400,11 @@ class PrebuildService:
 
                     logger.info(
                         "Фоновая сборка запущена: LTX %d, XML %d, "
-                        "процессов: %d%s",
+                        "процессов: %d, roots=%s%s",
                         len(ltx_targets),
                         len(xml_targets),
                         self._workers or _default_workers(),
+                        "all" if roots is None else len(roots),
                         " (только затронутые корни)"
                         if roots is not None else "",
                     )
@@ -400,6 +423,9 @@ class PrebuildService:
                             xml_targets,
                             stop_event,
                             overlay=overlay,
+                            snapshot_id=str(
+                                getattr(forest, "cache_id", "") or ""
+                            ),
                         )
                 except Exception as exc:
                     with self._lock:
@@ -537,11 +563,13 @@ class PrebuildService:
                 break_on_missing_resolver=True,
             )
 
-    def _run_xml(self, config_dir, targets, stop_event, overlay=None):
+    def _run_xml(self, config_dir, targets, stop_event, overlay=None,
+                 snapshot_id=""):
         if self._xml_resolver is None or not targets:
             return
 
         overlay = _xml_overlay(overlay)
+        snapshot_id = str(snapshot_id or "")
         missing = []
         for path in targets:
             if stop_event.is_set():
@@ -551,10 +579,13 @@ class PrebuildService:
                 config_dir,
                 overlay=overlay,
             )
-            if self._xml_resolver.has_resolved_by_key(key):
+            if self._xml_resolver.has_resolved_by_key(
+                key,
+                snapshot_id=snapshot_id,
+            ):
                 self._advance(stop_event)
             else:
-                missing.append((path, key))
+                missing.append((path, key, snapshot_id))
 
         if not missing or stop_event.is_set():
             return
@@ -562,13 +593,14 @@ class PrebuildService:
         workers = self._workers or _default_workers()
 
         def load(job):
-            path, key = job
+            path, key, job_snapshot = job
             return self._xml_resolver.resolve_output(
                 path,
                 config_dir,
                 log=None,
                 key=key,
                 overlay=overlay,
+                snapshot_id=job_snapshot,
             )
 
         if workers > 1:
@@ -586,7 +618,11 @@ class PrebuildService:
                 initargs=(str(canonical), overlay),
                 worker=_worker_resolve_xml,
                 store=lambda path, key, value: (
-                    self._xml_resolver.store_output_by_key(key, value)
+                    self._xml_resolver.store_output_by_key(
+                        key,
+                        value,
+                        snapshot_id=snapshot_id,
+                    )
                 ),
                 label="Предсборка XML",
                 fallback=lambda: self._run_sequential(

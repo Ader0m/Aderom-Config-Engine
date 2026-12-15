@@ -20,6 +20,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from runtime_guard import heavy_operation
+
 from core.patching.ltx.changes import (
     ResolvedLineChange,
     analyze_resolved_changes,
@@ -97,6 +99,7 @@ def _fallback_reason(source, winner: Optional[Path], section: str) -> str:
 class LtxOverrideService:
     """Планирование полной копии и DLTX-фолбэка."""
 
+    @heavy_operation("LtxOverrideService.plan")
     def plan(
         self,
         source_path,

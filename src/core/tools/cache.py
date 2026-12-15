@@ -24,6 +24,8 @@ import threading
 from collections import OrderedDict
 from pathlib import Path
 
+from runtime_guard import heavy_operation
+
 from core.tools.paths import path_key
 
 # Версия дискового формата. Старые записи не читаются: кэш расходуемый,
@@ -52,87 +54,21 @@ def resolver_signature(resolver_script) -> str:
     if resolver_script is None:
         return ""
     return "%s:%s" % (
-        os.path.normcase(os.path.abspath(str(resolver_script))),
+        path_key(resolver_script),
         file_stamp(resolver_script),
     )
 
 
+@heavy_operation("project_overlay_signature")
 def project_overlay_signature(overlay) -> str:
-    """Подпись единого слоя правок проекта."""
+    """Подпись единого слоя правок проекта.
+
+    Единственный источник — канонический ``ProjectOverlay.revision_token``;
+    ядро не пересчитывает подпись и не имеет второго алгоритма.
+    """
     if overlay is None:
         return ""
-
-    revision = getattr(overlay, "revision", None)
-    if revision is not None:
-        return str(revision)
-
-    if not hasattr(overlay, "source_files") and not hasattr(
-        overlay,
-        "resolved_edits",
-    ):
-        return overlay_content_signature(overlay)
-
-    digest = hashlib.sha1()
-    source_files = getattr(overlay, "source_files", None) or {}
-    resolved_edits = getattr(overlay, "resolved_edits", None) or {}
-
-    for path, text in sorted(
-        source_files.items(),
-        key=lambda item: path_key(item[0]),
-    ):
-        digest.update(path_key(path).encode("utf-8", "replace"))
-        digest.update(b"\0")
-        digest.update(
-            hashlib.sha1(
-                str(text).encode("utf-8", "replace")
-            ).digest()
-        )
-        digest.update(b"\1")
-
-    for path, value in sorted(
-        resolved_edits.items(),
-        key=lambda item: path_key(item[0]),
-    ):
-        digest.update(path_key(path).encode("utf-8", "replace"))
-        digest.update(b"\2")
-        digest.update(
-            hashlib.sha1(
-                str(value[0]).encode("utf-8", "replace")
-            ).digest()
-        )
-        digest.update(b"\0")
-        digest.update(
-            hashlib.sha1(
-                str(value[1]).encode("utf-8", "replace")
-            ).digest()
-        )
-        digest.update(b"\1")
-
-    return digest.hexdigest()
-
-
-def overlay_content_signature(overlay) -> str:
-    """Подпись исходных файлов из слоя правок проекта."""
-    if not overlay:
-        return ""
-
-    source_files = getattr(overlay, "source_files", None)
-    if source_files is None:
-        source_files = overlay
-
-    digest = hashlib.sha1()
-    for path, text in sorted(
-        source_files.items(),
-        key=lambda item: path_key(item[0]),
-    ):
-        digest.update(path_key(path).encode("utf-8", "replace"))
-        digest.update(b"\0")
-        digest.update(
-            hashlib.sha1(
-                str(text).encode("utf-8", "replace")
-            ).digest()
-        )
-    return digest.hexdigest()
+    return str(overlay.revision_token)
 
 
 def file_index_signature(
@@ -153,12 +89,10 @@ def file_index_signature(
         paths = scan_files(scan_dir, suffixes)
 
     digest = hashlib.sha1()
-    identity = (
-        (lambda path: os.path.normcase(os.fspath(path)))
-        if normalized
-        else path_key
-    )
-    items = [(identity(path), path) for path in paths]
+    # Идентичность пути всегда каноническая; параметр ``normalized``
+    # оставлен в сигнатуре публичного порта и не выбирает другой алгоритм.
+    del normalized
+    items = [(path_key(path), path) for path in paths]
     items.sort(key=lambda item: item[0])
     for key, path in items:
         digest.update(key.encode("utf-8", "replace"))
@@ -168,6 +102,7 @@ def file_index_signature(
     return digest.hexdigest()
 
 
+@heavy_operation("file_subtree_signature")
 def file_subtree_signature(forest, root_path) -> str:
     """SHA1 подписи файла и всех его include/DLTX-зависимостей.
 
@@ -176,6 +111,10 @@ def file_subtree_signature(forest, root_path) -> str:
     mtime/size/ctime читаются заново, поэтому внешние правки видны.
     """
     children_map = getattr(forest, "display_children", {}) or {}
+    children_by_key = {}
+    for parent, children in children_map.items():
+        bucket = children_by_key.setdefault(path_key(parent), [])
+        bucket.extend(children or ())
 
     def calc(node, stack):
         key = path_key(node)
@@ -187,7 +126,7 @@ def file_subtree_signature(forest, root_path) -> str:
         digest.update(b"\0")
         digest.update(file_stamp(node).encode("ascii"))
 
-        children = children_map.get(Path(node), []) or []
+        children = children_by_key.get(key, ())
         for child in children:
             digest.update(b"\1")
             digest.update(

@@ -77,7 +77,11 @@ class _Host(SectionCardMixin):
         self.tasks = _InlineTasks()
         self._section_cards = {}
         self._section_card_contexts = {}
-        self.project = SimpleNamespace(is_active=False, active=None)
+        self.project = SimpleNamespace(
+            is_active=False,
+            active=None,
+            content_revision="",
+        )
         self.overlay_revision = ""
         self.status = None
         self.error = None
@@ -95,7 +99,7 @@ class _Host(SectionCardMixin):
         if not self.project.is_active:
             return None
         return SimpleNamespace(
-            revision=self.overlay_revision,
+            revision_token=self.overlay_revision,
             source_files={},
             resolved_edits={},
         )
@@ -109,8 +113,25 @@ class _Host(SectionCardMixin):
     def show_error(self, message):
         self.error = message
 
-    def request_open_file_raw_with_search(self, path, search_text):
-        self.opened = (Path(path), search_text)
+    def open_document(
+        self,
+        path,
+        *,
+        context,
+        line=None,
+        search=None,
+        raw=False,
+        quiet=False,
+        request_id=None,
+        owner=None,
+    ):
+        self.opened = (
+            Path(path),
+            search,
+            context,
+            bool(raw),
+        )
+        return True
 
 
 class _HookHost(ResolvedDocumentMixin, SectionCardMixin):
@@ -170,7 +191,10 @@ class SectionCardPlatformTest(unittest.TestCase):
         dialog._update_jump_button()
         dialog.jump_button.click()
 
-        self.assertEqual(host.opened, (cfg / "mod_system_01.ltx", "a"))
+        self.assertEqual(
+            host.opened,
+            (cfg / "mod_system_01.ltx", "a", "edit", True),
+        )
 
     def test_missing_section_is_shown_without_error(self):
         cfg, host = self._fixture()
@@ -194,12 +218,12 @@ class SectionCardPlatformTest(unittest.TestCase):
         cfg, host = self._fixture()
         host.project.is_active = True
         host.project.active = SimpleNamespace(id="p1")
-        host.overlay_revision = "r1"
+        host.project.content_revision = "r1"
 
         self.assertTrue(host.open_section_card("tab-1", "base"))
         first = host._section_cards[("tab-1", "base")]
 
-        host.overlay_revision = "r2"
+        host.project.content_revision = "r2"
         self.assertTrue(host.open_section_card("tab-1", "base"))
         second = host._section_cards[("tab-1", "base")]
 
@@ -281,7 +305,7 @@ class SectionCardPlatformTest(unittest.TestCase):
         cfg, host = self._fixture()
         host.project.is_active = True
         host.project.active = SimpleNamespace(id="p1")
-        host.overlay_revision = "r1"
+        host.project.content_revision = "r1"
         host.tasks = _DeferredTasks()
 
         self.assertTrue(host.open_section_card("tab-1", "base"))

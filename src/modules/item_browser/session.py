@@ -10,16 +10,6 @@ from pathlib import Path
 from typing import Optional
 
 
-def resolved_tab_id(relative_path) -> str:
-    """id resolved-вкладки файла предметов.
-
-    Формат совпадает с базовым LTX-вьюером: item_browser не импортирует
-    другой модуль, но проверяет уже открытый resolved-документ, если он
-    есть. Без base черновик просто не находится.
-    """
-    return "base.resolved:%s" % relative_path
-
-
 @dataclass
 class ItemSession:
     """Текущий каталог конфигов и доступ к workspace-лесу."""

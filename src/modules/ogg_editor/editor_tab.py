@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import io
 import tempfile
+import uuid
 import wave
 from pathlib import Path
 from typing import Optional
@@ -23,7 +24,6 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from sdk.contracts.events import Events
 
 from .ogg import (
     CommentFormatError,
@@ -41,6 +41,7 @@ from .ogg import (
     validate_crc,
 )
 from .sound_types_ui import SoundTypeField
+from .tasks import TaskRunnerMixin
 
 try:
     from PyQt5.QtMultimedia import QMediaContent, QMediaPlayer
@@ -54,7 +55,101 @@ except Exception:  # pragma: no cover - необязательное расши�
     _soundfile = None
 
 
-class OggEditorTab(QWidget):
+def _error_payload(load_error: str) -> dict:
+    """Единый payload вкладки для ошибки чтения/загрузки."""
+    return {
+        "data": b"",
+        "load_error": str(load_error or ""),
+        "crc_ok": True,
+        "crc_error": "",
+        "comments": None,
+        "stream_info": None,
+        "binary_mode": True,
+    }
+
+
+def _decode_ogg_to_wav(data, temp_dir):
+    """Декодировать OGG в WAV во временный каталог (вне UI-потока)."""
+    if _soundfile is None:
+        return None
+    digest = hashlib.sha1(bytes(data)).hexdigest()[:16]
+    target = Path(temp_dir) / ("preview_%s.wav" % digest)
+    if target.is_file():
+        return target
+    try:
+        with _soundfile.SoundFile(io.BytesIO(bytes(data))) as source:
+            with wave.open(str(target), "wb") as handle:
+                handle.setnchannels(int(source.channels))
+                handle.setsampwidth(2)
+                handle.setframerate(int(source.samplerate))
+                while True:
+                    block = source.read(
+                        65536,
+                        dtype="int16",
+                        always_2d=True,
+                    )
+                    if len(block) == 0:
+                        break
+                    handle.writeframes(block.tobytes())
+        return target
+    except Exception:
+        try:
+            target.unlink()
+        except OSError:
+            pass
+        return None
+
+
+def _parse_payload(data: bytes) -> dict:
+    """Единственный разбор Ogg-байтов в payload вкладки.
+
+    Возвращает данные, CRC-статус, Vorbis-комментарии, метаданные
+    потока и режим редактора. Используется и загрузкой из проекта, и
+    применением внешней правки.
+    """
+    data = bytes(data)
+    crc_ok = True
+    crc_error = ""
+    try:
+        validate_crc(data)
+    except OggCrcError as exc:
+        crc_ok = False
+        crc_error = str(exc)
+    except OggError:
+        # Структурную ошибку покажет read_comments ниже.
+        pass
+
+    comments = None
+    load_error = ""
+    binary_mode = True
+    try:
+        comments = read_comments(data)
+        binary_mode = (
+            not comments.engine_comment
+            or parse_xray_comment(comments.engine_comment) is not None
+        )
+    except Exception as exc:
+        comments = None
+        load_error = "Ошибка Ogg/Vorbis: %s" % exc
+
+    stream_info = None
+    try:
+        stream_info = read_stream_info(data)
+    except Exception:
+        stream_info = None
+
+    return {
+        "data": data,
+        "load_error": load_error,
+        "crc_ok": crc_ok,
+        "crc_error": crc_error,
+        "comments": comments,
+        "stream_info": stream_info,
+        "binary_mode": binary_mode,
+    }
+
+
+class OggEditorTab(TaskRunnerMixin, QWidget):
     """Текст комментария + плеер. Сохраняет байты в черновик проекта."""
 
     status_changed = pyqtSignal(str)
@@ -69,18 +164,25 @@ class OggEditorTab(QWidget):
         self._readonly = True
         self._loaded = False
         self._data = b""
-        self._saved_data = b""
         self._comments = None
         self._stream_info = None
         self._binary_mode = True
-        self._saved_text = ""
         self._crc_ok = True
         self._crc_error = ""
         self._load_error = "Загрузка…"
         self._syncing_type = False
         self._play_temp_dir: Optional[str] = None
+        self._play_handle = None
         self._player = None
         self._disposed = False
+        self._load_handle = None
+        self._parse_handle = None
+        # UI-состояние, не источник данных: идентификатор проекта и
+        # последняя применённая ревизия сохранения. Данные и сохранённое
+        # состояние принадлежат черновику проекта (ctx.projects/documents).
+        self._project_id = ""
+        self._saved_revision = -1
+        self._unsynced_text = False
 
         self._build_ui()
         self._init_player()
@@ -88,120 +190,107 @@ class OggEditorTab(QWidget):
         self._apply_editable()
         self._start_load()
 
-        sub = ctx.events.subscribe(
-            Events.PROJECT_SAVED,
-            self._on_project_saved,
-        )
-        self._project_saved_sub = sub
-
     # ------------------------------------------------------------ данные
+    def _draft_info(self):
+        key = self.ctx.paths.key(self.path)
+        for draft in self.ctx.projects.project_asset_drafts():
+            if self.ctx.paths.key(draft.path) == key:
+                return draft
+        return None
+
+    def _draft_dirty(self) -> bool:
+        info = self._draft_info()
+        return bool(info.dirty) if info is not None else False
+
+    def _draft_changed(self) -> bool:
+        info = self._draft_info()
+        if info is None:
+            return False
+        return bool(info.changed or info.is_new or info.dirty)
+
     def _read_payload(self, _log=None):
         """Прочитать и разобрать .ogg в рабочем потоке."""
-        data = None
         try:
-            data = self.ctx.projects.read_project_asset(self.path)
-        except Exception:
-            data = None
-
-        if data is None:
-            try:
-                data = self.path.read_bytes()
-            except OSError as exc:
-                return {
-                    "data": b"",
-                    "load_error": "Не удалось прочитать файл: %s" % exc,
-                    "crc_ok": True,
-                    "crc_error": "",
-                    "comments": None,
-                    "stream_info": None,
-                    "binary_mode": True,
-                }
-
-        data = bytes(data)
-        crc_ok = True
-        crc_error = ""
-        try:
-            validate_crc(data)
-        except OggCrcError as exc:
-            crc_ok = False
-            crc_error = str(exc)
-        except OggError:
-            # Структурную ошибку покажет read_comments ниже.
-            pass
-
-        comments = None
-        load_error = ""
-        binary_mode = True
-        try:
-            comments = read_comments(data)
-            binary_mode = (
-                not comments.engine_comment
-                or parse_xray_comment(comments.engine_comment) is not None
+            effective = self.ctx.documents.read_effective_bytes(self.path)
+        except OSError as exc:
+            return _error_payload(
+                "Не удалось прочитать файл: %s" % exc
             )
-        except (OggError, Exception) as exc:
-            comments = None
-            load_error = "Ошибка Ogg/Vorbis: %s" % exc
-
-        stream_info = None
-        try:
-            stream_info = read_stream_info(data)
-        except (OggError, Exception):
-            stream_info = None
-
-        return {
-            "data": data,
-            "load_error": load_error,
-            "crc_ok": crc_ok,
-            "crc_error": crc_error,
-            "comments": comments,
-            "stream_info": stream_info,
-            "binary_mode": binary_mode,
-        }
-
-    def _start_load(self):
-        try:
-            self.ctx.tasks.run(
-                self._read_payload,
-                on_done=self._on_loaded,
-                operation_key="ogg.load:%s" % self.ctx.paths.key(self.path),
-                title="Загрузка .ogg: %s" % self.path.name,
+        if not effective.exists:
+            return _error_payload(
+                "Не удалось прочитать файл: файл не найден"
             )
-        except Exception as exc:
-            self._apply_loaded(
-                {
-                    "data": b"",
-                    "load_error": "Не удалось запустить загрузку: %s" % exc,
-                    "crc_ok": True,
-                    "crc_error": "",
-                    "comments": None,
-                    "stream_info": None,
-                    "binary_mode": True,
-                }
+        return _parse_payload(bytes(effective.data))
+
+    def _start_load(
+        self,
+        *,
+        token: str = "",
+        status_message: str = "",
+        guard_revision=None,
+    ):
+        project_id = self._project_id
+
+        def on_loaded(payload, error):
+            self._on_loaded(
+                payload,
+                error,
+                project_id,
+                guard_revision,
+                status_message,
             )
 
-    def _on_loaded(self, payload, error):
+        def start_error(exc):
+            self._on_loaded(
+                None,
+                exc,
+                project_id,
+                guard_revision,
+                status_message,
+                prefix="Не удалось запустить загрузку: ",
+            )
+
+        operation_key = "ogg.load:%s" % self.ctx.paths.key(self.path)
+        if token:
+            operation_key = "%s:%s" % (operation_key, token)
+        handle = self._run_task(
+            self._read_payload,
+            on_loaded,
+            operation_key=operation_key,
+            title="Загрузка .ogg: %s" % self.path.name,
+            cancel_handle=self._load_handle,
+            on_error=start_error,
+        )
+        if handle is not False:
+            self._load_handle = None if handle is True else handle
+
+    def _on_loaded(
+        self,
+        payload,
+        error,
+        project_id=None,
+        guard_revision=None,
+        status_message="",
+        prefix="Ошибка загрузки: ",
+    ):
         if self._disposed:
             return
-        if error is not None:
-            self._apply_loaded(
-                {
-                    "data": b"",
-                    "load_error": "Ошибка загрузки: %s" % error,
-                    "crc_ok": True,
-                    "crc_error": "",
-                    "comments": None,
-                    "stream_info": None,
-                    "binary_mode": True,
-                }
-            )
+        if project_id is not None and project_id != self._project_id:
             return
-        self._apply_loaded(payload or {})
+        if guard_revision is not None:
+            if self._saved_revision != guard_revision:
+                return
+            if self.is_dirty():
+                return
+        if error is not None:
+            self._apply_loaded(_error_payload("%s%s" % (prefix, error)))
+            return
+        self._apply_loaded(payload or {}, status_message=status_message)
 
-    def _apply_loaded(self, payload):
+    def _apply_loaded(self, payload, status_message=""):
         if self._disposed:
             return
         self._data = bytes(payload.get("data") or b"")
-        self._saved_data = self._data
         self._load_error = str(payload.get("load_error") or "")
         self._crc_ok = bool(payload.get("crc_ok", True))
         self._crc_error = str(payload.get("crc_error") or "")
@@ -210,16 +299,22 @@ class OggEditorTab(QWidget):
         self._binary_mode = bool(payload.get("binary_mode", True))
         self._loaded = True
         self._readonly = not bool(self.ctx.ui.is_project_active())
+        self._unsynced_text = False
 
-        self._loading = True
-        try:
-            self.editor.setPlainText(self._initial_text())
-        finally:
-            self._loading = False
-        self._saved_text = self.editor.toPlainText()
+        self._set_editor_text(self._initial_text())
         self._refresh_summary()
         self._sync_game_type_from_text()
         self._apply_editable()
+        self.ctx.ui.set_editor_tab_dirty(self.tab_id, self.is_dirty())
+        if status_message:
+            self._update_status(status_message)
+
+    def _set_editor_text(self, text: str):
+        self._loading = True
+        try:
+            self.editor.setPlainText(text)
+        finally:
+            self._loading = False
 
     def _initial_text(self) -> str:
         if self._comments is not None:
@@ -368,12 +463,7 @@ class OggEditorTab(QWidget):
         fixed = QFontDatabase.systemFont(QFontDatabase.FixedFont)
         self.editor.setFont(fixed)
         self.editor.setLineWrapMode(QPlainTextEdit.NoWrap)
-        self._loading = True
-        try:
-            self.editor.setPlainText(self._initial_text())
-        finally:
-            self._loading = False
-        self._saved_text = self.editor.toPlainText()
+        self._set_editor_text(self._initial_text())
         self.editor.textChanged.connect(self._on_text_changed)
         layout.addWidget(self.editor, 1)
 
@@ -417,7 +507,7 @@ class OggEditorTab(QWidget):
             self.status_label.setText(
                 "Режим чтения: создайте или загрузите проект"
             )
-        elif self.editor.toPlainText() != self._saved_text:
+        elif self.is_dirty():
             self.status_label.setText("Есть несохранённые изменения")
         else:
             self.status_label.setText("Сохранено в проекте")
@@ -440,67 +530,18 @@ class OggEditorTab(QWidget):
         except Exception:
             pass
 
-    def _media_path(self) -> Optional[Path]:
-        """Файл для QMediaPlayer.
-
-        Qt на Windows не всегда умеет Vorbis (нет системного кодека).
-        Если доступен ``soundfile`` (libsndfile), декодируем текущий
-        контейнер в WAV; иначе отдаём Qt сам .ogg.
-        """
-        decoded = self._decoded_wav_path()
+    def _prepare_media_sync(self, data, path, temp_dir, draft_changed):
+        """Подготовить файл для QMediaPlayer в фоновой задаче."""
+        decoded = _decode_ogg_to_wav(data, temp_dir)
         if decoded is not None:
             return decoded
-
-        # Если данных не меняли, играем исходный файл: читать его
-        # повторно в UI-потоке не нужно.
-        if self._data == self._saved_data:
-            return self.path
-
-        if self._play_temp_dir is None:
-            self._play_temp_dir = tempfile.mkdtemp(prefix="ace_ogg_")
-
-        target = Path(self._play_temp_dir) / ("preview_" + self.path.name)
+        if not draft_changed:
+            return path
+        target = Path(temp_dir) / ("preview_" + Path(path).name)
         try:
-            target.write_bytes(self._data)
+            target.write_bytes(data)
             return target
-        except OSError as exc:
-            self._update_status("Не удалось подготовить звук: %s" % exc)
-            return None
-
-    def _decoded_wav_path(self) -> Optional[Path]:
-        if _soundfile is None:
-            return None
-
-        if self._play_temp_dir is None:
-            self._play_temp_dir = tempfile.mkdtemp(prefix="ace_ogg_")
-
-        digest = hashlib.sha1(self._data).hexdigest()[:16]
-        target = Path(self._play_temp_dir) / ("preview_%s.wav" % digest)
-        if target.is_file():
-            return target
-
-        try:
-            with _soundfile.SoundFile(io.BytesIO(self._data)) as source:
-                with wave.open(str(target), "wb") as handle:
-                    handle.setnchannels(int(source.channels))
-                    handle.setsampwidth(2)
-                    handle.setframerate(int(source.samplerate))
-                    while True:
-                        block = source.read(
-                            65536,
-                            dtype="int16",
-                            always_2d=True,
-                        )
-                        if len(block) == 0:
-                            break
-                        handle.writeframes(block.tobytes())
-            return target
-        except Exception as exc:
-            self.ctx.log("ogg_editor: декодирование для плеера: %s" % exc)
-            try:
-                target.unlink()
-            except OSError:
-                pass
+        except OSError:
             return None
 
     def _play(self):
@@ -510,16 +551,51 @@ class OggEditorTab(QWidget):
             self._update_status("Файл не является корректным Ogg Vorbis")
             return
 
-        media_path = self._media_path()
-        if media_path is None:
-            return
+        if self._play_temp_dir is None:
+            self._play_temp_dir = tempfile.mkdtemp(prefix="ace_ogg_")
+        data = bytes(self._data)
+        path = self.path
+        temp_dir = self._play_temp_dir
+        draft_changed = self._draft_changed()
 
-        self._player.stop()
-        self._player.setMedia(
-            QMediaContent(QUrl.fromLocalFile(str(media_path)))
+        def work(_log):
+            return self._prepare_media_sync(
+                data,
+                path,
+                temp_dir,
+                draft_changed,
+            )
+
+        def done(media_path, error):
+            if self._disposed or self._player is None:
+                return
+            if error is not None:
+                self.ctx.log(
+                    "ogg_editor: подготовка звука не удалась: %s" % error
+                )
+                return
+            if media_path is None:
+                self._update_status("Не удалось подготовить звук")
+                return
+            self._player.stop()
+            self._player.setMedia(
+                QMediaContent(QUrl.fromLocalFile(str(media_path)))
+            )
+            self._player.setPosition(0)
+            self._player.play()
+
+        self._cancel_task_handle(self._play_handle)
+        self._play_handle = self._run_task(
+            work,
+            done,
+            operation_key="ogg_editor.play:%s"
+            % self.ctx.paths.key(self.path),
+            title="OGG: подготовка воспроизведения",
+            on_error=lambda exc: self.ctx.log(
+                "ogg_editor: подготовка воспроизведения не запущена: %s"
+                % exc
+            ),
         )
-        self._player.setPosition(0)
-        self._player.play()
 
     def _toggle_pause(self):
         if self._player is None:
@@ -621,26 +697,24 @@ class OggEditorTab(QWidget):
             self._update_status()
             return
 
-        if self.editor.toPlainText() == self._saved_text:
-            if self.ctx.projects.update_project_asset(
-                self.path,
-                self._saved_data,
-            ):
-                self._data = self._saved_data
-                self.ctx.ui.set_editor_tab_dirty(self.tab_id, False)
-                self._update_status()
-            return
-
         pending = self._pending_bytes()
         if pending is None:
-            # Текст отличается от сохранённого, даже если его пока нельзя
+            # Текст отличается от черновика, даже если его пока нельзя
             # превратить в корректный комментарий.
+            self._unsynced_text = True
             self.ctx.ui.set_editor_tab_dirty(self.tab_id, True)
             return
 
         if self.ctx.projects.update_project_asset(self.path, pending):
             self._data = pending
+            self._unsynced_text = False
+            self.ctx.ui.set_editor_tab_dirty(
+                self.tab_id,
+                self.is_dirty(),
+            )
             self._update_status()
+        else:
+            self._unsynced_text = True
             self.ctx.ui.set_editor_tab_dirty(self.tab_id, True)
 
     def _pending_bytes(self) -> Optional[bytes]:
@@ -670,17 +744,45 @@ class OggEditorTab(QWidget):
         data = self._pending_bytes()
         if data is None:
             return
+        was_dirty = self.is_dirty()
 
-        if not self.ctx.projects.save_project_asset(self.path, data):
+        def done(ok, error=None):
+            if self._disposed:
+                return
+            if not ok:
+                self._unsynced_text = True
+                self._update_status(
+                    "Не удалось сохранить в проект: %s"
+                    % (error or "неизвестная ошибка")
+                )
+                self.ctx.ui.set_editor_tab_dirty(self.tab_id, True)
+                return
+            self._data = data
+            self._unsynced_text = False
+            self.ctx.ui.set_editor_tab_dirty(
+                self.tab_id,
+                self.is_dirty(),
+            )
+            self._refresh_summary()
+            self._update_status("Сохранено в проекте")
+
+        try:
+            started = self.ctx.projects.save_project_asset(
+                self.path,
+                data,
+                on_done=done,
+            )
+        except Exception as exc:
+            started = False
+            self._update_status(
+                "Не удалось сохранить в проект: %s" % exc
+            )
+            return
+        if not started:
             self._update_status("Не удалось сохранить в проект")
             return
-
-        self._data = data
-        self._saved_data = data
-        self._saved_text = self.editor.toPlainText()
-        self.ctx.ui.set_editor_tab_dirty(self.tab_id, False)
-        self._refresh_summary()
-        self._update_status("Сохранено в проекте")
+        if was_dirty:
+            self._update_status("Сохранение в проект…")
 
     def _refresh_summary(self):
         comments = self._comments
@@ -735,7 +837,7 @@ class OggEditorTab(QWidget):
             )
 
     def _sync_game_type_from_text(self):
-        if self._syncing_type or not hasattr(self, "sound_type_combo"):
+        if self._syncing_type:
             return
         value = extract_game_type(self.editor.toPlainText())
         self._syncing_type = True
@@ -759,82 +861,102 @@ class OggEditorTab(QWidget):
         cursor.setPosition(min(position, len(updated)))
         self.editor.setTextCursor(cursor)
 
-    @staticmethod
-    def _parse_external_data(data):
-        comments = None
-        load_error = ""
-        binary_mode = True
-        try:
-            comments = read_comments(data)
-            binary_mode = (
-                not comments.engine_comment
-                or parse_xray_comment(comments.engine_comment) is not None
-            )
-        except (OggError, Exception) as exc:
-            comments = None
-            load_error = "Ошибка Ogg/Vorbis: %s" % exc
-
-        stream_info = None
-        try:
-            stream_info = read_stream_info(data)
-        except (OggError, Exception):
-            stream_info = None
-        return comments, stream_info, binary_mode, load_error
-
     def apply_external_data(self, data):
         """Обновить вкладку после правки параметров из дерева."""
+        if self._disposed:
+            return
         data = bytes(data)
+        project_id = self._project_id
+        request = {"handle": None}
 
         def work(_log):
-            return self._parse_external_data(data)
+            return _parse_payload(data)
 
-        def done(parsed, error):
-            if self._disposed or error is not None or not parsed:
+        def done(payload, error):
+            expected = request["handle"]
+            if expected is not None and expected is not self._parse_handle:
                 return
-            self._apply_external_payload(data, *parsed)
+            if self._disposed or error is not None or not payload:
+                return
+            if project_id != self._project_id:
+                return
+            self._apply_loaded(
+                payload,
+                status_message="Обновлено из дерева",
+            )
 
-        self.ctx.tasks.run(
+        handle = self._run_task(
             work,
-            on_done=done,
-            operation_key="ogg.parse:%s" % self.ctx.paths.key(self.path),
+            done,
+            operation_key="ogg.parse:%s:%s" % (
+                self.ctx.paths.key(self.path),
+                uuid.uuid4().hex[:12],
+            ),
             title="Разбор .ogg: %s" % self.path.name,
+            cancel_handle=self._parse_handle,
         )
+        if handle is not False:
+            self._parse_handle = None if handle is True else handle
+            request["handle"] = self._parse_handle
 
-    def _apply_external_payload(
-        self,
-        data,
-        comments,
-        stream_info,
-        binary_mode,
-        load_error,
-    ):
-        self._data = bytes(data)
-        self._saved_data = self._data
+    def apply_project_saved(self, event):
+        """Применить ревизию PROJECT_SAVED к UI-состоянию вкладки.
+
+        Данные остаются у черновика проекта; вкладка лишь принимает
+        ревизию, отбрасывает устаревшие события и перечитывает
+        сохранённый черновик, если нет несохранённого текста.
+        """
+        if self._disposed:
+            return False
+        revision = int(event.revision)
+        if revision <= self._saved_revision:
+            return False
+        self._saved_revision = revision
+        if self.is_dirty():
+            self._update_status()
+            return False
+        self._unsynced_text = False
+        self.ctx.ui.set_editor_tab_dirty(self.tab_id, False)
+        self._update_status("Сохранено в проекте")
+        self._start_load(
+            token="saved:%d" % revision,
+            status_message="Сохранено в проекте",
+            guard_revision=revision,
+        )
+        return True
+
+    def apply_project_changed(self, project):
+        """Сменить проект: сбросить UI-снимок и перечитать данные."""
+        if self._disposed:
+            return
+        project_id = (
+            str(project.project_id) if project is not None else ""
+        )
+        self._project_id = project_id
+        self._saved_revision = -1
+        self._unsynced_text = False
+        self._cancel_task_handle(self._parse_handle)
+        self._parse_handle = None
+        self._loaded = False
+        self._readonly = True
+        self._data = b""
+        self._comments = None
+        self._stream_info = None
+        self._binary_mode = True
         self._crc_ok = True
         self._crc_error = ""
-        self._comments = comments
-        self._stream_info = stream_info
-        self._binary_mode = bool(binary_mode)
-        self._load_error = str(load_error or "")
-        self._loaded = True
-        self._readonly = not bool(self.ctx.ui.is_project_active())
-
-        self._loading = True
-        try:
-            self.editor.setPlainText(self._initial_text())
-        finally:
-            self._loading = False
-        self._saved_text = self.editor.toPlainText()
-
-        self._refresh_summary()
-        self._sync_game_type_from_text()
+        self._load_error = "Загрузка…"
+        self._set_editor_text("")
         self._apply_editable()
         self.ctx.ui.set_editor_tab_dirty(self.tab_id, False)
-        self._update_status("Обновлено из дерева")
+        self._start_load(token="project:%s" % project_id)
 
     def mark_clean(self):
-        self._saved_text = self.editor.toPlainText()
-        self._saved_data = self._data
+        self._unsynced_text = False
+        self.ctx.ui.set_editor_tab_dirty(
+            self.tab_id,
+            self.is_dirty(),
+        )
         self._update_status()
 
     def set_editable(self, editable):
@@ -866,40 +988,23 @@ class OggEditorTab(QWidget):
             self._update_status()
 
     def is_dirty(self) -> bool:
-        return self.editor.toPlainText() != self._saved_text
-
-    # ------------------------------------------------------------ события
-    def _on_project_saved(self, event):
-        try:
-            if getattr(event, "kind", "") != "asset":
-                return
-            path = getattr(event, "path", None)
-            if path is None:
-                return
-            if self.ctx.paths.key(path) != self.ctx.paths.key(self.path):
-                return
-            self.ctx.ui.set_editor_tab_dirty(self.tab_id, False)
-            self._update_status("Сохранено в проекте")
-        except Exception:
-            pass
+        if self._unsynced_text:
+            return True
+        return self._loaded and self._draft_dirty()
 
     def closeEvent(self, event):
         self.dispose()
         super().closeEvent(event)
 
     def dispose(self):
-        """Отписаться и освободить временный файл плеера."""
-        if getattr(self, "_disposed", False):
+        """Освободить задачи и временный файл плеера."""
+        if self._disposed:
             return
         self._disposed = True
-
-        sub = getattr(self, "_project_saved_sub", None)
-        if sub is not None and hasattr(sub, "unsubscribe"):
-            try:
-                sub.unsubscribe()
-            except Exception:
-                pass
-        self._project_saved_sub = None
+        self._cancel_task_handle(self._load_handle)
+        self._cancel_task_handle(self._parse_handle)
+        self._load_handle = None
+        self._parse_handle = None
         self._cleanup_player()
 
     def _cleanup_player(self):

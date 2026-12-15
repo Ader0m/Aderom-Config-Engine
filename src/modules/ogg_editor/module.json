@@ -7,14 +7,13 @@
   "author": "ACE",
   "entrypoint": "module:MODULE",
   "sdk": {
-    "min": "0.13.0"
+    "min": "0.26.0"
   },
   "requires": [
     {
       "id": "base"
     }
   ],
-  "optional_requires": [],
   "needs": [
     {
       "name": "section.graph",

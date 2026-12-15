@@ -11,7 +11,12 @@ from tests.support import SRC  # noqa: F401
 
 from PyQt5.QtWidgets import QWidget
 
-from sdk import FileReader, RegistrationHandle, RegistrationScope
+from sdk import (
+    FileOpenHandler,
+    FileReader,
+    RegistrationHandle,
+    RegistrationScope,
+)
 from sdk.features.projects import ProjectAssetType, ProjectSetting, ProjectSettingChoice
 from ui.platform.sdk_bridge import CoreApiAdapter, build_module_context
 from sdk.kernel import ModuleBase, ModuleContext, ModuleManifest
@@ -118,7 +123,7 @@ class RegistrationHubTest(unittest.TestCase):
 
 
 class FileOpenRouterOwnershipTest(unittest.TestCase):
-    class Handler:
+    class Handler(FileOpenHandler):
         priority = 10
 
         def can_open(self, path):
@@ -298,7 +303,7 @@ class BindingsRemovalTest(unittest.TestCase):
 
 
 class _ContextMixin:
-    class Handler:
+    class Handler(FileOpenHandler):
         priority = 100
 
         def can_open(self, path):

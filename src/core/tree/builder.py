@@ -4,9 +4,13 @@
 from collections import defaultdict
 from pathlib import Path
 
+from runtime_guard import heavy_operation
+
+from core.cache.service import CacheService
 from core.models import LtxForest
 from core.resolver.attribution import describe_real_path
-from core.tools.cache import FileCacheSystem, overlay_content_signature
+from core.tools.cache import project_overlay_signature
+from core.tools.paths import path_key
 from core.tools.fs import (
     normalize_path,
     rel_path,
@@ -30,18 +34,13 @@ class TreeBuilder:
     """
 
     def __init__(self, cache=None, cache_service=None):
-        # ``cache`` — legacy fallback для standalone/тестов. В production
-        # владельцем кэша является CacheService, поэтому отдельный
-        # FileCacheSystem здесь не создаётся до первого реального
-        # fallback-обращения.
-        self.cache = cache
-        self.cache_service = cache_service
+        # ``cache`` — legacy параметр вызовов standalone/тестов;
+        # владельцем кэша всегда является CacheService.
+        del cache
+        self.cache = None
+        self.cache_service = cache_service or CacheService()
 
-    def _fallback_cache(self):
-        if self.cache is None:
-            self.cache = FileCacheSystem()
-        return self.cache
-
+    @heavy_operation("TreeBuilder.build")
     def build(
         self,
         scan_dir,
@@ -67,7 +66,8 @@ class TreeBuilder:
         if scan_dir is None:
             raise ValueError("scan_dir не задан")
 
-        overlay = self._normalize_overlay(overlay)
+        overlay_source = overlay
+        overlay = self._normalize_overlay(overlay_source)
 
         if system_root is not None:
             scan = normalize_path(scan_dir)
@@ -88,7 +88,7 @@ class TreeBuilder:
         key = self.cache_key(
             scan,
             system,
-            overlay,
+            overlay_source,
             snapshot_id,
         )
 
@@ -103,33 +103,26 @@ class TreeBuilder:
             )
 
         if use_cache:
-            if self.cache_service is not None:
-                return self.cache_service.get_or_compute(
-                    "tree",
-                    key,
-                    build_forest,
-                    deps=(scan, system),
-                    snapshot_id=snapshot_id,
-                )
-            cached = self._fallback_cache().get(key)
-            if cached is not None:
-                return cached
+            return self.cache_service.get_or_compute(
+                "tree",
+                key,
+                build_forest,
+                deps=(scan, system),
+                snapshot_id=snapshot_id,
+            )
 
-        forest = build_forest()
+        return build_forest()
 
-        if use_cache and self.cache_service is None:
-            self._fallback_cache().set(key, forest)
+    TREE_CACHE_VERSION = "tree-builder-v2"
 
-        return forest
-
-    @staticmethod
-    def cache_key(scan_dir, system_root, overlay, snapshot_id):
+    @classmethod
+    def cache_key(cls, scan_dir, system_root, overlay, snapshot_id):
         return (
-            "tree_builder",
+            cls.TREE_CACHE_VERSION,
             str(snapshot_id or ""),
-            str(scan_dir),
-            str(system_root),
-            overlay_content_signature(overlay),
+            path_key(scan_dir) if scan_dir else "",
+            path_key(system_root) if system_root else "",
+            project_overlay_signature(overlay),
         )
 
     @staticmethod
@@ -146,6 +139,7 @@ class TreeBuilder:
                 continue
         return result
 
+    @heavy_operation("TreeBuilder._build")
     def _build(
         self,
         scan_dir,

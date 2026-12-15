@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 from PyQt5.QtWidgets import QMessageBox
 
 from tests.qt_support import qapp
-from tests.support import SRC  # noqa: F401
+from tests.support import SRC, TEST_PATHS  # noqa: F401
 
 from app.patching.models import (
     AssetChange,
@@ -98,6 +98,7 @@ class FeatureFlagTest(unittest.TestCase):
         dialog = ProjectPreviewDialog(
             _preview(),
             on_write=calls.append,
+            paths=TEST_PATHS,
         )
         self.addCleanup(self._cleanup_dialog, dialog)
 
@@ -112,6 +113,7 @@ class FeatureFlagTest(unittest.TestCase):
             _preview(),
             on_write=calls.append,
             write_enabled=False,
+            paths=TEST_PATHS,
         )
         self.addCleanup(self._cleanup_dialog, dialog)
 
@@ -125,6 +127,7 @@ class FeatureFlagTest(unittest.TestCase):
             _preview(),
             on_write=calls.append,
             write_enabled=True,
+            paths=TEST_PATHS,
         )
         self.addCleanup(self._cleanup_dialog, dialog)
 
@@ -138,6 +141,7 @@ class FeatureFlagTest(unittest.TestCase):
             on_write=lambda _preview: True,
             on_cancel=lambda: cancelled.append(True),
             write_enabled=True,
+            paths=TEST_PATHS,
         )
         self.addCleanup(self._cleanup_dialog, dialog)
 
@@ -159,6 +163,7 @@ class FeatureFlagTest(unittest.TestCase):
             preview,
             on_write=calls.append,
             write_enabled=True,
+            paths=TEST_PATHS,
         )
         self.addCleanup(self._cleanup_dialog, dialog)
 
@@ -185,6 +190,7 @@ class FeatureFlagTest(unittest.TestCase):
             preview,
             on_write=calls.append,
             write_enabled=True,
+            paths=TEST_PATHS,
         )
         self.addCleanup(self._cleanup_dialog, dialog)
 
@@ -194,12 +200,15 @@ class FeatureFlagTest(unittest.TestCase):
 
 
 class _Controller(ProjectControllerMixin):
+    paths = TEST_PATHS
+
     def __init__(self, services):
         self.services = services
         self.errors = []
         self.window = None
         self._forest = None
         self.project = None
+        self.operations = SimpleNamespace(is_active=lambda _key: False)
         self._patch_preview_stale = False
         self._patch_preview_token = "TOKEN"
         self._patch_preview_dialog = None

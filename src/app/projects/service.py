@@ -17,7 +17,6 @@ import hashlib
 import json
 import logging
 import os
-import re
 import shutil
 import threading
 import time
@@ -26,21 +25,29 @@ from functools import wraps
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional
 
+from runtime_guard import heavy_operation
+
 from core.api.documents import analyze_multiline_edit
 from core.api.parallel import can_spawn_processes
-from core.api.vfs import read_text_safe, read_xml_text
+from core.api.vfs import (
+    read_text_safe,
+    read_xml_text,
+    safe_filename_component,
+)
 
 from sdk.contracts import ProjectOverlay
 from sdk.features.projects import SavedDraft
 
 from app.documents import collapse_duplicated_text
+from app.json_io import write_json_atomic
 
 from .assets import ProjectAssetRegistry
 from .change_ranges import line_numbers_to_ranges
 from .readers import ProjectFileReaderRegistry
-from .drafts import DraftStore, update_line_sources_payload
-from .line_changes import changed_line_ranges
+from .drafts import DraftStore
+from .line_changes import changed_line_ranges, changed_line_ranges_job
 from .overlay import OverlayBuilder
+from .section_index import SectionIndex
 from .session import ProjectSession
 from .repository import (
     ASSETS_DIR as PROJECT_ASSETS_DIR,
@@ -50,7 +57,6 @@ from .repository import (
     RESOLVED_DIR as PROJECT_RESOLVED_DIR,
     TABS_NAME as PROJECT_TABS_NAME,
     ProjectRepository,
-    write_json_atomic,
 )
 
 
@@ -66,6 +72,23 @@ from .models import (
 )
 
 log = logging.getLogger(__name__)
+
+
+class _StagedTextDraft:
+    """Лёгкий снимок для фоновой подготовки payload.
+
+    Сериализация дельты и section-scope намеренно не выполняются в
+    UI-потоке: ``stage_text_draft`` только фиксирует неизменяемый снимок,
+    а тяжёлую часть делает worker через ``_persist_text_draft``.
+    """
+
+    __slots__ = ("saved_text", "saved_at", "change_ranges")
+
+    def __init__(self, saved_text, saved_at, change_ranges):
+        self.saved_text = str(saved_text)
+        self.saved_at = float(saved_at)
+        self.change_ranges = change_ranges
+
 
 # Отличает отсутствующий ключ настройки от сохранённого значения None.
 _MISSING_SETTING = object()
@@ -90,6 +113,7 @@ def _serialized_lifecycle(method):
 
 
 _SEMANTIC_PROCESS_THRESHOLD = 2 * 1024 * 1024
+_LINE_DIFF_PROCESS_THRESHOLD = 256 * 1024
 
 
 def _semantic_ranges_impl(original, current, line_sources=()):
@@ -172,10 +196,12 @@ class ProjectService:
         asset_registry=None,
         file_readers=None,
         process_executor=None,
+        cache_service=None,
     ):
         self.base_dir = Path(base_dir).resolve()
         self.base_dir.mkdir(parents=True, exist_ok=True)
         self._process_executor = process_executor
+        self._cache_service = cache_service
         self.repository = ProjectRepository()
         self.session = ProjectSession()
         self._roots_lock = threading.RLock()
@@ -220,6 +246,10 @@ class ProjectService:
         # миграции старых имён файлов: при сохранении перезаписываем
         # именно исходный файл, а не создаём рядом второй.
         self._resolved_draft_files = {}
+        # Единый индекс секций на платформу и кэш области сохранённых
+        # снимков для revision-aware уведомлений модулей.
+        self.section_index = SectionIndex()
+        self._save_scopes = {}
 
     # -------------------------------------------------- свойства
     @property
@@ -243,6 +273,50 @@ class ProjectService:
 
     def _clear_overlay_cache(self):
         self.overlay_builder.clear()
+
+    def _reset_project_runtime(self):
+        """Единый сброс производного состояния при смене/закрытии проекта."""
+        self.invalidate_preview_cache()
+        self._resolved_draft_files.clear()
+        self._clear_overlay_cache()
+        self._save_scopes.clear()
+        self.section_index.invalidate()
+
+    def _activate_project(self, project, resolved_files=None):
+        """Единственная точка активации нового проекта в сессии."""
+        self._reset_project_runtime()
+        if resolved_files:
+            self._resolved_draft_files.update(resolved_files)
+        self.session.activate(project)
+        self._bump_content_revision()
+
+    def _deactivate_project(self):
+        """Единственная точка деактивации активного проекта."""
+        self.session.deactivate()
+        self._bump_content_revision()
+        self._reset_project_runtime()
+
+    def _switch_active_project(self, project, prepare=None):
+        """Единый сценарий смены активного проекта для create/load.
+
+        Старый проект сначала сохраняется и закрывается штатным ``close``;
+        в случае ошибки подготовки/активации он восстанавливается в памяти
+        без повторного чтения с диска и без вызова ``load``.
+        """
+        previous = self.active
+        previous_resolved = dict(self._resolved_draft_files)
+        if previous is not None:
+            self.close()
+        else:
+            self._reset_project_runtime()
+        try:
+            resolved_files = prepare() if prepare is not None else None
+            self._activate_project(project, resolved_files)
+        except Exception:
+            if previous is not None:
+                self._activate_project(previous, previous_resolved)
+            raise
+        return project
 
     def project_overlay(self) -> ProjectOverlay:
         """Снимок правок проекта. Собирается один раз на состояние."""
@@ -422,7 +496,6 @@ class ProjectService:
                 )
             create_dir = True
 
-        previous = self.active
         # Инициализированы до try: ошибка mkdir/register не должна
         # маскироваться UnboundLocalError в обработчике.
         prepared = False
@@ -459,27 +532,7 @@ class ProjectService:
             # проект не закрываем, пока новый не готов: ошибка записи
             # оставляет пользователя в прежнем проекте.
             self.repository.write_meta(project)
-
-            if previous is not None:
-                self.close()
-
-            self.invalidate_preview_cache()
-            self._resolved_draft_files.clear()
-            self._clear_overlay_cache()
-            try:
-                self.session.activate(project)
-                self._bump_content_revision()
-            except Exception:
-                if previous is not None:
-                    try:
-                        self.load(previous.id)
-                    except Exception:
-                        log.exception(
-                            "Проект: не удалось восстановить %s после "
-                            "ошибки активации нового проекта",
-                            previous.id,
-                        )
-                raise
+            self._switch_active_project(project)
             return project
         except Exception:
             if prepared:
@@ -505,13 +558,6 @@ class ProjectService:
         # чужой проект не перезаписывается. Ошибка чтения, проверки или
         # миграции не закрывает уже активный проект.
         meta = self.repository.ensure_current(root_dir, meta)
-
-        if self.active is not None:
-            self.close()
-
-        self.invalidate_preview_cache()
-        self._resolved_draft_files.clear()
-        self._clear_overlay_cache()
 
         module_settings = {}
         raw_settings = meta.get("module_settings") or {}
@@ -539,59 +585,95 @@ class ProjectService:
             module_settings=module_settings,
         )
 
-        for draft in self.draft_store.read_text_drafts(root_dir):
-            project.drafts[self.path_key(draft.path)] = draft
+        def prepare_drafts():
+            for draft in self.draft_store.read_text_drafts(root_dir):
+                project.drafts[self.path_key(draft.path)] = draft
 
-        for draft_path, draft in self.draft_store.read_resolved_drafts(
-            root_dir
-        ):
-            key = self.resolved_key(draft.tab_id, draft.root_path)
-            previous = project.resolved_drafts.get(key)
-            # В старых проектах имя файла не совпадало с ключом,
-            # поэтому после миграции могли остаться два файла на один
-            # черновик. Выбираем более свежий по saved_at.
-            if previous is not None and previous.saved_at > draft.saved_at:
-                continue
-            project.resolved_drafts[key] = draft
-            self._resolved_draft_files[key] = draft_path
+            resolved_files = {}
+            for draft_path, draft in self.draft_store.read_resolved_drafts(
+                root_dir
+            ):
+                key = resolved_key(draft.tab_id, draft.root_path)
+                existing = project.resolved_drafts.get(key)
+                # В старых проектах имя файла не совпадало с ключом,
+                # поэтому после миграции могли остаться два файла на один
+                # черновик. Выбираем более свежий по saved_at.
+                if (
+                    existing is not None
+                    and existing.saved_at > draft.saved_at
+                ):
+                    continue
+                project.resolved_drafts[key] = draft
+                resolved_files[key] = draft_path
 
-        for draft in self.draft_store.read_asset_drafts(root_dir):
-            project.assets[self.path_key(draft.path)] = draft
+            for draft in self.draft_store.read_asset_drafts(root_dir):
+                project.assets[self.path_key(draft.path)] = draft
 
-        # Карты изменений — производные данные. Старые проекты могли их
-        # не хранить: считаем в памяти и при первом обнаружении выполняем
-        # явную one-time миграцию с backup и маркером. Без маркера файлы
-        # черновиков при загрузке не перезаписываются.
-        text_maps = []
-        resolved_maps = []
-        for draft in project.drafts.values():
-            if draft.change_ranges is None:
-                draft.change_ranges = self._draft_change_ranges(draft)
-                text_maps.append(draft)
-        for draft in project.resolved_drafts.values():
-            if draft.change_ranges is None:
-                draft.change_ranges = self._draft_change_ranges(draft)
-                resolved_maps.append(draft)
+            self._resolved_draft_files.update(resolved_files)
 
-        if text_maps or resolved_maps:
-            marker = project.root_dir / CHANGE_MAP_MARKER
-            if marker.is_file():
-                log.debug(
-                    "Проект %s: карты строк уже мигрированы, "
-                    "файлы черновиков не перезаписываются",
-                    project.id,
-                )
-            else:
-                self._migrate_change_maps(
+            # Карты изменений — производные данные. Старые проекты могли
+            # не хранить: считаем в памяти и при первом обнаружении
+            # выполняем явную one-time миграцию с backup и маркером. Без
+            # маркера файлы черновиков при загрузке не перезаписываются.
+            text_maps = []
+            resolved_maps = []
+            legacy_text = []
+            legacy_resolved = []
+            for draft in project.drafts.values():
+                if getattr(draft, "_legacy_storage", False):
+                    legacy_text.append(draft)
+                if draft.change_ranges is None:
+                    draft.change_ranges = self._draft_change_ranges(draft)
+                    text_maps.append(draft)
+            for draft in project.resolved_drafts.values():
+                if getattr(draft, "_legacy_storage", False):
+                    legacy_resolved.append(draft)
+                if draft.change_ranges is None:
+                    draft.change_ranges = self._draft_change_ranges(draft)
+                    resolved_maps.append(draft)
+
+            if legacy_text or legacy_resolved:
+                if self._migrate_delta_storage(
                     project,
-                    text_maps,
-                    resolved_maps,
-                    marker,
-                )
+                    legacy_text,
+                    legacy_resolved,
+                ):
+                    migrated_text = {id(draft) for draft in legacy_text}
+                    migrated_resolved = {
+                        id(draft) for draft in legacy_resolved
+                    }
+                    text_maps = [
+                        draft
+                        for draft in text_maps
+                        if id(draft) not in migrated_text
+                    ]
+                    resolved_maps = [
+                        draft
+                        for draft in resolved_maps
+                        if id(draft) not in migrated_resolved
+                    ]
 
-        self.session.activate(project)
-        self._bump_content_revision()
-        return project
+            if text_maps or resolved_maps:
+                marker = project.root_dir / CHANGE_MAP_MARKER
+                if marker.is_file():
+                    log.debug(
+                        "Проект %s: карты строк уже мигрированы, "
+                        "файлы черновиков не перезаписываются",
+                        project.id,
+                    )
+                else:
+                    self._migrate_change_maps(
+                        project,
+                        text_maps,
+                        resolved_maps,
+                        marker,
+                    )
+            return resolved_files
+
+        return self._switch_active_project(
+            project,
+            prepare=prepare_drafts,
+        )
 
     @_serialized_lifecycle
     def list_projects(self, should_stop=None) -> List[ProjectInfo]:
@@ -679,8 +761,7 @@ class ProjectService:
     def close(self) -> None:
         if self.active is None:
             self._drain_pending_deletes()
-            self.invalidate_preview_cache()
-            self._clear_overlay_cache()
+            self._reset_project_runtime()
             return
         # Запрещаем фоновым проходам писать старый снимок; их запись
         # будет отвергнута, а flush ниже запишет актуальный текст.
@@ -693,11 +774,42 @@ class ProjectService:
             raise ProjectError(
                 "Не удалось сохранить проект перед закрытием: %s" % exc
             ) from exc
-        self.invalidate_preview_cache()
-        self.session.deactivate()
-        self._bump_content_revision()
-        self._resolved_draft_files.clear()
-        self._clear_overlay_cache()
+        self._deactivate_project()
+
+    def _update_project_metadata(self, mutate):
+        """Единственный путь изменения метаданных активного проекта.
+
+        Мутация и запись ``project.json`` выполняются под одной командой
+        сессии. При ошибке записи все поля метаданных возвращаются к
+        прежним значениям (включая частично изменённые писателем), а
+        ревизия сессии не растёт.
+        """
+        def command(project):
+            previous = (
+                project.id,
+                project.name,
+                list(project.modules),
+                project.save_mode,
+                project.xml_patch_mode,
+                project.created_at,
+                dict(project.module_settings),
+            )
+            try:
+                result = mutate(project)
+                self.repository.write_meta(project)
+            except Exception:
+                project.id = previous[0]
+                project.name = previous[1]
+                project.modules[:] = previous[2]
+                project.save_mode = previous[3]
+                project.xml_patch_mode = previous[4]
+                project.created_at = previous[5]
+                project.module_settings.clear()
+                project.module_settings.update(previous[6])
+                raise
+            return result
+
+        return self.session.write(command)
 
     def set_patch_mode(self, mode: str) -> Project:
         """Переключить режим формирования патча у активного проекта."""
@@ -705,17 +817,11 @@ class ProjectService:
         state = self.session.state()
         previous_mode = state.save_mode if state is not None else None
 
-        def command(project):
-            previous = project.save_mode
+        def mutate(project):
             project.save_mode = mode
-            try:
-                self.repository.write_meta(project)
-            except Exception:
-                project.save_mode = previous
-                raise
             return project
 
-        project = self.session.write(command)
+        project = self._update_project_metadata(mutate)
         if previous_mode != mode:
             self._bump_content_revision()
         self.invalidate_preview_cache()
@@ -731,17 +837,11 @@ class ProjectService:
             state.xml_patch_mode if state is not None else None
         )
 
-        def command(project):
-            previous = project.xml_patch_mode
+        def mutate(project):
             project.xml_patch_mode = mode
-            try:
-                self.repository.write_meta(project)
-            except Exception:
-                project.xml_patch_mode = previous
-                raise
             return project
 
-        project = self.session.write(command)
+        project = self._update_project_metadata(mutate)
         if previous_mode != mode:
             self._bump_content_revision()
         self.invalidate_preview_cache()
@@ -773,20 +873,11 @@ class ProjectService:
             else _MISSING_SETTING
         )
 
-        def command(project):
-            previous = project.module_settings.get(key, _MISSING_SETTING)
+        def mutate(project):
             project.module_settings[key] = value
-            try:
-                self.repository.write_meta(project)
-            except Exception:
-                if previous is _MISSING_SETTING:
-                    project.module_settings.pop(key, None)
-                else:
-                    project.module_settings[key] = previous
-                raise
             return value
 
-        result = self.session.write(command)
+        result = self._update_project_metadata(mutate)
         if previous_value is _MISSING_SETTING or previous_value != value:
             self._bump_content_revision()
         self.invalidate_preview_cache()
@@ -918,9 +1009,7 @@ class ProjectService:
                 )
             except (ValueError, OSError):
                 continue
-            if os.path.normcase(common) == os.path.normcase(
-                str(allowed_path)
-            ):
+            if self.path_key(common) == self.path_key(allowed_path):
                 inside = True
                 break
 
@@ -930,28 +1019,20 @@ class ProjectService:
                 "каталогов проектов"
             )
 
-        self.invalidate_preview_cache()
-        self._clear_overlay_cache()
         self.invalidate_autosave()
 
         # Удаление каталога не должно пересечься с фоновой записью
         # черновика. autosave проверяет эпоху под этим же lock, поэтому
         # после invalidation старый снимок уже не запишется.
         with self._write_lock:
-            if not target.exists():
-                self.session.deactivate()
-                self._resolved_draft_files.clear()
-                return True
-
-            try:
-                shutil.rmtree(str(target))
-            except OSError as exc:
-                raise ProjectError(
-                    "Не удалось удалить проект: %s" % exc
-                )
-
-            self.session.deactivate()
-            self._resolved_draft_files.clear()
+            if target.exists():
+                try:
+                    shutil.rmtree(str(target))
+                except OSError as exc:
+                    raise ProjectError(
+                        "Не удалось удалить проект: %s" % exc
+                    )
+            self._deactivate_project()
         return True
 
     # -------------------------------------------------- карта изменений
@@ -963,6 +1044,32 @@ class ProjectService:
             draft.original_text,
             draft.current_text,
         ) or ()
+
+    def _changed_line_ranges(self, original, current):
+        """Diff строк: крупный текст считается в ProcessExecutor.
+
+        TaskService-поток не должен держать GIL на difflib: иначе UI
+        перестаёт получать heartbeat watchdog'а.
+        """
+        executor = self._process_executor
+        size = len(str(original or "")) + len(str(current or ""))
+        if (
+            executor is not None
+            and size >= _LINE_DIFF_PROCESS_THRESHOLD
+            and executor.workers() > 1
+            and can_spawn_processes()
+        ):
+            try:
+                results = executor.map(
+                    changed_line_ranges_job,
+                    [(original, current)],
+                    chunksize=1,
+                    label="Карта изменений",
+                )
+                return results[0]
+            except Exception:
+                log.exception("Карта изменений: процессный diff недоступен")
+        return changed_line_ranges(original, current)
 
     def _migrate_change_maps(
         self,
@@ -1002,6 +1109,7 @@ class ProjectService:
                     saved_text=draft.saved_text,
                     saved_at=draft.saved_at,
                     change_ranges=draft.change_ranges,
+                    allow_inactive=True,
                 )
             except Exception as exc:
                 complete = False
@@ -1043,6 +1151,146 @@ class ProjectService:
             backup_dir.name,
         )
         return True
+
+    def _record_save_scope(
+        self,
+        project,
+        kind,
+        key,
+        revision,
+        base_text,
+        current_text,
+        suffix,
+    ):
+        """Запомнить секции, затронутые переходом от прошлого сохранения."""
+        if project is None:
+            return
+        cache_key = (
+            str(project.id),
+            str(kind),
+            str(key),
+            int(revision),
+        )
+        with self._state_lock:
+            if cache_key in self._save_scopes:
+                return
+        suffix = str(suffix or "").lower()
+        if suffix in (".ltx", ".dltx"):
+            try:
+                sections = self.section_index.changed_sections(
+                    "%s:%s" % (project.id, key),
+                    base_text,
+                    current_text,
+                )
+                full = False
+            except Exception:
+                sections = ()
+                full = True
+        else:
+            sections = ()
+            full = True
+        with self._state_lock:
+            if len(self._save_scopes) > 512:
+                self._save_scopes.clear()
+            self._save_scopes[cache_key] = (tuple(sections), bool(full))
+
+    def save_event_scope(self, project_id, kind, key, revision):
+        """Секции и признак полной пересборки для ``SavedDraft``."""
+        cache_key = (
+            str(project_id or ""),
+            str(kind or ""),
+            str(key or ""),
+            int(revision or 0),
+        )
+        with self._state_lock:
+            return self._save_scopes.get(cache_key, ((), True))
+
+    def _migrate_delta_storage(
+        self,
+        project,
+        text_drafts,
+        resolved_drafts,
+    ) -> bool:
+        """One-time перевод старых полных черновиков в базу + дельту.
+
+        Перед перезаписью создаётся backup. Если запись не удалась,
+        старый черновик остаётся читаемым и будет мигрирован позже.
+        """
+        try:
+            backup_dir = self.repository.create_backup(project.root_dir)
+        except ProjectError as exc:
+            log.warning(
+                "Проект %s: backup перед миграцией дельт не создан; "
+                "черновики не изменены: %s",
+                project.id,
+                exc,
+            )
+            return False
+
+        complete = True
+        for draft in text_drafts:
+            try:
+                if not self._persist_text_draft(
+                    project,
+                    draft,
+                    allow_inactive=True,
+                ):
+                    complete = False
+                    continue
+                legacy_path = getattr(
+                    draft,
+                    "_legacy_storage_path",
+                    None,
+                )
+                if legacy_path is not None:
+                    target = self.draft_store.text_target(
+                        project.root_dir,
+                        draft.path,
+                    )
+                    if self.path_key(legacy_path) != self.path_key(target):
+                        try:
+                            Path(legacy_path).unlink()
+                        except OSError:
+                            pass
+            except Exception as exc:
+                complete = False
+                log.warning(
+                    "Проект: не удалось перевести черновик в дельту %s: %s",
+                    draft.path,
+                    exc,
+                )
+        for draft in resolved_drafts:
+            try:
+                if not self._write_resolved_draft(
+                    project,
+                    draft,
+                    saved_text=draft.saved_text,
+                    saved_at=draft.saved_at,
+                    change_ranges=draft.change_ranges,
+                    allow_inactive=True,
+                ):
+                    complete = False
+            except Exception as exc:
+                complete = False
+                log.warning(
+                    "Проект: не удалось перевести resolved-черновик "
+                    "в дельту %s: %s",
+                    draft.tab_id or draft.root_path,
+                    exc,
+                )
+        if complete:
+            log.info(
+                "Проект %s: one-time миграция черновиков в дельту, backup %s",
+                project.id,
+                backup_dir.name,
+            )
+        else:
+            log.warning(
+                "Проект %s: миграция черновиков в дельту неполная, backup %s",
+                project.id,
+                backup_dir.name,
+            )
+        return complete
 
     # -------------------------------------------------- черновики
     def update_draft(
@@ -1100,6 +1348,7 @@ class ProjectService:
             )
             project.drafts[key] = draft
             self._bump_content_revision()
+            self._invalidate_preview_cache(path)
         elif draft.current_text != new_text:
             draft.current_text = new_text
             draft.revision += 1
@@ -1122,6 +1371,11 @@ class ProjectService:
         По умолчанию карта строк считается сразу (для app-вызовов и
         тестов). UI Ctrl+S передаёт ``defer_change_map=True`` и считает
         diff в :meth:`refresh_change_map` в фоне.
+
+        Запись идёт по снимку черновика: если во время сериализации
+        пользователь успел изменить текст, устаревший снимок не
+        затирает более свежий, а отметка ``saved_text`` ставится только
+        для реально записанной ревизии.
         """
         project = self._require_active()
         draft = self.update_draft(
@@ -1129,24 +1383,21 @@ class ProjectService:
             text if text is not None else self.get_text(path) or "",
         )
         saved_at = time.time()
-        revision = int(draft.revision)
-        change_ranges = draft.change_ranges
-        if change_ranges is None and not defer_change_map:
-            change_ranges = self._draft_change_ranges(draft)
-        target = self.draft_store.text_target(project.root_dir, draft.path)
-        payload = self.draft_store.build_text_payload(
-            draft,
-            saved_text=draft.current_text,
-            saved_at=saved_at,
-            change_ranges=change_ranges,
-            revision=revision,
-        )
-        self.draft_store.write_payload(target, payload)
         with self._state_lock:
-            if int(draft.revision) == revision:
-                draft.change_ranges = change_ranges
-            draft.saved_text = draft.current_text
-            draft.saved_at = saved_at
+            if self.active is not project:
+                return draft
+            current = project.drafts.get(self.path_key(draft.path))
+            if current is not draft:
+                return draft
+            revision = int(draft.revision)
+        self._persist_text_draft(
+            project,
+            draft,
+            revision=revision,
+            saved_at=saved_at,
+            defer_change_map=defer_change_map,
+            mark_saved=True,
+        )
         return draft
 
     def stage_text_draft(
@@ -1155,11 +1406,12 @@ class ProjectService:
         text: str,
         original_text=None,
     ):
-        """Подготовить черновик к фоновой записи.
+        """Зафиксировать неизменяемый снимок черновика для worker'а.
 
-        Возвращает ``(target, payload, revision, saved_at)``. Изменения
-        в памяти применяются сразу, а тяжёлая сериализация и запись
-        выполняются в отдельном потоке через :meth:`write_draft_payload`.
+        Возвращает ``(target, payload, revision, saved_at)``. Здесь нет
+        сериализации дельты и пересчёта секций: иначе Ctrl+S снова
+        выполнял бы тяжёлую работу в UI-потоке. Payload — компактный
+        снимок; полный payload строится в :meth:`write_staged_draft`.
         """
         with self._state_lock:
             project = self._require_active()
@@ -1169,59 +1421,69 @@ class ProjectService:
                 original_text=original_text,
             )
             saved_at = time.time()
-            payload = self.draft_store.build_text_payload(
-                draft,
-                saved_text=draft.current_text,
-                saved_at=saved_at,
-            )
+            revision = int(draft.revision)
             target = self.draft_store.text_target(
                 project.root_dir,
                 draft.path,
             )
-            return target, payload, draft.revision, saved_at
-
-    def write_draft_payload(self, target, payload) -> None:
-        """Записать заранее подготовленный JSON черновика (потокобезопасно)."""
-        self.draft_store.write_payload(target, payload)
+            snapshot = _StagedTextDraft(
+                draft.current_text,
+                saved_at,
+                draft.change_ranges,
+            )
+            return target, snapshot, revision, saved_at
 
     def write_staged_draft(self, path, target, payload, revision) -> bool:
         """Записать снимок, если черновик не изменился с момента подготовки.
 
-        Проверка и запись выполняются под одним замком: автосохранение
-        или новая правка не могут вклиниться и записать устаревший текст
-        поверх свежего.
+        Проверка ревизии, цели записи и запись выполняются под замком
+        записи проекта: автосохранение или новая правка не могут
+        вклиниться и записать устаревший текст поверх свежего, а запись
+        после смены проекта не попадёт в каталог чужого проекта.
         """
         with self._state_lock:
-            draft = self.get_draft(path)
+            project = self.active
+            if project is None:
+                return False
+            draft = project.drafts.get(self.path_key(path))
             # Черновик удалён или изменён после подготовки снимка:
             # не воскрешаем его старым текстом.
             if draft is None or int(draft.revision) != int(revision):
                 return False
-            change_ranges = draft.change_ranges
-            original_text = draft.original_text
-            current_text = draft.current_text
+        if isinstance(payload, _StagedTextDraft):
+            # Тяжёлая часть (дельта + section-scope) выполняется здесь,
+            # уже в worker'е. ``prepared`` затем передаётся в единый
+            # писатель, чтобы не обходить канонический путь сохранения.
+            prepared = self._prepare_text_draft_write(
+                project,
+                draft,
+                revision=revision,
+                saved_text=payload.saved_text,
+                saved_at=payload.saved_at,
+                change_ranges=payload.change_ranges,
+                defer_change_map=True,
+            )
+            if prepared is None:
+                return False
+            _snapshot, prepared_target, prepared_payload, _rev, _at, _r = (
+                prepared
+            )
+            if self.path_key(prepared_target) != self.path_key(target):
+                return False
+            return self._persist_text_draft(
+                project,
+                draft,
+                revision=revision,
+                prepared=(prepared_target, prepared_payload),
+            )
+        return self._persist_text_draft(
+            project,
+            draft,
+            revision=revision,
+            prepared=(target, payload),
+        )
 
-        if change_ranges is None:
-            # Diff выполняется в фоновом потоке записи, а не в UI-потоке.
-            change_ranges = changed_line_ranges(
-                original_text,
-                current_text,
-            ) or ()
-
-        with self._write_lock:
-            with self._state_lock:
-                draft = self.get_draft(path)
-                if draft is None or int(draft.revision) != int(revision):
-                    return False
-                payload = self.draft_store.apply_change_map(
-                    payload,
-                    change_ranges,
-                    revision,
-                )
-                draft.change_ranges = change_ranges
-                self.draft_store.write_payload(target, payload)
-                return True
-
+    @heavy_operation("ProjectService.refresh_change_map")
     def refresh_change_map(self, path, revision) -> bool:
         """Пересчитать карту строк текстового черновика в фоне.
 
@@ -1240,30 +1502,15 @@ class ProjectService:
             original = str(draft.original_text or "")
             current = str(draft.current_text or "")
 
-        change_ranges = changed_line_ranges(original, current) or ()
+        change_ranges = self._changed_line_ranges(original, current) or ()
+        return self._persist_text_draft(
+            project,
+            draft,
+            revision=revision,
+            change_ranges=change_ranges,
+        )
 
-        with self._write_lock:
-            with self._state_lock:
-                if self.active is not project:
-                    return False
-                draft = self.get_draft(path)
-                if draft is None or int(draft.revision) != int(revision):
-                    return False
-                target = self.draft_store.text_target(
-                    project.root_dir,
-                    draft.path,
-                )
-                payload = self.draft_store.build_text_payload(
-                    draft,
-                    saved_text=draft.saved_text,
-                    saved_at=draft.saved_at,
-                    change_ranges=change_ranges,
-                    revision=revision,
-                )
-                draft.change_ranges = change_ranges
-            self.draft_store.write_payload(target, payload)
-        return True
-
+    @heavy_operation("ProjectService.refresh_resolved_change_map")
     def refresh_resolved_change_map(self, tab_id, revision) -> bool:
         """Пересчитать карту строк resolved-черновика в фоне."""
         with self._state_lock:
@@ -1278,8 +1525,10 @@ class ProjectService:
             if original == current:
                 return False
             line_sources = tuple(draft.line_sources or ())
+            saved_text = draft.saved_text
+            saved_at = draft.saved_at
 
-        ranges = changed_line_ranges(original, current)
+        ranges = self._changed_line_ranges(original, current)
         if (
             ranges is None
             and Path(draft.root_path).suffix.lower() != ".xml"
@@ -1291,59 +1540,14 @@ class ProjectService:
                 process_executor=self._process_executor,
             )
         change_ranges = ranges or ()
-
-        with self._write_lock:
-            with self._state_lock:
-                if self.active is not project:
-                    return False
-                draft = self.get_resolved_draft(tab_id)
-                if draft is None or int(draft.revision) != int(revision):
-                    return False
-                key = self.resolved_key(draft.tab_id, draft.root_path)
-                target = self.draft_store.resolved_target(
-                    project.root_dir,
-                    draft,
-                    existing=self._resolved_draft_files.get(key),
-                )
-                cached_sources = getattr(
-                    draft,
-                    "_line_sources_payload",
-                    None,
-                )
-                cached_ref = getattr(
-                    draft,
-                    "_line_sources_ref",
-                    None,
-                )
-                line_sources_payload = (
-                    cached_sources
-                    if cached_sources is not None
-                    and cached_ref is draft.line_sources
-                    else None
-                )
-                payload = self.draft_store.build_resolved_payload(
-                    draft,
-                    saved_text=draft.saved_text,
-                    saved_at=draft.saved_at,
-                    change_ranges=change_ranges,
-                    revision=revision,
-                    line_sources_payload=line_sources_payload,
-                )
-                if line_sources_payload is None:
-                    setattr(
-                        draft,
-                        "_line_sources_payload",
-                        payload.get("line_sources"),
-                    )
-                    setattr(
-                        draft,
-                        "_line_sources_ref",
-                        draft.line_sources,
-                    )
-                draft.change_ranges = change_ranges
-                self._resolved_draft_files[key] = target
-            self.draft_store.write_payload(target, payload)
-        return True
+        return self._write_resolved_draft(
+            project,
+            draft,
+            saved_text=saved_text,
+            saved_at=saved_at,
+            change_ranges=change_ranges,
+            revision=revision,
+        )
 
     def mark_draft_saved(self, path, revision, saved_at=None) -> bool:
         """Зафиксировать успешную фоновую запись в памяти проекта."""
@@ -1356,6 +1560,50 @@ class ProjectService:
                 time.time() if saved_at is None else float(saved_at)
             )
             return True
+
+    def mark_drafts_saved(self, entries) -> bool:
+        """Атомарно отметить пачку записанных черновиков.
+
+        ``entries`` — последовательность ``(path, revision, saved_at)``.
+        Если хотя бы один черновик изменился после подготовки снимка,
+        не отмечается ни один: частично сохранённая пачка не должна
+        выглядеть сохранённой.
+        """
+        items = list(entries)
+        with self._state_lock:
+            project = self.active
+            if project is None:
+                return False
+            snapshots = {}
+            for path, revision, _saved_at in items:
+                draft = project.draft(path)
+                if draft is None or int(draft.revision) != int(revision):
+                    return False
+                snapshots[(self.path_key(path), int(revision))] = (
+                    draft.saved_text,
+                    draft.saved_at,
+                )
+        marked = []
+        for path, revision, saved_at in items:
+            if not self.mark_draft_saved(path, revision, saved_at):
+                with self._state_lock:
+                    project = self.active
+                    if project is not None:
+                        for marked_path, marked_rev in reversed(marked):
+                            draft = project.draft(marked_path)
+                            if (
+                                draft is None
+                                or int(draft.revision) != int(marked_rev)
+                            ):
+                                continue
+                            old_text, old_at = snapshots[
+                                (self.path_key(marked_path), int(marked_rev))
+                            ]
+                            draft.saved_text = old_text
+                            draft.saved_at = old_at
+                return False
+            marked.append((path, revision))
+        return True
 
     def restore_draft(self, draft: ProjectDraft) -> ProjectDraft:
         """Вернуть снимок черновика (откат транзакции)."""
@@ -1371,6 +1619,54 @@ class ProjectService:
         self._write_draft(project, draft)
         return draft
 
+    def rollback_text_draft(
+        self,
+        path,
+        snapshot: Optional[ProjectDraft],
+        revision,
+        expected_project=None,
+    ) -> bool:
+        """Откатить staged-черновик, если он не изменился после stage.
+
+        Возвращает ``False``, если проект/черновик сменился или
+        пользователь успел изменить черновик после подготовки снимка:
+        более новая правка не должна затираться откатом пачки.
+        """
+        key = self.path_key(path)
+        with self._write_lock:
+            with self._state_lock:
+                project = self.active
+                if project is None:
+                    return False
+                if (
+                    expected_project is not None
+                    and project is not expected_project
+                ):
+                    return False
+                draft = project.drafts.get(key)
+                if draft is None or int(draft.revision) != int(revision):
+                    return False
+                target = self.draft_store.text_target(
+                    project.root_dir,
+                    draft.path,
+                )
+                self._cancel_deferred_delete_locked(target)
+                if snapshot is None:
+                    project.drafts.pop(key, None)
+                    restore_draft = None
+                else:
+                    restore_draft = snapshot
+                    project.drafts[key] = restore_draft
+                self._bump_content_revision()
+                self._clear_overlay_cache()
+            if restore_draft is None:
+                self.draft_store.delete_target(target)
+            else:
+                self._write_draft(project, restore_draft)
+        self._invalidate_preview_cache(path)
+        return True
+
+    @heavy_operation("ProjectService.autosave")
     def autosave(
         self,
         expected_project=None,
@@ -1398,6 +1694,7 @@ class ProjectService:
                     "Проект: не удалось убрать отложенные файлы черновиков"
                 )
 
+    @heavy_operation("ProjectService._autosave_pass")
     def _autosave_pass(
         self,
         expected_project=None,
@@ -1436,131 +1733,116 @@ class ProjectService:
         def stopped():
             return bool(should_stop is not None and should_stop())
 
-        for draft, revision in drafts:
-            if stopped():
-                break
-            text = str(draft.current_text or "")
-            saved_at = time.time()
-            key = self.path_key(draft.path)
-            target = self.draft_store.text_target(
-                project.root_dir,
-                draft.path,
-            )
-            change_ranges = draft.change_ranges
-            if change_ranges is None:
-                change_ranges = changed_line_ranges(
-                    draft.original_text,
-                    text,
-                ) or ()
-            payload = self.draft_store.build_text_payload(
-                draft,
-                saved_text=text,
-                saved_at=saved_at,
-                change_ranges=change_ranges,
-                revision=revision,
-            )
-            with self._write_lock:
-                with self._state_lock:
-                    if not self._autosave_can_write(project, epoch):
-                        return saved
-                    if project.drafts.get(key) is not draft:
-                        continue
-                    if int(draft.revision) != revision:
-                        # Черновик изменился после снимка: не пишем
-                        # устаревший текст.
-                        continue
-                self.draft_store.write_payload(target, payload)
+        # Отметки в памяти откатываются, если проход завершился общей
+        # ошибкой: частично записанная пачка не должна считаться
+        # сохранённой в проекте.
+        undo = []
+
+        def mark_text(draft, key, revision, text, saved_at, change_ranges):
             with self._state_lock:
                 if project.drafts.get(key) is not draft:
                     # Черновик удалён во время записи: не публикуем
                     # событие о восстановленном файле.
-                    continue
-                if int(draft.revision) == revision:
-                    draft.change_ranges = change_ranges
-                if draft.current_text == text:
-                    draft.saved_text = text
-                    draft.saved_at = saved_at
+                    return
+                old = (
+                    draft.saved_text,
+                    draft.saved_at,
+                    draft.change_ranges,
+                )
+                if int(draft.revision) != revision:
+                    # Пока шла запись, пользователь изменил черновик.
+                    # Диск получил старый снимок, но событие о сохранении
+                    # текущей ревизии публиковать нельзя.
+                    return
+                draft.change_ranges = change_ranges
+                if draft.current_text != text:
+                    return
+                draft.saved_text = text
+                draft.saved_at = saved_at
+                if (
+                    draft.saved_text,
+                    draft.saved_at,
+                    draft.change_ranges,
+                ) != old:
+                    undo.append(("text", draft, old))
+                sections, full = self.save_event_scope(
+                    project.id,
+                    "file",
+                    key,
+                    revision,
+                )
                 saved.append(
                     SavedDraft(
                         kind="file",
                         key=key,
                         path=draft.path,
-                        revision=int(draft.revision),
+                        revision=int(revision),
                         size=len(text),
+                        sections=sections,
+                        full=full,
                     )
                 )
 
-        for draft, revision in assets:
-            if stopped():
-                break
-            data = bytes(draft.current_bytes)
-            saved_at = time.time()
-            key = self.path_key(draft.path)
-            with self._write_lock:
-                with self._state_lock:
-                    if not self._autosave_can_write(project, epoch):
-                        return saved
-                    if project.assets.get(key) is not draft:
-                        continue
-                    if int(draft.revision) != revision:
-                        continue
-                self._write_asset_draft(
-                    project,
-                    draft,
-                    saved_bytes=data,
-                    saved_at=saved_at,
-                )
+        def mark_asset(draft, key, revision, data, saved_at):
             with self._state_lock:
                 if project.assets.get(key) is not draft:
-                    continue
-                if draft.current_bytes == data:
-                    draft.saved_bytes = data
-                    draft.saved_at = saved_at
+                    return
+                if int(draft.revision) != revision:
+                    return
+                if draft.current_bytes != data:
+                    return
+                old = (draft.saved_bytes, draft.saved_at)
+                draft.saved_bytes = data
+                draft.saved_at = saved_at
+                if (draft.saved_bytes, draft.saved_at) != old:
+                    undo.append(("asset", draft, old))
                 saved.append(
                     SavedDraft(
                         kind="asset",
                         key=key,
                         path=draft.path,
-                        revision=int(draft.revision),
+                        revision=int(revision),
                         size=len(data),
+                        sections=(),
+                        full=True,
                     )
                 )
 
-        for draft, revision in resolved:
-            if stopped():
-                break
-            text = str(draft.current_text or "")
-            saved_at = time.time()
-            key = self.resolved_key(draft.tab_id, draft.root_path)
-            change_ranges = draft.change_ranges
-            if change_ranges is None:
-                change_ranges = changed_line_ranges(
-                    draft.original_text,
-                    text,
-                ) or ()
-            with self._write_lock:
-                with self._state_lock:
-                    if not self._autosave_can_write(project, epoch):
-                        return saved
-                    if project.resolved_drafts.get(key) is not draft:
-                        continue
-                    if int(draft.revision) != revision:
-                        continue
-                self._write_resolved_draft(
-                    project,
-                    draft,
-                    saved_text=text,
-                    saved_at=saved_at,
-                    change_ranges=change_ranges,
-                )
+        def mark_resolved(
+            draft,
+            key,
+            revision,
+            text,
+            saved_at,
+            change_ranges,
+        ):
             with self._state_lock:
                 if project.resolved_drafts.get(key) is not draft:
-                    continue
-                if int(draft.revision) == revision:
-                    draft.change_ranges = change_ranges
-                if draft.current_text == text:
-                    draft.saved_text = text
-                    draft.saved_at = saved_at
+                    return
+                old = (
+                    draft.saved_text,
+                    draft.saved_at,
+                    draft.change_ranges,
+                )
+                if int(draft.revision) != revision:
+                    return
+                draft.change_ranges = change_ranges
+                if draft.current_text != text:
+                    return
+                draft.saved_text = text
+                draft.saved_at = saved_at
+                if (
+                    draft.saved_text,
+                    draft.saved_at,
+                    draft.change_ranges,
+                ) != old:
+                    undo.append(("resolved", draft, old))
+                sections, full = self.save_event_scope(
+                    project.id,
+                    "resolved",
+                    key,
+                    revision,
+                )
                 saved.append(
                     SavedDraft(
                         kind="resolved",
@@ -1568,8 +1850,135 @@ class ProjectService:
                         path=draft.root_path,
                         revision=int(draft.revision),
                         size=len(text),
+                        sections=sections,
+                        full=full,
                     )
                 )
+
+        try:
+            for draft, revision in drafts:
+                if stopped():
+                    break
+                key = self.path_key(draft.path)
+                with self._state_lock:
+                    if project.drafts.get(key) is not draft:
+                        continue
+                    if int(draft.revision) != revision:
+                        continue
+                    snapshot = copy.copy(draft)
+                text = str(snapshot.current_text or "")
+                saved_at = time.time()
+                change_ranges = snapshot.change_ranges
+                if change_ranges is None:
+                    change_ranges = self._changed_line_ranges(
+                        snapshot.original_text,
+                        text,
+                    ) or ()
+                wrote = self._persist_text_draft(
+                    project,
+                    draft,
+                    revision=revision,
+                    saved_text=text,
+                    saved_at=saved_at,
+                    change_ranges=change_ranges,
+                    update_change_ranges=False,
+                    can_write=lambda: self._autosave_can_write(
+                        project,
+                        epoch,
+                    ),
+                )
+                if not wrote:
+                    if not self._autosave_can_write(project, epoch):
+                        return saved
+                    continue
+                mark_text(
+                    draft,
+                    key,
+                    revision,
+                    text,
+                    saved_at,
+                    change_ranges,
+                )
+
+            for draft, revision in assets:
+                if stopped():
+                    break
+                key = self.path_key(draft.path)
+                with self._write_lock:
+                    with self._state_lock:
+                        if not self._autosave_can_write(project, epoch):
+                            return saved
+                        if project.assets.get(key) is not draft:
+                            continue
+                        if int(draft.revision) != revision:
+                            continue
+                        data = bytes(draft.current_bytes)
+                        saved_at = time.time()
+                    wrote = self._write_asset_draft(
+                        project,
+                        draft,
+                        saved_bytes=data,
+                        saved_at=saved_at,
+                        revision=revision,
+                        can_write=lambda: self._autosave_can_write(
+                            project,
+                            epoch,
+                        ),
+                    )
+                if not wrote:
+                    if not self._autosave_can_write(project, epoch):
+                        return saved
+                    continue
+                mark_asset(draft, key, revision, data, saved_at)
+
+            for draft, revision in resolved:
+                if stopped():
+                    break
+                text = str(draft.current_text or "")
+                saved_at = time.time()
+                key = resolved_key(draft.tab_id, draft.root_path)
+                change_ranges = draft.change_ranges
+                if change_ranges is None:
+                    change_ranges = self._changed_line_ranges(
+                        draft.original_text,
+                        text,
+                    ) or ()
+                wrote = self._write_resolved_draft(
+                    project,
+                    draft,
+                    saved_text=text,
+                    saved_at=saved_at,
+                    change_ranges=change_ranges,
+                    revision=revision,
+                    can_write=lambda: self._autosave_can_write(
+                        project,
+                        epoch,
+                    ),
+                )
+                if not wrote:
+                    if not self._autosave_can_write(project, epoch):
+                        return saved
+                    continue
+                mark_resolved(
+                    draft,
+                    key,
+                    revision,
+                    text,
+                    saved_at,
+                    change_ranges,
+                )
+        except BaseException:
+            with self._state_lock:
+                for kind, draft, old in reversed(undo):
+                    if kind == "asset":
+                        draft.saved_bytes, draft.saved_at = old
+                    else:
+                        (
+                            draft.saved_text,
+                            draft.saved_at,
+                            draft.change_ranges,
+                        ) = old
+            raise
 
         return saved
 
@@ -1679,12 +2088,14 @@ class ProjectService:
         return True
 
     def changed_paths(self) -> List[Path]:
-        """Файлы, изменения которых влияют на резолв."""
+        """Файлы, изменения которых влияют на резолв и кэш."""
         paths = []
         for draft in self.changed_drafts():
             paths.append(Path(draft.path))
         for draft in self.changed_resolved_drafts():
             paths.append(Path(draft.root_path))
+        for draft in self.changed_asset_drafts():
+            paths.append(Path(draft.path))
         return paths
 
     def changed_drafts(self) -> List[ProjectDraft]:
@@ -1757,13 +2168,16 @@ class ProjectService:
             )
             project.assets[key] = draft
             self._bump_content_revision()
+            self._clear_overlay_cache()
         elif draft.current_bytes != payload:
             draft.current_bytes = payload
+            draft.current_sha1_cached = hashlib.sha1(payload).hexdigest()
             draft.revision += 1
             draft.updated_at = time.time()
             if is_new is not None:
                 draft.is_new = bool(is_new)
             self._bump_content_revision()
+            self._clear_overlay_cache()
             self._invalidate_preview_cache(path)
 
         return draft
@@ -1773,28 +2187,45 @@ class ProjectService:
         path,
         data: Optional[bytes] = None,
     ) -> ProjectAssetDraft:
-        project = self._require_active()
-        with self._state_lock:
-            draft = project.assets.get(self.path_key(path))
-        if draft is None:
-            if data is None:
-                raise ProjectError("Двоичный черновик не найден: %s" % path)
-            draft = self.update_asset_draft(path, data)
-        elif data is not None:
-            draft = self.update_asset_draft(path, data)
+        """Обновить и записать двоичный черновик одним вызовом.
 
-        saved = bytes(draft.current_bytes)
-        saved_at = time.time()
-        self._write_asset_draft(
+        Если передан ``data``, черновик обновляется в памяти и сразу
+        пишется в каталог проекта. Запись идёт по снимку ревизии: более
+        новая правка, пришедшая во время сериализации, не затирается
+        устаревшим снимком.
+        """
+        project = self._require_active()
+        key = self.path_key(path)
+        with self._state_lock:
+            existing = project.assets.get(key)
+            if data is None:
+                if existing is None:
+                    raise ProjectError(
+                        "Двоичный черновик не найден: %s" % path
+                    )
+                draft = existing
+            else:
+                draft = self._update_asset_draft_locked(path, data)
+            saved_at = time.time()
+            revision = int(draft.revision)
+            snapshot = copy.copy(draft)
+            current_bytes = bytes(snapshot.current_bytes)
+        wrote = self._write_asset_draft(
             project,
             draft,
-            saved_bytes=saved,
+            saved_bytes=current_bytes,
             saved_at=saved_at,
+            revision=revision,
         )
-        with self._state_lock:
-            if draft.current_bytes == saved:
-                draft.saved_bytes = saved
-                draft.saved_at = saved_at
+        if wrote:
+            with self._state_lock:
+                if (
+                    self.active is project
+                    and project.assets.get(key) is draft
+                    and int(draft.revision) == revision
+                ):
+                    draft.saved_bytes = current_bytes
+                    draft.saved_at = saved_at
         return draft
 
     def get_asset_draft(self, path) -> Optional[ProjectAssetDraft]:
@@ -1818,6 +2249,7 @@ class ProjectService:
             if draft is None:
                 return None
             self._bump_content_revision()
+            self._clear_overlay_cache()
             self.invalidate_autosave()
             return self.draft_store.asset_target(project.root_dir, path)
 
@@ -1847,10 +2279,6 @@ class ProjectService:
             ]
 
     # -------------------------------------------------- resolved-черновики
-    @staticmethod
-    def resolved_key(tab_id, root_path) -> str:
-        return resolved_key(tab_id, root_path)
-
     def update_resolved_draft(
         self,
         tab_id,
@@ -1862,7 +2290,11 @@ class ProjectService:
         sources_edit=None,
     ) -> ProjectResolvedDraft:
         project = self._require_active()
-        key = self.resolved_key(tab_id, root_path)
+        key = resolved_key(tab_id, root_path)
+        if not key:
+            raise ProjectError(
+                "Не задан идентификатор resolved-черновика"
+            )
         original_text = str(original_text or "")
         raw_current = str(current_text or "")
         current_text = collapse_duplicated_text(
@@ -1903,61 +2335,23 @@ class ProjectService:
             else:
                 content_changed = draft.current_text != current_text
                 if line_sources is not None:
-                    normalized_sources = tuple(line_sources)
-                    if normalized_sources is not draft.line_sources:
-                        # Не сравниваем миллион источников в UI-потоке:
-                        # новая последовательность считается изменением.
-                        # Одиночную вставку/удаление можно применить к
-                        # уже сжатой карте без полной пересборки.
-                        payload = None
-                        if sources_edit is not None:
-                            cached = getattr(
-                                draft,
-                                "_line_sources_payload",
-                                None,
-                            )
-                            if cached is not None:
-                                payload = update_line_sources_payload(
-                                    cached,
-                                    draft.line_sources,
-                                    normalized_sources,
-                                    sources_edit[0],
-                                    sources_edit[1],
-                                )
-                        if payload is not None:
-                            setattr(
-                                draft,
-                                "_line_sources_payload",
-                                payload,
-                            )
-                            setattr(
-                                draft,
-                                "_line_sources_ref",
-                                normalized_sources,
-                            )
-                        else:
-                            # Неизвестное изменение: карта будет
-                            # пересобрана при автосохранении.
-                            try:
-                                delattr(
-                                    draft,
-                                    "_line_sources_payload",
-                                )
-                            except AttributeError:
-                                pass
-                            try:
-                                delattr(draft, "_line_sources_ref")
-                            except AttributeError:
-                                pass
+                    # Не сравниваем миллион источников в UI-потоке:
+                    # новая последовательность считается изменением.
+                    # Одиночную вставку/удаление можно применить к
+                    # уже сжатой карте без полной пересборки.
+                    if self.draft_store.update_line_sources(
+                        draft,
+                        line_sources,
+                        sources_edit,
+                    ):
                         content_changed = True
-                        draft.line_sources = normalized_sources
+                draft.current_text = current_text
+                draft.title = str(title or draft.title)
                 if content_changed:
                     draft.change_ranges = None
                     self._bump_content_revision()
-                draft.current_text = current_text
-                draft.title = str(title or draft.title)
-                draft.revision += 1
-                draft.updated_at = time.time()
+                    draft.revision += 1
+                    draft.updated_at = time.time()
 
         self._invalidate_preview_cache(Path(root_path))
         return draft
@@ -1975,9 +2369,9 @@ class ProjectService:
         ``defer_change_map=True`` и считает diff в фоне.
         """
         project = self._require_active()
-        key = self.resolved_key(tab_id, "")
+        key = resolved_key(tab_id)
         with self._state_lock:
-            draft = project.resolved_drafts.get(key)
+            draft = project.resolved_drafts.get(key) if key else None
             if draft is None:
                 raise ProjectError(
                     "Resolved-черновик не найден: %s" % tab_id
@@ -1991,21 +2385,23 @@ class ProjectService:
                 if content_changed:
                     draft.change_ranges = None
                     self._bump_content_revision()
-                draft.current_text = next_text
-                draft.revision += 1
+                    draft.revision += 1
+                    draft.updated_at = time.time()
+                    draft.current_text = next_text
             saved_text = draft.current_text
         saved_at = time.time()
-        self._write_resolved_draft(
+        written = self._write_resolved_draft(
             project,
             draft,
             saved_text=saved_text,
             saved_at=saved_at,
             defer_change_map=defer_change_map,
         )
-        with self._state_lock:
-            if draft.current_text == saved_text:
-                draft.saved_text = saved_text
-                draft.saved_at = saved_at
+        if written:
+            with self._state_lock:
+                if draft.current_text == saved_text:
+                    draft.saved_text = saved_text
+                    draft.saved_at = saved_at
         return draft
 
     def get_resolved_text(self, tab_id) -> Optional[str]:
@@ -2013,20 +2409,19 @@ class ProjectService:
         return draft.current_text if draft is not None else None
 
     def get_resolved_draft(self, tab_id) -> Optional[ProjectResolvedDraft]:
+        key = resolved_key(tab_id)
+        if not key:
+            return None
         with self._state_lock:
             if self.active is None:
                 return None
-            key = str(tab_id)
-            draft = self.active.resolved_drafts.get(key)
-            if draft is None:
-                draft = self.active.resolved_drafts.get(
-                    self.resolved_key(tab_id, "")
-                )
-            return draft
+            return self.active.resolved_drafts.get(key)
 
     def remove_resolved_draft(self, tab_id) -> bool:
         project = self._require_active()
-        key = str(tab_id)
+        key = resolved_key(tab_id)
+        if not key:
+            return False
 
         def mutate():
             if self.active is not project:
@@ -2095,14 +2490,14 @@ class ProjectService:
         )
         dirty_resolved = self.dirty_resolved_drafts()
         dirty_resolved_keys = {
-            self.resolved_key(draft.tab_id, draft.root_path)
+            resolved_key(draft.tab_id, draft.root_path)
             for draft in dirty_resolved
         }
         # Правка resolved-документа применяется в фоне: до фиксации в
         # черновике она уже является несохранённым изменением. Тот же
         # документ не считаем дважды, если он уже dirty.
         pending_keys = {
-            str(tab_id or "").strip()
+            resolved_key(tab_id)
             for tab_id in (pending_resolved or ())
         }
         pending_keys.discard("")
@@ -2137,6 +2532,7 @@ class ProjectService:
             self.asset_registry,
             self.file_readers,
             process_executor=self._process_executor,
+            cache_service=self._cache_service,
         )
 
     def invalidate_preview_cache(self):
@@ -2146,6 +2542,33 @@ class ProjectService:
     def _invalidate_preview_cache(self, path=None):
         self.preview_builder.invalidate(path)
 
+    @heavy_operation("ProjectService._capture_preview_snapshot")
+    def _capture_preview_snapshot(
+        self,
+        expected_project=None,
+        *,
+        missing_ok=False,
+    ):
+        """Единственная точка снятия снимка для preview и commit."""
+        from app.patching.preview import PreviewSnapshot
+
+        project, state = self.session.snapshot()
+        if project is None or state is None:
+            if missing_ok or expected_project is not None:
+                return None
+            raise ProjectError("Проект не создан")
+        if expected_project is not None and project is not expected_project:
+            return None
+        with self._state_lock:
+            return PreviewSnapshot.capture(
+                project,
+                save_mode=state.save_mode,
+                xml_patch_mode=state.xml_patch_mode,
+                module_settings=state.module_settings,
+                content_revision=self.content_revision,
+            )
+
+    @heavy_operation("ProjectService.build_preview")
     def build_preview(
         self,
         patch_services,
@@ -2159,23 +2582,11 @@ class ProjectService:
         композиционный объект. ``expected_project`` — проект, для которого
         запущен фон: если активный проект сменился, возвращается ``None``.
         """
-        from app.patching.preview import PreviewSnapshot
-
-        project, state = self.session.snapshot()
-        if project is None or state is None:
+        snapshot = self._capture_preview_snapshot(expected_project)
+        if snapshot is None:
             if expected_project is not None:
                 return None
             raise ProjectError("Проект не создан")
-        if expected_project is not None and project is not expected_project:
-            return None
-        with self._state_lock:
-            snapshot = PreviewSnapshot.capture(
-                project,
-                save_mode=state.save_mode,
-                xml_patch_mode=state.xml_patch_mode,
-                module_settings=state.module_settings,
-                content_revision=self.content_revision,
-            )
         # Предпросмотр собирается в фоновой задаче: здесь можно
         # досчитать карты для ещё не сохранённых правок, не блокируя UI.
         for draft in snapshot.drafts:
@@ -2191,6 +2602,7 @@ class ProjectService:
             log=log,
         )
 
+    @heavy_operation("ProjectService.preview_revision_token")
     def preview_revision_token(self, snapshot_id="") -> str:
         """Токен текущего состояния проекта для проверки предпросмотра.
 
@@ -2198,39 +2610,203 @@ class ProjectService:
         поэтому совпадает с ``ProjectPatchPreview.revision_token``, пока
         проект и снимок VFS не изменились.
         """
-        from app.patching.preview import PreviewSnapshot
-
-        project, state = self.session.snapshot()
-        if project is None or state is None:
+        snapshot = self._capture_preview_snapshot(missing_ok=True)
+        if snapshot is None:
             return ""
-        with self._state_lock:
-            snapshot = PreviewSnapshot.capture(
-                project,
-                save_mode=state.save_mode,
-                xml_patch_mode=state.xml_patch_mode,
-                module_settings=state.module_settings,
-                content_revision=self.content_revision,
-            )
         return snapshot.revision_token(snapshot_id)
 
     def _require_active(self) -> Project:
         return self.session.require_active()
 
-    def _write_draft(self, project: Project, draft: ProjectDraft) -> None:
-        revision = int(draft.revision)
-        change_ranges = self._draft_change_ranges(draft)
-        target = self.draft_store.text_target(project.root_dir, draft.path)
-        payload = self.draft_store.build_text_payload(
-            draft,
-            saved_text=draft.saved_text,
-            saved_at=draft.saved_at,
-            change_ranges=change_ranges,
-            revision=revision,
-        )
-        self.draft_store.write_payload(target, payload)
+    def _project_current_locked(
+        self,
+        project: Project,
+        allow_inactive: bool = False,
+    ) -> bool:
+        if self.active is project:
+            return True
+        return bool(allow_inactive and self.active is None)
+
+    def _prepare_text_draft_write(
+        self,
+        project: Project,
+        draft: ProjectDraft,
+        *,
+        revision=None,
+        saved_text=None,
+        saved_at=None,
+        change_ranges=None,
+        defer_change_map=False,
+        mark_saved=False,
+        prepared=None,
+        allow_inactive=False,
+        can_write=None,
+    ):
+        """Подготовить снимок и payload текстового черновика без I/O."""
         with self._state_lock:
-            if int(draft.revision) == revision:
-                draft.change_ranges = change_ranges
+            if not self._project_current_locked(project, allow_inactive):
+                return None
+            key = self.path_key(draft.path)
+            if project.drafts.get(key) is not draft:
+                return None
+            expected_revision = int(
+                draft.revision if revision is None else revision
+            )
+            if int(draft.revision) != expected_revision:
+                return None
+            if can_write is not None and not can_write():
+                return None
+            snapshot = copy.copy(draft)
+            if saved_at is None:
+                effective_saved_at = (
+                    time.time() if mark_saved else snapshot.saved_at
+                )
+            else:
+                effective_saved_at = float(saved_at)
+            if saved_text is None:
+                effective_saved = (
+                    snapshot.current_text
+                    if mark_saved
+                    else snapshot.saved_text
+                )
+            else:
+                effective_saved = str(saved_text)
+            effective_ranges = (
+                change_ranges
+                if change_ranges is not None
+                else snapshot.change_ranges
+            )
+            target = self.draft_store.text_target(
+                project.root_dir,
+                snapshot.path,
+            )
+            if prepared is not None:
+                prepared_target, _prepared_payload = prepared
+                if self.path_key(prepared_target) != self.path_key(target):
+                    return None
+
+        if effective_ranges is None and not defer_change_map:
+            effective_ranges = self._draft_change_ranges(snapshot)
+        self._record_save_scope(
+            project,
+            "file",
+            self.path_key(snapshot.path),
+            expected_revision,
+            snapshot.saved_text,
+            snapshot.current_text,
+            getattr(snapshot.path, "suffix", ""),
+        )
+        if prepared is not None:
+            payload = self.draft_store.apply_change_map(
+                prepared[1],
+                effective_ranges,
+                expected_revision,
+            )
+        else:
+            payload = self.draft_store.build_text_payload(
+                snapshot,
+                saved_text=effective_saved,
+                saved_at=effective_saved_at,
+                change_ranges=effective_ranges,
+                revision=expected_revision,
+            )
+        return (
+            snapshot,
+            target,
+            payload,
+            expected_revision,
+            effective_saved_at,
+            effective_ranges,
+        )
+
+    def _persist_text_draft(
+        self,
+        project: Project,
+        draft: ProjectDraft,
+        *,
+        revision=None,
+        saved_text=None,
+        saved_at=None,
+        change_ranges=None,
+        defer_change_map=False,
+        mark_saved=False,
+        update_change_ranges=True,
+        prepared=None,
+        allow_inactive=False,
+        can_write=None,
+    ) -> bool:
+        """Единственный путь записи текстового черновика на диск."""
+        plan = self._prepare_text_draft_write(
+            project,
+            draft,
+            revision=revision,
+            saved_text=saved_text,
+            saved_at=saved_at,
+            change_ranges=change_ranges,
+            defer_change_map=defer_change_map,
+            mark_saved=mark_saved,
+            prepared=prepared,
+            allow_inactive=allow_inactive,
+            can_write=can_write,
+        )
+        if plan is None:
+            return False
+        (
+            snapshot,
+            target,
+            payload,
+            expected_revision,
+            effective_saved_at,
+            effective_ranges,
+        ) = plan
+        key = self.path_key(snapshot.path)
+        with self._write_lock:
+            with self._state_lock:
+                if not self._project_current_locked(
+                    project,
+                    allow_inactive,
+                ):
+                    return False
+                if project.drafts.get(key) is not draft:
+                    return False
+                if int(draft.revision) != expected_revision:
+                    # Пока готовился снимок, черновик изменился:
+                    # устаревший текст записывать нельзя.
+                    return False
+                if can_write is not None and not can_write():
+                    return False
+                if prepared is not None:
+                    expected_target = self.draft_store.text_target(
+                        project.root_dir,
+                        draft.path,
+                    )
+                    if self.path_key(expected_target) != self.path_key(
+                        target
+                    ):
+                        return False
+            self.draft_store.write_payload(target, payload)
+            with self._state_lock:
+                if (
+                    self._project_current_locked(project, allow_inactive)
+                    and project.drafts.get(key) is draft
+                    and int(draft.revision) == expected_revision
+                ):
+                    if update_change_ranges:
+                        draft.change_ranges = effective_ranges
+                    if (
+                        mark_saved
+                        and draft.current_text == snapshot.current_text
+                    ):
+                        draft.saved_text = snapshot.current_text
+                        draft.saved_at = effective_saved_at
+        return True
+
+    def _write_draft(self, project: Project, draft: ProjectDraft) -> None:
+        self._persist_text_draft(
+            project,
+            draft,
+            allow_inactive=True,
+        )
 
     def _write_asset_draft(
         self,
@@ -2238,17 +2814,56 @@ class ProjectService:
         draft: ProjectAssetDraft,
         saved_bytes=None,
         saved_at=None,
-    ) -> None:
-        target = self.draft_store.asset_target(
-            project.root_dir,
-            draft.path,
-        )
+        *,
+        revision=None,
+        allow_inactive=False,
+        can_write=None,
+    ) -> bool:
+        with self._state_lock:
+            if not self._project_current_locked(project, allow_inactive):
+                return False
+            key = self.path_key(draft.path)
+            if project.assets.get(key) is not draft:
+                return False
+            expected_revision = int(
+                draft.revision if revision is None else revision
+            )
+            if int(draft.revision) != expected_revision:
+                return False
+            if can_write is not None and not can_write():
+                return False
+            snapshot = copy.copy(draft)
+            effective_saved_at = (
+                snapshot.saved_at
+                if saved_at is None
+                else float(saved_at)
+            )
+            target = self.draft_store.asset_target(
+                project.root_dir,
+                snapshot.path,
+            )
         payload = self.draft_store.build_asset_payload(
-            draft,
+            snapshot,
             saved_bytes=saved_bytes,
-            saved_at=saved_at,
+            saved_at=effective_saved_at,
         )
-        self.draft_store.write_payload(target, payload)
+        with self._write_lock:
+            with self._state_lock:
+                if not self._project_current_locked(
+                    project,
+                    allow_inactive,
+                ):
+                    return False
+                if project.assets.get(key) is not draft:
+                    return False
+                if int(draft.revision) != expected_revision:
+                    # Пока готовился снимок, черновик изменился:
+                    # устаревший снимок писать нельзя.
+                    return False
+                if can_write is not None and not can_write():
+                    return False
+            self.draft_store.write_payload(target, payload)
+        return True
 
     def _write_resolved_draft(
         self,
@@ -2258,8 +2873,25 @@ class ProjectService:
         saved_at=None,
         change_ranges=None,
         defer_change_map=False,
-    ) -> None:
+        *,
+        revision=None,
+        allow_inactive=False,
+        can_write=None,
+    ) -> bool:
+        """Единственный путь записи resolved-черновика на диск."""
         with self._state_lock:
+            if not self._project_current_locked(project, allow_inactive):
+                return False
+            key = resolved_key(draft.tab_id, draft.root_path)
+            if project.resolved_drafts.get(key) is not draft:
+                return False
+            expected_revision = int(
+                draft.revision if revision is None else revision
+            )
+            if int(draft.revision) != expected_revision:
+                return False
+            if can_write is not None and not can_write():
+                return False
             # Не даём записать уже испорченный «двойной» текст.
             compact = collapse_duplicated_text(
                 draft.current_text,
@@ -2274,74 +2906,77 @@ class ProjectService:
                 self._bump_content_revision()
                 self._clear_overlay_cache()
             saved = compact if saved_text is None else str(saved_text)
-            revision = int(draft.revision)
-            if change_ranges is None and not defer_change_map:
-                change_ranges = self._draft_change_ranges(draft)
-
-            key = self.resolved_key(draft.tab_id, draft.root_path)
+            effective_saved_at = (
+                draft.saved_at if saved_at is None else float(saved_at)
+            )
             target = self.draft_store.resolved_target(
                 project.root_dir,
                 draft,
                 existing=self._resolved_draft_files.get(key),
             )
-            sources_ref = draft.line_sources
-            cached_sources = getattr(
-                draft,
-                "_line_sources_payload",
-                None,
-            )
-            cached_ref = getattr(draft, "_line_sources_ref", None)
-            line_sources_payload = (
-                cached_sources
-                if cached_sources is not None
-                and cached_ref is sources_ref
-                else None
-            )
             # Снимок для сериализации: тяжёлое сжатие 40 МБ не должно
             # держать state-lock, за которым ждёт UI.
             snapshot = copy.copy(draft)
-
+            effective_ranges = change_ranges
+            if effective_ranges is None and not defer_change_map:
+                effective_ranges = snapshot.change_ranges
+        if effective_ranges is None and not defer_change_map:
+            effective_ranges = self._draft_change_ranges(snapshot)
+        self._record_save_scope(
+            project,
+            "resolved",
+            key,
+            expected_revision,
+            snapshot.saved_text,
+            snapshot.current_text,
+            getattr(snapshot.root_path, "suffix", ""),
+        )
         payload = self.draft_store.build_resolved_payload(
             snapshot,
             saved_text=saved,
-            saved_at=saved_at,
-            change_ranges=change_ranges,
-            revision=revision,
-            line_sources_payload=line_sources_payload,
+            saved_at=effective_saved_at,
+            change_ranges=effective_ranges,
+            revision=expected_revision,
         )
-
-        with self._state_lock:
-            if (
-                self.active is not project
-                or project.resolved_drafts.get(key) is not draft
-                or int(draft.revision) != revision
-            ):
-                # Пока шла сериализация, черновик или проект изменился:
-                # запись устаревшего снимка запрещена.
-                return
-            if line_sources_payload is None:
-                setattr(
+        with self._write_lock:
+            with self._state_lock:
+                if not self._project_current_locked(
+                    project,
+                    allow_inactive,
+                ):
+                    return False
+                if project.resolved_drafts.get(key) is not draft:
+                    return False
+                if int(draft.revision) != expected_revision:
+                    # Пока шла сериализация, черновик или проект изменился:
+                    # запись устаревшего снимка запрещена.
+                    return False
+                if can_write is not None and not can_write():
+                    return False
+                expected_target = self.draft_store.resolved_target(
+                    project.root_dir,
                     draft,
-                    "_line_sources_payload",
-                    payload.get("line_sources"),
+                    existing=self._resolved_draft_files.get(key),
                 )
-                setattr(draft, "_line_sources_ref", sources_ref)
-            packed_original = getattr(snapshot, "_packed_original", None)
-            if packed_original is not None:
-                setattr(draft, "_packed_original", packed_original)
-                setattr(
-                    draft,
-                    "_packed_original_ref",
-                    getattr(snapshot, "_packed_original_ref", None),
-                )
-            draft.change_ranges = change_ranges
-            self._resolved_draft_files[key] = target
-
-        self.draft_store.write_payload(target, payload)
+                if self.path_key(expected_target) != self.path_key(target):
+                    return False
+            self.draft_store.write_payload(target, payload)
+            with self._state_lock:
+                if (
+                    self._project_current_locked(project, allow_inactive)
+                    and project.resolved_drafts.get(key) is draft
+                    and int(draft.revision) == expected_revision
+                ):
+                    self.draft_store.adopt_resolved_cache(
+                        draft,
+                        snapshot,
+                    )
+                    draft.change_ranges = effective_ranges
+                    self._resolved_draft_files[key] = target
+        return True
 
     def _make_project_id(self, name: str) -> str:
-        slug = re.sub(r"[^\w.-]+", "_", name.strip().lower(), flags=re.UNICODE)
-        slug = slug.strip("._-") or "project"
+        slug = safe_filename_component(name, "project")
         base = "%s_%s" % (slug, time.strftime("%Y%m%d_%H%M%S"))
         candidate = base
         index = 2

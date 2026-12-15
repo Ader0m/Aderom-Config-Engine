@@ -136,11 +136,11 @@ class FakeXmlResolver:
     def cache_key(self, path, config_dir, dxml=True, overlay=None):
         return "xml:" + str(path)
 
-    def has_resolved_by_key(self, key):
+    def has_resolved_by_key(self, key, snapshot_id=""):
         return key in self.cached
 
     def resolve_output(self, path, config_dir, log=None, key=None,
-                       overlay=None):
+                       overlay=None, snapshot_id=""):
         self.calls.append(str(path))
         key = key or self.cache_key(
             path,
@@ -150,7 +150,7 @@ class FakeXmlResolver:
         self.cached.add(key)
         return ("xml-text:%s" % Path(path).name, ())
 
-    def store_output_by_key(self, key, value):
+    def store_output_by_key(self, key, value, snapshot_id=""):
         self.cached.add(key)
 
 
@@ -188,6 +188,22 @@ class OverlayRecordingResolver(FakeResolver):
 
 
 class PrebuildServiceTest(unittest.TestCase):
+    def test_wait_logs_state_and_elapsed_time(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d)
+            path = cfg / "system.ltx"
+            path.write_text("[system]\n", encoding="utf-8")
+
+            service = PrebuildService(FakeResolver(cached=[]), workers=1)
+            service.start(FakeForest([path]), cfg)
+            logs = []
+            service.wait(log=logs.append)
+
+            text = "\n".join(logs)
+            self.assertIn("Ожидание фоновой сборки", text)
+            self.assertIn("Фоновая сборка завершена за", text)
+            self.assertIn("state=done", text)
+
     def test_resolved_overlay_is_used_for_key_and_value(self):
         with tempfile.TemporaryDirectory() as d:
             cfg = Path(d)

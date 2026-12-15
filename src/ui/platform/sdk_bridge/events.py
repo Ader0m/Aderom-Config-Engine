@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from sdk.contracts.events import PLATFORM_OWNER, namespace_of
 
-from .common import _SDK_API_MARKER, log
+from .common import _SDK_API_MARKER
 
 
 class EventApiAdapter:
@@ -57,10 +57,9 @@ class EventApiAdapter:
             and self._owner != PLATFORM_OWNER
             and prefix not in ("", "app", "ui", self._owner)
         ):
-            log.warning(
-                "Модуль %s публикует событие чужого namespace: %s",
-                self._owner,
-                name,
+            raise ValueError(
+                "Модуль %s не может публиковать событие чужого namespace: %s"
+                % (self._owner, name)
             )
         return self._bus.publish(name, payload)
 

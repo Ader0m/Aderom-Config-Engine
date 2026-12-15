@@ -9,7 +9,6 @@ from unittest import mock
 
 from tests.support import SRC  # noqa: F401
 
-import app.projects.repository as repository_module
 from app.projects import PROJECT_SCHEMA_VERSION, ProjectError, ProjectService
 
 
@@ -140,9 +139,8 @@ class ProjectMigrationTest(unittest.TestCase):
         )
         legacy_bytes = meta_path.read_bytes()
 
-        with mock.patch.object(
-            repository_module,
-            "write_json_atomic",
+        with mock.patch(
+            "app.projects.repository.write_json_atomic",
             side_effect=OSError("disk full"),
         ):
             with self.assertRaises(ProjectError) as ctx:

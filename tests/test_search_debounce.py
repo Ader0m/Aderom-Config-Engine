@@ -7,7 +7,7 @@ from tests.support import SRC  # noqa: F401
 
 from tests.qt_support import qapp
 from ui.debounce import Debounce
-from ui.editor import EditorFindBar, ResolvedFindBar
+from ui.editor import CodeEditor, EditorFindBar, ResolvedView
 from ui.search_bar import SearchBar
 
 _app = qapp()
@@ -116,18 +116,19 @@ class EditorFindBarDebounceTest(unittest.TestCase):
         self.assertFalse(bar._debounce.is_active())
         bar.deleteLater()
 
+    def test_both_editors_use_one_find_bar(self):
+        editor = CodeEditor()
+        view = ResolvedView()
+        self.addCleanup(editor.deleteLater)
+        self.addCleanup(view.deleteLater)
 
-class ResolvedFindBarDebounceTest(unittest.TestCase):
-    def test_typing_waits_for_debounce(self):
-        scintilla = _FakeScintilla()
-        bar = ResolvedFindBar(scintilla)
+        self.assertIsInstance(editor.find_bar, EditorFindBar)
+        self.assertIsInstance(view.find_bar, EditorFindBar)
 
-        bar.entry.setText("abc")
-        self.assertEqual(scintilla.calls, [])
-
-        bar._debounce.flush()
-        self.assertEqual(len(scintilla.calls), 1)
-        bar.deleteLater()
+        view.find_bar.entry.setText("abc")
+        self.assertEqual(view.find_bar.entry.text(), "abc")
+        self.assertTrue(view.find_bar._debounce.is_active())
+        view.find_bar._debounce.cancel()
 
 
 if __name__ == "__main__":

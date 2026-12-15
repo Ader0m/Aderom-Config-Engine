@@ -21,9 +21,12 @@
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+
+from runtime_guard import heavy_operation
 
 from core.tools.fs import read_text_safe, strip_comments
 
@@ -258,19 +261,27 @@ class LtxDocument:
         return found
 
     def section_bounds(self, name) -> Optional[Tuple[int, int]]:
-        """Границы секции ``(start, end)``; ``end`` — исключающая."""
+        """Границы последнего объявления секции ``(start, end)``.
+
+        Эффективное объявление секции — последнее в файле (как в
+        каталоге предметов и карточке): более ранние блоки могут быть
+        перекрыты DLTX-объявлением или повторной секцией.
+        """
         wanted = str(name or "").strip().lower()
         if not wanted:
             return None
         total = self.text.count("\n") + 1
-        for index, (header, line) in enumerate(self.headers):
-            if header != wanted:
-                continue
-            end = total + 1
-            if index + 1 < len(self.headers):
-                end = self.headers[index + 1][1]
-            return line, end
-        return None
+        index = None
+        for position, (header, _line) in enumerate(self.headers):
+            if header == wanted:
+                index = position
+        if index is None:
+            return None
+        start = self.headers[index][1]
+        end = total + 1
+        if index + 1 < len(self.headers):
+            end = self.headers[index + 1][1]
+        return start, end
 
     def line_offsets(self) -> Tuple[int, ...]:
         """Смещения начала каждой строки в ``text`` (0-based)."""
@@ -286,7 +297,7 @@ class LtxDocument:
         return self._line_offsets_cache
 
     def section_block(self, name) -> Optional[Tuple[str, int]]:
-        """Текст блока секции и смещение её первой строки (0-based)."""
+        """Текст блока последнего объявления секции и смещение (0-based)."""
         bounds = self.section_bounds(name)
         if bounds is None:
             return None
@@ -408,11 +419,6 @@ def parse_key_line(line: str):
     Возвращает ``(operation, key, raw_value, has_value)`` или ``None``.
     Нужна каталогам и подсказкам, чтобы не дублировать правила DLTX.
     """
-    return _parse_key_line(line)
-
-
-def parse_key_line(line: str):
-    """Публичная обёртка разбора строки ключа."""
     return _parse_key_line(line)
 
 
@@ -567,6 +573,7 @@ def parse_ltx_document(text: str, source_path=None) -> LtxDocument:
     )
 
 
+@heavy_operation("parse_ltx_file")
 def parse_ltx_file(path) -> LtxDocument:
     """Прочитать и разобрать LTX-файл."""
     path = Path(path)
@@ -586,7 +593,248 @@ def declared_sections(text) -> Tuple[str, ...]:
     return tuple(result)
 
 
-def edit_section_text(
+def _normalize_ltx_text(text) -> str:
+    return str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def fit_sources(sources, count):
+    """Дополнить/обрезать карту источников до числа строк."""
+    values = tuple(sources or ())
+    if len(values) == count:
+        return values
+    result = list(values)
+    if len(result) < count:
+        result.extend([None] * (count - len(result)))
+    else:
+        del result[count:]
+    return tuple(result)
+
+
+@heavy_operation("apply_line_edit")
+def apply_line_edit(
+    text,
+    line_sources,
+    action,
+    line_number,
+    new_line="",
+):
+    """Чистая правка одной строки LTX-текста.
+
+    Возвращает ``(new_text, new_sources)``. При некорректной строке
+    бросает :class:`ValueError`; исходное состояние не меняется.
+    Единственная реализация построчной правки для ядра, app и UI.
+    """
+    normalized = _normalize_ltx_text(text)
+    lines = normalized.split("\n")
+    fitted_sources = fit_sources(line_sources, len(lines))
+    sources = list(fitted_sources)
+
+    try:
+        line_number = int(line_number)
+    except (TypeError, ValueError):
+        raise ValueError("Некорректный номер строки: %r" % (line_number,))
+
+    body = str(new_line or "").rstrip("\r\n")
+    if "\n" in body or "\r" in body:
+        raise ValueError("Правка строки не должна содержать переводы строк")
+
+    action = str(action or "").lower()
+    if action == "replace":
+        index = line_number - 1
+        if index < 0 or index >= len(lines):
+            raise ValueError("Строка %s не найдена" % line_number)
+        lines[index] = body
+        # Замена значения не меняет карту источников: возвращаем тот же
+        # tuple, чтобы автосохранение не пересобирало миллион записей.
+        return "\n".join(lines), fitted_sources
+    if action == "delete":
+        index = line_number - 1
+        if index < 0 or index >= len(lines):
+            raise ValueError("Строка %s не найдена" % line_number)
+        del lines[index]
+        del sources[index]
+    elif action == "insert":
+        if line_number < 0 or line_number > len(lines):
+            raise ValueError("Строка %s не найдена" % line_number)
+        lines.insert(line_number, body)
+        sources.insert(line_number, None)
+    else:
+        raise ValueError("Неизвестное действие правки: %r" % (action,))
+    return "\n".join(lines), tuple(sources)
+
+
+@dataclass(frozen=True)
+class LtxEditResult:
+    """Результат точечной правки LTX-документа."""
+
+    action: str
+    line_number: int
+    body: str
+    new_text: str
+    new_sources: tuple
+    parsed: Optional[LtxDocument]
+    section: str
+
+
+def _section_insert_line(document: LtxDocument, section: str) -> int:
+    """Номер строки, после которой добавляется новое поле секции."""
+    block = document.section_block(section)
+    if block is None:
+        raise ValueError("Секция [%s] не найдена" % section)
+    block_text, offset = block
+    line_number = offset + 1
+    for index, line in enumerate(block_text.split("\n"), 1):
+        if line.strip():
+            line_number = offset + index
+    return line_number
+
+
+def _parsed_for_edit(text, parsed):
+    if parsed is not None and parsed.text == text:
+        return parsed
+    return parse_ltx_document(text)
+
+
+@heavy_operation("prepare_line_edit")
+def prepare_line_edit(
+    text,
+    line_sources,
+    action,
+    line_number,
+    new_line="",
+    parsed=None,
+    section="",
+) -> LtxEditResult:
+    """Подготовить правку строки без полного разбора нового текста."""
+    normalized = _normalize_ltx_text(text)
+    action = str(action or "").lower()
+    try:
+        line_number = int(line_number)
+    except (TypeError, ValueError):
+        raise ValueError("Некорректный номер строки: %r" % (line_number,))
+    body = str(new_line or "").rstrip("\r\n")
+    new_text, new_sources = apply_line_edit(
+        normalized,
+        line_sources,
+        action,
+        line_number,
+        body,
+    )
+    section = str(section or "").strip()
+    if not section:
+        base = _parsed_for_edit(normalized, parsed)
+        probe = max(1, line_number) if action == "insert" else line_number
+        section = base.section_at_line(probe) or ""
+    return LtxEditResult(
+        action=action,
+        line_number=line_number,
+        body=body,
+        new_text=new_text,
+        new_sources=new_sources,
+        parsed=None,
+        section=section,
+    )
+
+
+@heavy_operation("edit_ltx_field")
+def edit_ltx_field(
+    text,
+    line_sources,
+    section,
+    key,
+    value="",
+    *,
+    action="set",
+    old_key=None,
+    after_key=None,
+    raw_line=None,
+    parsed=None,
+) -> LtxEditResult:
+    """Единый движок правки поля/строки секции LTX.
+
+    ``action``: ``set`` (заменить существующее поле или добавить в конец
+    секции), ``insert`` (добавить строку после поля/в конец секции),
+    ``delete`` (удалить поле). ``raw_line`` позволяет задать готовую
+    строку вместо форматирования ``key = value``.
+    """
+    normalized = _normalize_ltx_text(text)
+    section = str(section or "").strip()
+    if not section:
+        raise ValueError("Не задана секция")
+    base = _parsed_for_edit(normalized, parsed)
+    if base.section_bounds(section) is None:
+        raise ValueError("Секция [%s] не найдена" % section)
+
+    action = str(action or "set").lower()
+    key_text = str(key or "")
+    searched_key = old_key if old_key is not None else key_text
+    if raw_line is not None:
+        body = str(raw_line).rstrip("\r\n")
+    else:
+        body = "%s = %s" % (key_text, str(value).rstrip("\r\n"))
+
+    if action == "set":
+        line_number = base.field_line(section, searched_key)
+        if old_key is not None and line_number <= 0:
+            # Семантика rename_field: если старого ключа нет, поле
+            # добавляется/обновляется под новым именем.
+            line_number = base.field_line(section, key_text)
+        if line_number > 0:
+            effective_action = "replace"
+        else:
+            effective_action = "insert"
+            line_number = _section_insert_line(base, section)
+    elif action == "insert":
+        line_number = 0
+        if after_key is not None:
+            line_number = base.field_line(section, after_key)
+        if line_number <= 0:
+            line_number = _section_insert_line(base, section)
+        effective_action = "insert"
+    elif action == "delete":
+        line_number = base.field_line(section, key_text)
+        if line_number <= 0:
+            raise ValueError(
+                "Поле %s не найдено в секции [%s]" % (key_text, section)
+            )
+        effective_action = "delete"
+        body = ""
+    else:
+        raise ValueError("Неизвестное действие правки поля: %r" % (action,))
+
+    new_text, new_sources = apply_line_edit(
+        normalized,
+        line_sources,
+        effective_action,
+        line_number,
+        body,
+    )
+
+    if effective_action == "delete":
+        new_parsed = None
+    elif (
+        effective_action == "insert"
+        or key_text.strip().lower() != searched_key.strip().lower()
+    ):
+        new_parsed = parse_ltx_document(new_text)
+    else:
+        new_parsed = copy.copy(base)
+        new_parsed.text = new_text
+        new_parsed._line_offsets_cache = None
+
+    return LtxEditResult(
+        action=effective_action,
+        line_number=int(line_number),
+        body=body,
+        new_text=new_text,
+        new_sources=new_sources,
+        parsed=new_parsed,
+        section=section,
+    )
+
+
+@heavy_operation("edit_ltx_section_text")
+def edit_ltx_section_text(
     text,
     section,
     key,
@@ -594,52 +842,37 @@ def edit_section_text(
     new_line=None,
     after_key=None,
 ):
-    """Точечно изменить строку секции, сохранив переводы строк.
-
-    Единая операция для UI-карточек и модулей: разбор границ секции и
-    ключа выполняется тем же LTX-парсером, что и diff/патчи.
-    """
+    """Каноническая правка строки секции с сохранением переводов строк."""
     original = str(text or "")
     newline = "\r\n" if "\r\n" in original else "\n"
-    normalized = original.replace("\r\n", "\n").replace("\r", "\n")
-    document = parse_ltx_document(normalized)
-    bounds = document.section_bounds(section)
-    if bounds is None:
-        return None
-
-    lines = normalized.split("\n")
-    start, end = bounds
-    wanted = str(key or "").strip().lower()
-    found = None
-    for index in range(start, min(end - 1, len(lines))):
-        parsed = parse_key_line(strip_comments(lines[index]).strip())
-        if parsed is None:
-            continue
-        operation, line_key, _raw, _has_value = parsed
-        if operation == "set" and line_key.lower() == wanted:
-            found = index
-            break
-
+    normalized = _normalize_ltx_text(original)
+    action = str(action or "").lower()
     if action == "replace":
-        line = str(new_line or "").rstrip("\r\n")
-        if found is None:
-            lines.insert(end - 1, line)
-        else:
-            lines[found] = line
+        field_action = "set"
+        target_after = None
     elif action == "delete":
-        if found is None:
-            return None
-        del lines[found]
+        field_action = "delete"
+        target_after = None
     elif action == "insert":
-        line = str(new_line or "").rstrip("\r\n")
-        if found is None:
-            lines.insert(end - 1, line)
-        else:
-            lines.insert(found + 1, line)
+        field_action = "insert"
+        target_after = after_key if after_key is not None else key
     else:
         return None
-
-    return newline.join(lines)
+    try:
+        result = edit_ltx_field(
+            normalized,
+            (),
+            section,
+            key,
+            action=field_action,
+            after_key=target_after,
+            raw_line="" if new_line is None else str(new_line),
+        )
+    except ValueError:
+        return None
+    if newline != "\n":
+        return result.new_text.replace("\n", newline)
+    return result.new_text
 
 
 class DocumentSession:

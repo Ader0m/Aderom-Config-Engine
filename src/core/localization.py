@@ -25,18 +25,18 @@
 from __future__ import annotations
 
 import hashlib
-import html
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, Tuple
 
 from core.patching.ltx.document import parse_ltx_document
-from core.tools.fs import read_text_safe, read_xml_text
+from core.tools.fs import forest_config_dir, read_text_safe, read_xml_text
 from core.cache.service import CacheService
 from core.tools.cache import ObjectCache
 from core.tools.cache import file_stamp
 from core.tools.paths import path_key
+from core.xml.text import escape_attr, escape_text, unescape_text
 
 
 LOCALIZATION_VERSION = 4
@@ -174,10 +174,7 @@ class LocalizationService:
 
     @staticmethod
     def config_dir(forest=None, config_dir=None) -> Optional[Path]:
-        value = config_dir
-        if value is None and forest is not None:
-            value = getattr(forest, "scan_dir", None)
-        return Path(value) if value else None
+        return forest_config_dir(forest, config_dir)
 
     def _plan(
         self,
@@ -320,7 +317,7 @@ class LocalizationService:
             config_dir=config_dir,
             overlay_files=overlay_files,
         )
-        cache_key = ("localization", signature)
+        cache_key = ("localization", LOCALIZATION_VERSION, signature)
         namespace = (
             LOCALIZATION_OVERLAY_NAMESPACE
             if overlay is not None
@@ -403,7 +400,7 @@ class LocalizationService:
         digest = hashlib.sha1(
             str(text).encode("utf-8", "replace")
         ).hexdigest()
-        key = (path_key(path), digest)
+        key = (LOCALIZATION_VERSION, path_key(path), digest)
 
         def compute():
             return tuple(_iter_string_entries(text))
@@ -625,8 +622,7 @@ def _iter_string_entries(text: str):
     не является well-formed XML с точки зрения Python, но движок их
     читает. Нам нужны только ``<string id>``/``<text>``.
     """
-    text = _DECL_RE.sub("", text, count=1)
-    text = _COMMENT_RE.sub("", text)
+    text = _prepare_string_table_text(text)
 
     line = 1
     previous = 0
@@ -636,7 +632,7 @@ def _iter_string_entries(text: str):
         line += text.count("\n", previous, match.start())
         previous = match.start()
 
-        string_id = html.unescape(match.group(1)).strip()
+        string_id = unescape_text(match.group(1)).strip()
         if not string_id:
             continue
 
@@ -667,15 +663,6 @@ _STRING_BLOCK_RE = re.compile(
     r'(?P<body>.*?)</string>',
     re.DOTALL | re.IGNORECASE,
 )
-
-
-def _xml_escape(value) -> str:
-    return (
-        str(value or "")
-        .replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-    )
 
 
 _TEXT_LINE_INDENT = "\t\t"
@@ -718,7 +705,7 @@ def _format_text_value(value, original="", newline="\n") -> str:
     if is_cdata:
         return "<![CDATA[%s]]>" % text.replace("]]>", "]]]]><![CDATA[>")
 
-    return _xml_escape(text)
+    return escape_text(text)
 
 
 def edit_localization_text(text, key, value):
@@ -738,13 +725,17 @@ def edit_localization_text(text, key, value):
 
     matches = [
         match for match in _STRING_BLOCK_RE.finditer(text)
-        if clean_key(html.unescape(match.group("key"))) == key
+        if clean_key(unescape_text(match.group("key"))) == key
     ]
 
     newline = "\r\n" if "\r\n" in text else "\n"
 
     if not matches:
-        return _append_localization_string(text, key, value, newline)
+        return append_localization_strings(
+            text,
+            ((key, value),),
+            newline=newline,
+        )
 
     match = matches[-1]
     body = match.group("body")
@@ -775,17 +766,90 @@ def edit_localization_text(text, key, value):
     )
 
 
-def _append_localization_string(text, key, value, newline="\n"):
-    marker = "</string_table>"
-    index = str(text).lower().rfind(marker)
-    if index < 0:
-        return None
+def _prepare_string_table_text(text) -> str:
+    prepared = _DECL_RE.sub("", str(text or ""), count=1)
+    return _COMMENT_RE.sub("", prepared)
 
-    block = "\t<string id=\"%s\"><text>%s</text></string>" % (
-        html.escape(key, quote=True),
+
+def localization_string_ids(text) -> Tuple[str, ...]:
+    """Идентификаторы всех объявлений ``<string id>`` в порядке файла."""
+    prepared = _prepare_string_table_text(text)
+    result = []
+    for match in _STRING_RE.finditer(prepared):
+        string_id = unescape_text(match.group(1)).strip()
+        if string_id:
+            result.append(string_id)
+    return tuple(result)
+
+
+def _localization_block(key, value, newline="\n", multiline=False):
+    if multiline:
+        return newline.join((
+            '\t<string id="%s">' % escape_attr(key),
+            "\t\t<text>%s</text>" % _format_text_value(
+                value,
+                newline=newline,
+            ),
+            "\t</string>",
+        ))
+    return '\t<string id="%s"><text>%s</text></string>' % (
+        escape_attr(key),
         _format_text_value(value, newline=newline),
     )
-    return text[:index].rstrip() + newline + block + newline + text[index:]
+
+
+def append_localization_strings(
+    text,
+    entries,
+    *,
+    newline="\n",
+    create_document=False,
+    allow_fragment_append=False,
+    multiline=False,
+):
+    """Добавить строки в конец ``<string_table>``.
+
+    Единственный владелец формата записи строковых таблиц: правка
+    существующего ключа и создание новых файлов/ключей используют его.
+    """
+    blocks = []
+    for key, value in entries or ():
+        key = clean_key(key)
+        if not key:
+            continue
+        blocks.append(
+            _localization_block(
+                key,
+                value,
+                newline=newline,
+                multiline=multiline,
+            )
+        )
+    if not blocks:
+        return str(text or "")
+    body = newline.join(blocks)
+    source = str(text or "")
+
+    if not source.strip():
+        if not create_document:
+            return None
+        return newline.join((
+            '<?xml version="1.0" encoding="windows-1251"?>',
+            "",
+            "<string_table>",
+            body,
+            "</string_table>",
+            "",
+        ))
+
+    marker = "</string_table>"
+    index = source.lower().rfind(marker)
+    if index < 0:
+        if not allow_fragment_append:
+            return None
+        return source.rstrip() + newline + newline + body + newline
+
+    return source[:index].rstrip() + newline + body + newline + source[index:]
 
 
 def clean_key(value) -> str:
@@ -793,6 +857,17 @@ def clean_key(value) -> str:
     text = str(value or "").strip()
     if len(text) >= 2 and text[0] == text[-1] and text[0] in ('"', "'"):
         text = text[1:-1].strip()
+    return text
+
+
+def _plain_xml_content(value) -> str:
+    """Снять CDATA и раскрыть XML-сущности текстового узла."""
+    text = str(value or "")
+    cdata = _CDATA_RE.match(text)
+    if cdata:
+        text = cdata.group(1)
+    if "&" in text:
+        return unescape_text(text)
     return text
 
 
@@ -804,15 +879,7 @@ def raw_xml_text(value) -> str:
     последовательности ``\\n`` остаются частью строки — их разбирает
     движок (``CUILines``), а не XML-парсер.
     """
-    text = str(value or "")
-
-    cdata = _CDATA_RE.match(text)
-    if cdata:
-        text = cdata.group(1)
-
-    if "&" not in text:
-        return text
-    return html.unescape(text)
+    return _plain_xml_content(value)
 
 
 def clean_text(value) -> str:
@@ -821,12 +888,7 @@ def clean_text(value) -> str:
     if not text:
         return ""
 
-    cdata = _CDATA_RE.match(text)
-    if cdata:
-        text = cdata.group(1)
-
-    if "&" in text:
-        text = html.unescape(text)
+    text = _plain_xml_content(text)
     if "<" in text:
         text = _BR_RE.sub(lambda _match: "\\n", text)
         text = _TAG_RE.sub("", text)

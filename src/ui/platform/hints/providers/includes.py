@@ -11,7 +11,11 @@ from sdk.ui.hints import (
     HintItem,
     HintResult,
 )
-from ui.platform.hints.triggers import directive_trigger, include_trigger
+from ui.platform.hints.triggers import (
+    directive_trigger,
+    include_trigger,
+    token_end,
+)
 
 from .flags import LTX_HINTS_ENABLED
 
@@ -69,12 +73,10 @@ class IncludePathProvider:
             close = context.suffix.find('"')
             replace_after = close if close >= 0 else 0
         else:
-            end = len(context.suffix)
-            for marker in (" ", "\t", ";", "//", "\r", "\n"):
-                index = context.suffix.find(marker)
-                if 0 <= index < end:
-                    end = index
-            replace_after = end
+            replace_after = token_end(
+                context.suffix,
+                (" ", "\t", ";", "//", "\r", "\n"),
+            )
 
         return HintResult(
             provider_id=self.id,

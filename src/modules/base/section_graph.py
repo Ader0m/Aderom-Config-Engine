@@ -23,6 +23,8 @@ from PyQt5.QtWidgets import (
 from sdk.contracts import SectionGraphRequest
 from sdk.ui import WindowSpec
 
+from .tasks import TaskRunnerMixin
+
 
 # Маркеры и цвета типов связей. Цвета запрашиваются через ctx.ui,
 # чтобы модуль не импортировал внутренности UI.
@@ -87,7 +89,7 @@ def _node_file_name(node):
     return getattr(node, "display_name", None) or "—"
 
 
-class SectionGraphFeature:
+class SectionGraphFeature(TaskRunnerMixin):
     """Запрашивает секцию, строит граф и показывает его в окне модуля."""
 
     WINDOW_KEY = "base.section_graph"
@@ -98,12 +100,12 @@ class SectionGraphFeature:
         self._open_raw = open_raw
         self._window = None
         self._current_section = None
-        self._request_seq = 0
         self._live_graph = None
         self._live_section = None
         self._live_match_keys = set()
         self._live_xml_files = set()
         self._live_node_keys = set()
+        self._graph_handle = None
 
     def show(self):
         if not self.session.has_tree:
@@ -124,7 +126,16 @@ class SectionGraphFeature:
             self._window.vfs_check_box.setChecked(False)
         self._request_graph(section_name, False)
 
+    def _open_at_line(self, path, line_number):
+        return self.ctx.ui.open_document(
+            path,
+            context="view",
+            line=line_number,
+        )
+
     def close(self):
+        self._cancel_task_handle(self._graph_handle)
+        self._graph_handle = None
         if self._window is not None:
             self.ctx.ui.close_module_window(self.WINDOW_KEY)
             self._window = None
@@ -145,9 +156,7 @@ class SectionGraphFeature:
             )
             return
 
-        self._request_seq += 1
-        token = self._request_seq
-        progress_key = "base.section_graph.progress.%d" % token
+        progress_key = "base.section_graph.progress:%s" % operation_key
         forest = self.session.forest
         overlay = self.ctx.ui.project_overlay()
 
@@ -204,27 +213,36 @@ class SectionGraphFeature:
         def on_log(message, key=progress_key):
             self._on_graph_log(message, key)
 
-        def depends_on():
-            keys = []
-            for key in ("vfs.rebuild", "vfs.prebuild"):
-                if self.ctx.tasks.operation_active(key):
-                    keys.append(key)
-            return tuple(keys)
+        request = {"handle": None}
 
-        self.ctx.tasks.run(
-            work,
-            on_done=lambda result, err: self._on_done(
+        def done(result, err):
+            expected = request["handle"]
+            if expected is not None and expected is not self._graph_handle:
+                return
+            self._on_done(
                 result,
                 err,
                 section_name,
                 vfs_mode,
-                token,
-            ),
-            on_log=on_log,
+            )
+
+        handle = self._run_task(
+            work,
+            done,
             operation_key=operation_key,
             title="Граф связей: %s" % section_name,
-            depends_on=depends_on,
+            on_log=on_log,
+            depends_on=self._vfs_dependencies,
+            cancel_handle=self._graph_handle,
+            on_error=lambda exc: self.ctx.ui.log(
+                "Граф связей '%s': не удалось запустить: %s"
+                % (section_name, exc)
+            ),
         )
+        if handle is False:
+            return
+        self._graph_handle = None if handle is True else handle
+        request["handle"] = self._graph_handle
 
     def _on_graph_log(self, message, progress_key):
         """Прогресс/кэш графа — одной обновляемой строкой, не потоком строк."""
@@ -243,7 +261,8 @@ class SectionGraphFeature:
     def _on_vfs_toggled(self, checked):
         """Включить/выключить поиск потерянных, не трогая левый граф."""
         if not checked:
-            self._request_seq += 1
+            self._cancel_task_handle(self._graph_handle)
+            self._graph_handle = None
             if self._window is not None:
                 self._window.clear_lost_nodes()
             return
@@ -260,10 +279,7 @@ class SectionGraphFeature:
         if "не найден" in low or "не удалось" in low:
             self.ctx.ui.show_error(message)
 
-    def _on_done(self, result, err, section_name, vfs_mode, token):
-        if token != self._request_seq:
-            return
-
+    def _on_done(self, result, err, section_name, vfs_mode):
         if err is not None:
             self.ctx.ui.set_status("Ошибка")
             self.ctx.ui.log(
@@ -286,7 +302,7 @@ class SectionGraphFeature:
 
         if self._window is None:
             self._window = SectionGraphWindow(
-                self.ctx.ui.open_at_line,
+                self._open_at_line,
                 open_raw=self._open_raw,
                 on_vfs_toggled=self._on_vfs_toggled,
                 open_with_shell=self.ctx.services.open_with_shell,

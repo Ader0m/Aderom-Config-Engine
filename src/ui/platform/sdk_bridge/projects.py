@@ -154,14 +154,15 @@ class ProjectApiAdapter:
             ),
         )
 
-    def read_project_asset(self, path):
-        return self._platform.read_project_asset(path)
-
     def update_project_asset(self, path, data):
         return self._platform.update_project_asset(path, data)
 
-    def save_project_asset(self, path, data=None):
-        return self._platform.save_project_asset(path, data)
+    def save_project_asset(self, path, data=None, *, on_done=None):
+        return self._platform.save_project_asset(
+            path,
+            data,
+            on_done=on_done,
+        )
 
     def project_asset_drafts(self):
         result = []

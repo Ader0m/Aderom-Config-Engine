@@ -31,7 +31,9 @@ class OggCommentReader(FileReader):
 
     def read(self, path, data=None):
         if data is None:
-            data = Path(path).read_bytes()
+            raise ValueError(
+                "OggCommentReader.read требует data: файл читает платформа"
+            )
 
         payload = bytes(data)
         comments = read_comments(payload)

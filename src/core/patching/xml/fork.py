@@ -49,12 +49,12 @@ from core.patching.models import (
     VerificationResult,
 )
 from core.patching.targets import (
-    sanitize_name,
     xml_patch_file_rel,
     xml_relative_path,
     xml_root_candidates,
     xml_root_virtual_names,
 )
+from core.tools.text import safe_filename_component
 
 
 class XmlForkError(Exception):
@@ -105,8 +105,11 @@ class XmlForkResult:
 
 
 def _new_file_name(anchor: Path, project_tag: str) -> str:
-    tag = sanitize_name(project_tag or "ace", "ace")
-    return "%s_ace_%s.xml" % (sanitize_name(Path(anchor).stem, "xml"), tag)
+    tag = safe_filename_component(project_tag or "ace", "ace")
+    return "%s_ace_%s.xml" % (
+        safe_filename_component(Path(anchor).stem, "xml"),
+        tag,
+    )
 
 
 def _locale_of(path, config_dir=None) -> Optional[str]:
@@ -341,7 +344,7 @@ def _collect_keys(
         if explicit and explicit != old_key:
             new_key = explicit
         else:
-            base = "ace_%s" % sanitize_name(project_tag or "ace", "ace")
+            base = "ace_%s" % safe_filename_component(project_tag or "ace", "ace")
             if old_key:
                 base = "%s_%s" % (old_key, base)
             new_key = _unique_key(

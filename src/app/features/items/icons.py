@@ -18,6 +18,8 @@ from __future__ import annotations
 import hashlib
 import logging
 
+from runtime_guard import heavy_operation
+
 from app.processes import ProcessCancelled
 
 from core.api.graphics import TextureRegion, read_dds_region
@@ -102,6 +104,7 @@ class ItemIconService:
         )
 
     # -------------------------------------------------- одиночная иконка
+    @heavy_operation("ItemIconService.read_region")
     def read_region(self, path, x, y, width, height):
         """Регион из памяти или декодирование одного DDS-прямоугольника."""
         key = self._icon_key(path, x, y, width, height)
@@ -113,6 +116,7 @@ class ItemIconService:
         )
 
     # -------------------------------------------------- пакетная загрузка
+    @heavy_operation("ItemIconService.load")
     def load(self, catalog_key, requests, log=None, progress=None):
         """Загрузить иконки для списка ``(section, path, x, y, w, h)``.
 

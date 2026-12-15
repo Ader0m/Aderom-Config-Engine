@@ -72,7 +72,7 @@ class ModuleApiTest(unittest.TestCase):
         self.assertEqual(manifest.description, "")
         self.assertEqual(manifest.author, "")
         self.assertEqual(manifest.requires, ())
-        self.assertEqual(manifest.optional_requires, ())
+        self.assertFalse(hasattr(manifest, "optional_requires"))
         self.assertEqual(manifest.provides, ())
         self.assertEqual(manifest.needs, ())
         self.assertEqual(manifest.optional_needs, ())

@@ -7,6 +7,7 @@ from PyQt5.Qsci import QsciScintilla
 
 from tests.qt_support import qapp
 from ui import lexers
+from ui.platform.theme import theme_service
 
 
 def styles(line):
@@ -206,7 +207,7 @@ class LtxLexerTest(unittest.TestCase):
         self.assertIn((9, 30, lexers.STYLE_INCLUDE_PATH), tokens)
         self.assertEqual(
             lexers._style_color(lexers.STYLE_DIRECTIVE),
-            lexers._palette().syn_include,
+            theme_service().palette.syn_include,
         )
 
     def test_comment_inside_quotes_is_not_comment(self):

@@ -78,10 +78,6 @@ _SC_MOD_BEFOREINSERT = 0x400
 _SC_MOD_BEFOREDELETE = 0x800
 
 
-def _palette():
-    return theme_service().palette
-
-
 def _language_for_path(path):
     suffix = Path(path).suffix.lower() if path else ""
     if suffix == ".ltx":
@@ -131,11 +127,11 @@ class _ScrollChangePainter(QObject):
         self._scrollbar = scrollbar
         self._lines = set()
         self._total = 1
-        self._color = QColor(_palette().accent_green)
+        self._color = QColor(theme_service().palette.accent_green)
         scrollbar.installEventFilter(self)
 
     def refresh_theme(self):
-        self._color = QColor(_palette().accent_green)
+        self._color = QColor(theme_service().palette.accent_green)
         self._scrollbar.update()
 
     def set_lines(self, lines, total_lines):
@@ -295,10 +291,10 @@ class _ChangedLineMargin:
         self.refresh_theme()
 
     def refresh_theme(self):
-        color = QColor(_palette().accent_green)
+        color = QColor(theme_service().palette.accent_green)
         self.editor.setMarginBackgroundColor(
             _CHANGE_MARGIN,
-            QColor(_palette().ed_margin_bg),
+            QColor(theme_service().palette.ed_margin_bg),
         )
         self.editor.setMarkerBackgroundColor(color, _CHANGE_MARKER)
         self.editor.setMarkerForegroundColor(color, _CHANGE_MARKER)
@@ -577,7 +573,7 @@ class _LexerScheduler(QObject):
 
 
 class EditorFindBar(QWidget):
-    """Панель поиска ВНУТРИ файла (поисковые API QScintilla)."""
+    """Единая панель поиска внутри любого редактора QScintilla."""
 
     def __init__(self, scintilla, parent=None):
         super().__init__(parent)
@@ -627,11 +623,8 @@ class EditorFindBar(QWidget):
     def eventFilter(self, obj, ev):
         if obj is self.entry and ev.type() == QEvent.KeyPress:
             if ev.key() in (Qt.Key_Return, Qt.Key_Enter):
-                if ev.key() == Qt.Key_Enter or ev.modifiers() & Qt.ShiftModifier:
-                    if ev.modifiers() & Qt.ShiftModifier:
-                        self.find_prev()
-                    else:
-                        self.find_next()
+                if ev.modifiers() & Qt.ShiftModifier:
+                    self.find_prev()
                 else:
                     self.find_next()
                 return True
@@ -679,6 +672,16 @@ class EditorFindBar(QWidget):
         self._debounce.cancel()
         self._find(forward=False)
 
+    def find_first(self, text):
+        """Перейти к первому вхождению ``text`` и выделить его."""
+        if not text:
+            return False
+        self.scintilla.setCursorPosition(0, 0)
+        found = self.scintilla.findFirst(text, False, False, False, True)
+        if found:
+            self.scintilla.setFocus(Qt.OtherFocusReason)
+        return found
+
     def _find(self, forward):
         q = self.entry.text()
         if not q:
@@ -694,7 +697,17 @@ class EditorFindBar(QWidget):
         self.status.setText("совпадений: %d" % total)
 
 
-class CodeEditor(QWidget):
+class _FindBarHost:
+    """Общий вход панели поиска для редакторов с QScintilla."""
+
+    def show_find(self):
+        self.find_bar.show_and_focus()
+
+    def find_first(self, text):
+        return self.find_bar.find_first(text)
+
+
+class CodeEditor(QWidget, _FindBarHost):
     content_changed = pyqtSignal(str)
     save_requested = pyqtSignal()
     dirty_changed = pyqtSignal(bool)
@@ -785,7 +798,7 @@ class CodeEditor(QWidget):
         # Цвета — из палитры, без hex-литералов в UI-коде.
         self.file_label.setStyleSheet(
             "padding: 4px; background-color: {bg}; color: {fg};".format(
-                bg=_palette().bg_titlebar, fg=_palette().text
+                bg=theme_service().palette.bg_titlebar, fg=theme_service().palette.text
             )
         )
         layout.addWidget(self.file_label)
@@ -794,7 +807,7 @@ class CodeEditor(QWidget):
         self.notice_label.setWordWrap(True)
         self.notice_label.setStyleSheet(
             "padding: 6px 8px; background-color: {bg}; color: {fg};".format(
-                bg=_palette().bg_panel, fg=_palette().syn_comment
+                bg=theme_service().palette.bg_panel, fg=theme_service().palette.syn_comment
             )
         )
         self.notice_label.hide()
@@ -850,7 +863,7 @@ class CodeEditor(QWidget):
         который Scintilla превращает в микроскопический текст
         (SCI_STYLESETSIZEFRACTIONAL).
         """
-        return QFont(_palette().editor_font_family, _palette().editor_font_size_pt)
+        return QFont(theme_service().palette.editor_font_family, theme_service().palette.editor_font_size_pt)
 
     def _setup_editor(self):
         font = self._editor_font()
@@ -859,14 +872,14 @@ class CodeEditor(QWidget):
         self.editor.setMarginType(0, QsciScintilla.NumberMargin)
         self.editor.setMarginWidth(0, _LINE_NUMBER_MARGIN)
         self.editor.setMarginsFont(font)
-        self.editor.setMarginsBackgroundColor(QColor(_palette().ed_margin_bg))
-        self.editor.setMarginsForegroundColor(QColor(_palette().ed_margin_fg))
+        self.editor.setMarginsBackgroundColor(QColor(theme_service().palette.ed_margin_bg))
+        self.editor.setMarginsForegroundColor(QColor(theme_service().palette.ed_margin_fg))
 
-        self.editor.setColor(QColor(_palette().syn_default))
-        self.editor.setPaper(QColor(_palette().bg_main))
+        self.editor.setColor(QColor(theme_service().palette.syn_default))
+        self.editor.setPaper(QColor(theme_service().palette.bg_main))
 
-        self.editor.setCaretForegroundColor(QColor(_palette().ed_caret))
-        self.editor.setCaretLineBackgroundColor(QColor(_palette().ed_caret_line))
+        self.editor.setCaretForegroundColor(QColor(theme_service().palette.ed_caret))
+        self.editor.setCaretLineBackgroundColor(QColor(theme_service().palette.ed_caret_line))
         self.editor.setCaretLineVisible(True)
 
         self.editor.setIndentationWidth(4)
@@ -898,20 +911,17 @@ class CodeEditor(QWidget):
         """Вернуть цвета полей/фона после смены лексера."""
         font = self._editor_font()
         self.editor.setMarginsFont(font)
-        self.editor.setMarginsBackgroundColor(QColor(_palette().ed_margin_bg))
-        self.editor.setMarginsForegroundColor(QColor(_palette().ed_margin_fg))
-        self.editor.setColor(QColor(_palette().syn_default))
-        self.editor.setPaper(QColor(_palette().bg_main))
-        self.editor.setCaretForegroundColor(QColor(_palette().ed_caret))
-        self.editor.setCaretLineBackgroundColor(QColor(_palette().ed_caret_line))
+        self.editor.setMarginsBackgroundColor(QColor(theme_service().palette.ed_margin_bg))
+        self.editor.setMarginsForegroundColor(QColor(theme_service().palette.ed_margin_fg))
+        self.editor.setColor(QColor(theme_service().palette.syn_default))
+        self.editor.setPaper(QColor(theme_service().palette.bg_main))
+        self.editor.setCaretForegroundColor(QColor(theme_service().palette.ed_caret))
+        self.editor.setCaretLineBackgroundColor(QColor(theme_service().palette.ed_caret_line))
         tracker = getattr(self, "_change_margin", None)
         if tracker is not None:
             tracker.refresh_theme()
 
     # -------------------------------------------------- публичные действия
-    def show_find(self):
-        self.find_bar.show_and_focus()
-
     def undo(self):
         self.editor.undo()
 
@@ -1205,16 +1215,6 @@ class CodeEditor(QWidget):
         self.editor.ensureLineVisible(line_index)
         self.editor.setFocus(Qt.OtherFocusReason)
 
-    def find_first(self, text):
-        """Перейти к первому вхождению ``text`` и выделить его."""
-        if not text:
-            return False
-        self.editor.setCursorPosition(0, 0)
-        found = self.editor.findFirst(text, False, False, False, True)
-        if found:
-            self.editor.setFocus(Qt.OtherFocusReason)
-        return found
-
     def show_text(self, text, label, readonly=True, source_path=None,
                   line_number=None, syntax=True, notice=None,
                   baseline_text=None, change_ranges=None):
@@ -1231,92 +1231,6 @@ class CodeEditor(QWidget):
         )
         if line_number is not None:
             self.goto_line(int(line_number))
-
-
-class ResolvedFindBar(QWidget):
-    """Панель поиска внутри ResolvedView."""
-
-    def __init__(self, scintilla, parent=None):
-        super().__init__(parent)
-        self.scintilla = scintilla
-        self._debounce = Debounce(self._apply_pending_search, parent=self)
-
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(4, 2, 4, 2)
-        layout.setSpacing(4)
-
-        layout.addWidget(QLabel("В файле:"))
-
-        self.entry = QLineEdit()
-        self.entry.setPlaceholderText(
-            "поиск…  (Enter — след., Shift+Enter — пред., Esc — закрыть)"
-        )
-        layout.addWidget(self.entry, 1)
-
-        self.status = QLabel("")
-        layout.addWidget(self.status)
-
-        btn_prev = QPushButton("↑")
-        btn_prev.setFixedWidth(24)
-        btn_prev.setToolTip("Предыдущее совпадение (Shift+F3)")
-        btn_prev.clicked.connect(self.find_prev)
-        layout.addWidget(btn_prev)
-
-        btn_next = QPushButton("↓")
-        btn_next.setFixedWidth(24)
-        btn_next.setToolTip("Следующее совпадение (F3)")
-        btn_next.clicked.connect(self.find_next)
-        layout.addWidget(btn_next)
-
-        btn_close = QPushButton("×")
-        btn_close.setFixedWidth(24)
-        btn_close.setToolTip("Закрыть (Esc)")
-        btn_close.clicked.connect(self.hide)
-        layout.addWidget(btn_close)
-
-        self.entry.textChanged.connect(self._on_text_changed)
-        self.hide()
-
-    def _on_text_changed(self, text):
-        if not text:
-            self._debounce.cancel()
-            self.status.setText("")
-            return
-
-        self._debounce.schedule()
-
-    def _apply_pending_search(self):
-        if self.entry.text():
-            self._search(forward=True)
-        else:
-            self.status.setText("")
-
-    def show_and_focus(self):
-        self.show()
-        self.entry.setFocus()
-        self.entry.selectAll()
-
-    def hideEvent(self, event):
-        self._debounce.cancel()
-        super().hideEvent(event)
-
-    def _search(self, forward=True):
-        text = self.entry.text()
-        if not text:
-            self.status.setText("")
-            return
-        ok = self.scintilla.findFirst(
-            text, False, False, False, True, forward,
-        )
-        self.status.setText("" if ok else "не найдено")
-
-    def find_next(self):
-        self._debounce.cancel()
-        self._search(forward=True)
-
-    def find_prev(self):
-        self._debounce.cancel()
-        self._search(forward=False)
 
 
 ORIGINAL_MARKER = "__ORIGINAL__"   # маркер из core/resolver_adapter.py
@@ -1488,7 +1402,7 @@ class SourceItemDelegate(QStyledItemDelegate):
         hint.setHeight(self._line_height)
         return hint
 
-class ResolvedView(QWidget):
+class ResolvedView(QWidget, _FindBarHost):
     """Резолв-вид: QScintilla слева + панель источников справа + поиск."""
 
     ORIGINAL = "__ORIGINAL__"
@@ -1574,12 +1488,12 @@ class ResolvedView(QWidget):
         self._set_lexer(create_lexer(self.root_path))
         self.file_label.setStyleSheet(
             "padding: 4px; background-color: {bg}; color: {fg};".format(
-                bg=_palette().bg_titlebar, fg=_palette().text
+                bg=theme_service().palette.bg_titlebar, fg=theme_service().palette.text
             )
         )
         self.source_header.setStyleSheet(
             "padding: 4px; background-color: {bg}; color: {fg};".format(
-                bg=_palette().bg_titlebar, fg=_palette().text
+                bg=theme_service().palette.bg_titlebar, fg=theme_service().palette.text
             )
         )
         self.update()
@@ -1599,7 +1513,7 @@ class ResolvedView(QWidget):
         self.file_label = QLabel("Резолв не загружен")
         self.file_label.setStyleSheet(
             "padding: 4px; background-color: {bg}; color: {fg};".format(
-                bg=_palette().bg_titlebar, fg=_palette().text
+                bg=theme_service().palette.bg_titlebar, fg=theme_service().palette.text
             )
         )
         top_layout.addWidget(self.file_label, 1)
@@ -1611,7 +1525,7 @@ class ResolvedView(QWidget):
         self.source_header.setAlignment(Qt.AlignCenter)
         self.source_header.setStyleSheet(
             "padding: 4px; background-color: {bg}; color: {fg};".format(
-                bg=_palette().bg_titlebar, fg=_palette().text
+                bg=theme_service().palette.bg_titlebar, fg=theme_service().palette.text
             )
         )
         top_layout.addWidget(self.source_header, 0)
@@ -1638,7 +1552,7 @@ class ResolvedView(QWidget):
         self.source_list.setMaximumWidth(600)
 
         # Шрифт и высота строки списка — 1:1 с редактором.
-        font = QFont(_palette().editor_font_family, _palette().editor_font_size_pt)
+        font = QFont(theme_service().palette.editor_font_family, theme_service().palette.editor_font_size_pt)
         self.source_list.setFont(font)
         line_height = self.editor.SendScintilla(QsciScintilla.SCI_TEXTHEIGHT, 0)
         self._source_delegate = SourceItemDelegate(line_height)
@@ -1654,7 +1568,7 @@ class ResolvedView(QWidget):
         main_layout.addWidget(self.splitter, 1)
 
         # --- поиск внутри файла ---
-        self.find_bar = ResolvedFindBar(self.editor)
+        self.find_bar = EditorFindBar(self.editor)
         main_layout.addWidget(self.find_bar)
 
         self.setLayout(main_layout)
@@ -1669,7 +1583,7 @@ class ResolvedView(QWidget):
             QKeySequence("Ctrl+F"),
             self,
             context=Qt.WidgetWithChildrenShortcut,
-            activated=self._show_find,
+            activated=self.show_find,
         )
         QShortcut(
             QKeySequence("F3"),
@@ -1697,20 +1611,20 @@ class ResolvedView(QWidget):
         )
 
     def _setup_editor(self):
-        font = QFont(_palette().editor_font_family, _palette().editor_font_size_pt)
+        font = QFont(theme_service().palette.editor_font_family, theme_service().palette.editor_font_size_pt)
         self.editor.setFont(font)
 
         self.editor.setMarginType(0, QsciScintilla.NumberMargin)
         self.editor.setMarginWidth(0, _LINE_NUMBER_MARGIN)
         self.editor.setMarginsFont(font)
-        self.editor.setMarginsBackgroundColor(QColor(_palette().ed_margin_bg))
-        self.editor.setMarginsForegroundColor(QColor(_palette().ed_margin_fg))
+        self.editor.setMarginsBackgroundColor(QColor(theme_service().palette.ed_margin_bg))
+        self.editor.setMarginsForegroundColor(QColor(theme_service().palette.ed_margin_fg))
 
-        self.editor.setColor(QColor(_palette().syn_default))
-        self.editor.setPaper(QColor(_palette().bg_main))
+        self.editor.setColor(QColor(theme_service().palette.syn_default))
+        self.editor.setPaper(QColor(theme_service().palette.bg_main))
 
-        self.editor.setCaretForegroundColor(QColor(_palette().ed_caret))
-        self.editor.setCaretLineBackgroundColor(QColor(_palette().ed_caret_line))
+        self.editor.setCaretForegroundColor(QColor(theme_service().palette.ed_caret))
+        self.editor.setCaretLineBackgroundColor(QColor(theme_service().palette.ed_caret_line))
         self.editor.setCaretLineVisible(True)
 
         self.editor.setIndentationWidth(4)
@@ -1733,14 +1647,14 @@ class ResolvedView(QWidget):
         self._restore_editor_colors()
 
     def _restore_editor_colors(self):
-        font = QFont(_palette().editor_font_family, _palette().editor_font_size_pt)
+        font = QFont(theme_service().palette.editor_font_family, theme_service().palette.editor_font_size_pt)
         self.editor.setMarginsFont(font)
-        self.editor.setMarginsBackgroundColor(QColor(_palette().ed_margin_bg))
-        self.editor.setMarginsForegroundColor(QColor(_palette().ed_margin_fg))
-        self.editor.setColor(QColor(_palette().syn_default))
-        self.editor.setPaper(QColor(_palette().bg_main))
-        self.editor.setCaretForegroundColor(QColor(_palette().ed_caret))
-        self.editor.setCaretLineBackgroundColor(QColor(_palette().ed_caret_line))
+        self.editor.setMarginsBackgroundColor(QColor(theme_service().palette.ed_margin_bg))
+        self.editor.setMarginsForegroundColor(QColor(theme_service().palette.ed_margin_fg))
+        self.editor.setColor(QColor(theme_service().palette.syn_default))
+        self.editor.setPaper(QColor(theme_service().palette.bg_main))
+        self.editor.setCaretForegroundColor(QColor(theme_service().palette.ed_caret))
+        self.editor.setCaretLineBackgroundColor(QColor(theme_service().palette.ed_caret_line))
         tracker = getattr(self, "_change_margin", None)
         if tracker is not None:
             tracker.refresh_theme()
@@ -1849,16 +1763,23 @@ class ResolvedView(QWidget):
 
     def mark_clean(self, text=None):
         self.flush_pending()
+        current = self.text()
+        saved = current if text is None else str(text)
+        # Устаревший сохранённый текст не должен сдвигать baseline:
+        # вкладка остаётся dirty, пока сохранён актуальный текст.
+        if saved != current:
+            return False
         if self._document is not None:
-            saved = self.text() if text is None else str(text)
+            if saved != self._document.current_text:
+                return False
             self._document.mark_saved(saved)
             self._set_dirty(self._document.is_dirty)
             self._refresh_change_markers(saved)
-            return
-        saved = self.text() if text is None else str(text)
+            return not self._document.is_dirty
         self._baseline_text = saved
-        self._set_dirty(self.text() != self._baseline_text)
+        self._set_dirty(current != self._baseline_text)
         self._refresh_change_markers(saved)
+        return not self.is_dirty
 
     def set_dirty_state(self, dirty):
         """Установить признак изменений без пересчёта всего текста."""
@@ -2167,6 +2088,13 @@ class ResolvedView(QWidget):
         tracker = getattr(self, "_change_margin", None)
         if tracker is None:
             return
+        if self._change_ranges_hint is None and self._document is not None:
+            # Не копируем 40 МБ текста из Scintilla ради проверки: живой
+            # документ уже знает, остались ли изменения. Инкрементальную
+            # отметку строки поставил apply_line_edit.
+            if not self._document.has_changes:
+                tracker.clear()
+            return
         text = self.text() if text is None else str(text)
         if text == self.change_baseline_text:
             tracker.clear()
@@ -2201,6 +2129,52 @@ class ResolvedView(QWidget):
         self.source_list.setVisible(self._source_visible)
         if not self._source_visible:
             self.splitter.setSizes([1, 0])
+
+    def refresh_resolved_view(self, text, line_sources, root_path,
+                              change_ranges=None, sources_visible=None,
+                              dirty=None):
+        """Обновить содержимое, сохранив насечки, источники, dirty и viewport.
+
+        Единственный вход обновления resolved-вкладки для открытия,
+        синхронизации и перезагрузки проекта. ``change_ranges=None``
+        сохраняет уже показанную карту изменённых строк (а если её нет —
+        текущие насечки), ``sources_visible=None`` — видимость панели
+        источников, ``dirty=None`` — текущее состояние несохранённых
+        правок.
+        """
+        widget = self.editor
+        first_line = 0
+        cursor = (0, 0)
+        try:
+            first_line = widget.firstVisibleLine()
+            cursor = widget.getCursorPosition()
+        except Exception:
+            pass
+
+        preserved_dirty = self.is_dirty if dirty is None else bool(dirty)
+        if sources_visible is None:
+            sources_visible = self._source_visible
+        if change_ranges is None:
+            change_ranges = self._change_ranges_hint
+        preserved_lines = ()
+        if change_ranges is None:
+            preserved_lines = tuple(sorted(self._change_margin._lines))
+
+        self.set_content(
+            text,
+            line_sources,
+            root_path,
+            sources_visible=bool(sources_visible),
+            change_ranges=change_ranges,
+        )
+        if change_ranges is None and preserved_lines:
+            self._change_margin.mark_lines(preserved_lines)
+        self.set_dirty_state(preserved_dirty)
+        try:
+            widget.setFirstVisibleLine(first_line)
+            widget.setCursorPosition(cursor[0], cursor[1])
+        except Exception:
+            pass
 
     def set_content(self, text, line_sources, root_path, sources_visible=True,
                     original_text=None, change_ranges=None):
@@ -2249,12 +2223,6 @@ class ResolvedView(QWidget):
         self._lexer_scheduler.schedule(root_path)
         self._set_hints_enabled(True)
 
-    def find_first(self, text):
-        if not text:
-            return False
-        self.editor.setCursorPosition(0, 0)
-        return self.editor.findFirst(text, False, False, False, True)
-
     def goto_line(self, line_number):
         """Перейти к строке (1-based) в XML-резолв-вью."""
         if line_number < 1:
@@ -2263,12 +2231,6 @@ class ResolvedView(QWidget):
         self.editor.setCursorPosition(line_index, 0)
         self.editor.ensureLineVisible(line_index)
         self.editor.setFocus(Qt.OtherFocusReason)
-
-    def _show_find(self):
-        self.find_bar.show_and_focus()
-
-    def show_find(self):
-        self._show_find()
 
     # -------------------------------------------------- синхронизация
     def _on_editor_scroll(self, _value):

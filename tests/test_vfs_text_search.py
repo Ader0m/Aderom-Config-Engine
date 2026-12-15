@@ -253,6 +253,9 @@ class VfsSearchActionTest(unittest.TestCase):
             self.errors = []
             self.open_requests = []
             self.window_specs = []
+            self.project = SimpleNamespace(
+                content_revision="overlay-1",
+            )
 
         def project_overlay(self):
             return SimpleNamespace(
@@ -272,8 +275,21 @@ class VfsSearchActionTest(unittest.TestCase):
         def cancel_operation(self, key):
             return False
 
-        def request_open_file_raw_with_search(self, path, query):
-            self.open_requests.append((path, query))
+        def open_document(
+            self,
+            path,
+            *,
+            context,
+            line=None,
+            search=None,
+            raw=False,
+            quiet=False,
+            request_id=None,
+            owner=None,
+        ):
+            self.open_requests.append(
+                (path, search, context, bool(raw))
+            )
             return True
 
         def open_window(self, spec, widget):
@@ -289,21 +305,37 @@ class VfsSearchActionTest(unittest.TestCase):
             self.runs.append((fn, kwargs))
             return object()
 
-    class _Services:
+    class _SearchService:
         def __init__(self):
             self.calls = []
-            self.tree = SimpleNamespace(search_text=self.search_text)
 
         def search_text(self, forest, query, **kwargs):
             self.calls.append((forest, query, kwargs))
             return "result"
+
+    class _Services:
+        def __init__(self):
+            self.tree_calls = []
+            self.tree = SimpleNamespace(
+                search_text=self._tree_search_text,
+            )
+
+        def _tree_search_text(self, *args, **kwargs):
+            self.tree_calls.append((args, kwargs))
+            raise AssertionError("UI не должен обходить процессный поиск")
 
     def test_search_passes_overlay_to_service_and_uses_operation_key(self):
         forest = SimpleNamespace(cache_id="forest-1", scan_dir=Path("configs"))
         api = self._Api(forest)
         tasks = self._Tasks(api.operations)
         services = self._Services()
-        action = VfsSearchAction(api, services, tasks)
+        search = self._SearchService()
+        action = VfsSearchAction(
+            api,
+            services,
+            tasks,
+            search_service=search,
+        )
 
         action._search("Needle", False)
 
@@ -312,8 +344,9 @@ class VfsSearchActionTest(unittest.TestCase):
         self.assertTrue(kwargs["operation_key"].startswith("vfs.search:0:"))
         self.assertEqual(kwargs["title"], "Поиск по VFS: Needle")
         _fn(lambda _message: None)
-        self.assertEqual(len(services.calls), 1)
-        _forest, query, call_kwargs = services.calls[0]
+        self.assertEqual(len(search.calls), 1)
+        self.assertEqual(services.tree_calls, [])
+        _forest, query, call_kwargs = search.calls[0]
         self.assertIs(_forest, forest)
         self.assertEqual(query, "Needle")
         self.assertEqual(
@@ -334,6 +367,7 @@ class VfsSearchActionTest(unittest.TestCase):
             api,
             self._Services(),
             self._Tasks(api.operations),
+            search_service=self._SearchService(),
         )
         match = SimpleNamespace(
             path=Path("configs/a.ltx"),
@@ -345,7 +379,7 @@ class VfsSearchActionTest(unittest.TestCase):
 
         self.assertEqual(
             api.open_requests,
-            [(Path("configs/a.ltx"), "needle")],
+            [(Path("configs/a.ltx"), "needle", "edit", True)],
         )
         self.assertIn("Открытие: a.ltx…", api.statuses)
 
@@ -355,6 +389,7 @@ class VfsSearchActionTest(unittest.TestCase):
             api,
             self._Services(),
             self._Tasks(api.operations),
+            search_service=self._SearchService(),
         )
 
         self.assertFalse(action.show())
@@ -370,6 +405,7 @@ class VfsSearchActionTest(unittest.TestCase):
             api,
             self._Services(),
             self._Tasks(api.operations),
+            search_service=self._SearchService(),
         )
 
         self.assertTrue(action.show())
@@ -390,7 +426,12 @@ class VfsSearchActionTest(unittest.TestCase):
             state="running",
         )
         tasks = self._Tasks(api.operations)
-        action = VfsSearchAction(api, self._Services(), tasks)
+        action = VfsSearchAction(
+            api,
+            self._Services(),
+            tasks,
+            search_service=self._SearchService(),
+        )
 
         action._search("needle", False)
 
@@ -402,7 +443,12 @@ class VfsSearchActionTest(unittest.TestCase):
         forest = SimpleNamespace(cache_id="forest-1", scan_dir=Path("configs"))
         api = self._Api(forest)
         tasks = self._Tasks(api.operations)
-        action = VfsSearchAction(api, self._Services(), tasks)
+        action = VfsSearchAction(
+            api,
+            self._Services(),
+            tasks,
+            search_service=self._SearchService(),
+        )
 
         action._search("needle", False)
         _fn, kwargs = tasks.runs[0]
@@ -434,6 +480,7 @@ class VfsSearchActionTest(unittest.TestCase):
             api,
             self._Services(),
             self._Tasks(api.operations),
+            search_service=self._SearchService(),
         )
         action._ensure_dialog()
         self.addCleanup(action._dialog.close)

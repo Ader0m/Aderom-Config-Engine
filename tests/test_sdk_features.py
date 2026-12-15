@@ -7,7 +7,14 @@ from pathlib import Path
 from tests.support import SRC  # noqa: F401
 
 from sdk.contracts.events import Events
-from sdk.features.documents import DocumentViewerApi, ResolvedLineEdit
+from sdk.features.documents import (
+    DocumentApi,
+    EffectiveBytes,
+    EffectiveText,
+    ResolvedLineEdit,
+    make_tab_id,
+    normalize_document_format,
+)
 from sdk.features.graph import SectionGraphApi
 from sdk.features.items import (
     ItemCatalogApi,
@@ -38,8 +45,19 @@ class _Platform:
         self.commands = _Commands()
         self.applied = []
 
-    def document_text(self, path):
-        return "text:%s" % Path(path).name
+    def read_effective_text(self, path):
+        return EffectiveText(
+            text="text:%s" % Path(path).name,
+            has_draft=False,
+            exists=True,
+        )
+
+    def read_effective_bytes(self, path):
+        return EffectiveBytes(
+            data=("bytes:%s" % Path(path).name).encode("utf-8"),
+            has_draft=False,
+            exists=True,
+        )
 
     def apply_resolved_line_edit(self, tab_id, action, line_number, text="",
                                  owner=None):
@@ -69,21 +87,67 @@ class DocumentApiAdapterTest(unittest.TestCase):
         adapter = DocumentApiAdapter(platform, events=events)
         return platform, events, adapter
 
-    def test_open_read_and_apply(self):
+    def test_read_and_apply_without_old_open_entry(self):
         platform, _events, adapter = self._adapter()
 
-        adapter.open(Path("a.ltx"), line_number=3)
+        self.assertFalse(hasattr(adapter, "open"))
+        self.assertNotIn("open", DocumentApi.__dict__)
+        self.assertFalse(hasattr(DocumentApi, "open"))
+        for name in (
+            "ensure_resolved_document",
+            "open_xml_resolved_tab",
+            "read",
+            "read_project_text",
+        ):
+            self.assertFalse(hasattr(adapter, name), name)
+            self.assertFalse(hasattr(DocumentApi, name), name)
         self.assertEqual(
-            platform.commands.calls,
-            [("ui.open_file_at_line", (Path("a.ltx"), 3), {})],
+            adapter.read_effective_text(Path("a.ltx")),
+            EffectiveText(text="text:a.ltx", has_draft=False, exists=True),
         )
-
-        self.assertEqual(adapter.read(Path("a.ltx")), "text:a.ltx")
+        self.assertEqual(
+            adapter.read_effective_bytes(Path("a.ltx")),
+            EffectiveBytes(
+                data=b"bytes:a.ltx",
+                has_draft=False,
+                exists=True,
+            ),
+        )
         edit = ResolvedLineEdit(action="replace", line_number=2, text="x")
         self.assertTrue(adapter.apply("tab", edit))
         self.assertEqual(
             platform.applied,
             [("tab", "replace", 2, "x")],
+        )
+
+    def test_tab_id_factory_and_format_normalization(self):
+        self.assertEqual(
+            make_tab_id("resolved", "system.ltx", document_format="ltx"),
+            "base.resolved:system.ltx",
+        )
+        self.assertEqual(
+            make_tab_id("resolved", "items.xml"),
+            "base.resolved_xml:items.xml",
+        )
+        self.assertEqual(
+            make_tab_id("raw", "mod_items.ltx"),
+            "base.raw:mod_items.ltx",
+        )
+        self.assertEqual(
+            make_tab_id("item", "Wpn", parent="base.resolved:system.ltx"),
+            "base.resolved:system.ltx#item:wpn",
+        )
+        self.assertEqual(
+            normalize_document_format("items.xml"),
+            "xml",
+        )
+        self.assertEqual(
+            normalize_document_format(Path("system.ltx"), "xml"),
+            "xml",
+        )
+        self.assertEqual(
+            normalize_document_format("system.ltx", "ltx"),
+            "ltx",
         )
 
     def test_async_line_edit_is_delegated(self):
@@ -126,11 +190,6 @@ class PatchApiAdapterTest(unittest.TestCase):
 class CapabilityProtocolsTest(unittest.TestCase):
     def test_domain_capability_protocols_are_importable(self):
         expected = {
-            DocumentViewerApi: {
-                "open_document",
-                "open_raw_document",
-                "open_resolved_document",
-            },
             SectionGraphApi: {
                 "register_contributor",
                 "unregister_contributor",
@@ -157,7 +216,6 @@ class CapabilityProtocolsTest(unittest.TestCase):
                 "register_project_asset_type",
                 "unregister_project_asset_type",
                 "project_asset_types",
-                "read_project_asset",
                 "update_project_asset",
                 "save_project_asset",
             },
@@ -179,7 +237,6 @@ class CapabilityProtocolsTest(unittest.TestCase):
 
     def test_capability_protocols_have_explicit_api_levels(self):
         for name in (
-            "DocumentViewerApi",
             "SectionGraphApi",
             "ItemCatalogApi",
             "ItemSectionDropApi",

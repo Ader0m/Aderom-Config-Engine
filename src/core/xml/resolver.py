@@ -16,20 +16,23 @@
 from __future__ import annotations
 
 import hashlib
-import os
 import re
 import threading
 from dataclasses import dataclass
 from pathlib import Path
 
+from runtime_guard import heavy_operation
+
+from core.cache.service import CacheService
 from core.tools.fs import read_xml_text, pattern_match, normalize_path
 from core.models import LineSource
 from core.tools.cache import (
     file_stamp,
-    overlay_content_signature,
+    project_overlay_signature,
 )
 from core.tools.paths import path_key
 from core.xml.dxml import DxmlProcessor
+from core.xml.overlay import xml_overlay_scope
 from core.xml.slaxml import (
     SlaxmlParser,
     SourceRef,
@@ -57,17 +60,22 @@ _INCLUDE_QUOTED_RE = re.compile(r'"([^"]*)"')
 
 # Версия логики XML-резолва: меняется при изменении формата результата.
 XML_CACHE_VERSION = "xml-resolve-v4"
+XML_FILES_CACHE_VERSION = "xml-files-v1"
+XML_DEPS_CACHE_VERSION = "xml-deps-v1"
+XML_SCRIPTS_CACHE_VERSION = "xml-scripts-v1"
+XML_FILES_NAMESPACE = "xml.files"
+XML_DEPS_NAMESPACE = "xml.deps"
+XML_SCRIPTS_NAMESPACE = "xml.scripts"
 
 
 class _OverlayView:
     """XML-часть ProjectOverlay, подготовленная для резолвера."""
 
-    __slots__ = ("files", "virtual")
+    __slots__ = ("files", "virtual", "config_dir")
 
     def __init__(self, config_dir, overlay):
-        source_files = getattr(overlay, "source_files", None)
-        if source_files is None:
-            source_files = overlay if hasattr(overlay, "items") else {}
+        source_files = overlay.source_files if overlay is not None else {}
+        self.config_dir = normalize_path(config_dir)
         self.files = {}
         self.virtual = {}
         for path, text in (source_files or {}).items():
@@ -80,15 +88,22 @@ class _OverlayView:
                 continue
             self.files[path_key(path)] = (path, str(text or ""))
             try:
-                rel = path.relative_to(config_dir)
+                path.relative_to(self.config_dir)
             except ValueError:
                 continue
-            rel = str(rel).replace("\\", "/").lower()
-            self.virtual[rel] = path
+            self.virtual[path_key(path)] = path
 
     def path_for_relative(self, relative):
-        rel = str(relative).replace("\\", "/").lstrip("/").lower()
-        return self.virtual.get(rel)
+        rel = str(relative).replace("\\", "/").lstrip("/")
+        return self.virtual.get(path_key(self.config_dir / rel))
+
+    def virtual_names(self):
+        for path in self.virtual.values():
+            try:
+                rel = path.relative_to(self.config_dir)
+            except ValueError:
+                continue
+            yield str(rel).replace("\\", "/")
 
     def text_for(self, path):
         item = self.files.get(path_key(path))
@@ -96,25 +111,8 @@ class _OverlayView:
 
 
 def _xml_overlay_signature(overlay) -> str:
-    """Подпись только XML-части overlay.
-
-    LTX-черновики проекта не участвуют в XML-резолве, и их 40-МБ тексты
-    не должны пересчитываться при открытии XML.
-    """
-    if not overlay:
-        return ""
-    source_files = getattr(overlay, "source_files", None)
-    if source_files is None:
-        source_files = overlay if hasattr(overlay, "items") else {}
-    filtered = {}
-    for path, text in (source_files or {}).items():
-        try:
-            if Path(path).suffix.lower() != ".xml":
-                continue
-        except (TypeError, ValueError, OSError):
-            continue
-        filtered[path] = text
-    return overlay_content_signature(filtered)
+    """Подпись только XML-части overlay через канонический scope."""
+    return project_overlay_signature(xml_overlay_scope(overlay))
 
 
 class XmlResolver:
@@ -127,6 +125,7 @@ class XmlResolver:
         log=None,
         dxml=True,
         builtin_patches=True,
+        cache_service=None,
     ):
         if config_dir is None:
             raise XmlResolveError("Не задан каталог configs")
@@ -138,6 +137,7 @@ class XmlResolver:
         self._log = log or (lambda msg: None)
         self._dxml_enabled = bool(dxml)
         self.notes = []
+        self._cache_service = cache_service or CacheService()
 
         self.scripts_dir = (
             normalize_path(scripts_dir)
@@ -170,14 +170,9 @@ class XmlResolver:
             log=self._log,
             scripts_dir=self.scripts_dir,
             builtin_patches=builtin_patches and self._dxml_enabled,
+            cache_service=self._cache_service,
         )
 
-        # Список include-зависимостей файла считается чтением всех
-        # включённых XML. Это дорого повторять при каждом открытии уже
-        # собранного файла, поэтому кэшируем зависимости и проверяем их
-        # актуальность по mtime/size/ctime (см. ``_dependencies_signature``).
-        self._dep_cache = {}
-        self._dep_lock = threading.RLock()
         # Overlay — контекст одного вызова resolve_output в этом потоке.
         # Так один и тот же XmlResolver можно использовать и для
         # дискового, и для проектного резолва без гонок.
@@ -203,6 +198,10 @@ class XmlResolver:
             if (candidate / "dxml_core.script").is_file():
                 return normalize_path(candidate)
         return None
+
+    def _virtual_key(self, virtual_name) -> str:
+        rel = str(virtual_name).replace("\\", "/").lstrip("/")
+        return path_key(self.config_dir / rel)
 
     # -------------------------------------------------- имена
     def virtual_name(self, path) -> str:
@@ -293,28 +292,40 @@ class XmlResolver:
             self._log("XML: не удалось прочитать include %s: %s" % (relative, exc))
             return None
 
+    @heavy_operation("XmlResolver._all_files")
     def _all_files(self):
-        """Все файлы configs (один обход на экземпляр резолвера).
+        """Все файлы configs (один обход на снимок конфигурации).
 
         ``rglob`` по всему каталогу на каждый ``#include "*.xml"`` — слишком
-        дорого при предсборке сотен XML-файлов.
+        дорого при предсборке сотен XML-файлов. Кэш живёт в общем
+        ``CacheService`` и сбрасывается ``refresh()``.
         """
-        cache = getattr(self, "_all_files_cache", None)
-        if cache is not None:
-            return cache
+        config_key = path_key(self.config_dir)
 
-        cache = []
-        for path in self.config_dir.rglob("*"):
-            try:
-                if not path.is_file():
+        def compute():
+            cache = []
+            for path in self.config_dir.rglob("*"):
+                try:
+                    if not path.is_file():
+                        continue
+                    rel = str(path.relative_to(self.config_dir)).replace(
+                        "\\",
+                        "/",
+                    )
+                except (OSError, ValueError):
                     continue
-                rel = str(path.relative_to(self.config_dir)).replace("\\", "/")
-            except (OSError, ValueError):
-                continue
-            cache.append(rel)
-        cache.sort(key=str.lower)
-        self._all_files_cache = cache
-        return cache
+                cache.append(rel)
+            cache.sort(key=str.lower)
+            return tuple(cache)
+
+        files = self._cache_service.get_or_compute(
+            XML_FILES_NAMESPACE,
+            (XML_FILES_CACHE_VERSION, config_key),
+            compute,
+            deps=(self.config_dir,),
+            snapshot_id=config_key,
+        )
+        return list(files)
 
     def _list_include_files(self, mask: str):
         """Список файлов по маске как FS.file_list(FS_ListFiles)."""
@@ -322,7 +333,7 @@ class XmlResolver:
         names = set(self._all_files())
         view = self._overlay_view()
         if view is not None:
-            names.update(view.virtual.keys())
+            names.update(view.virtual_names())
         out = [
             rel.replace("/", "\\")
             for rel in names
@@ -349,7 +360,7 @@ class XmlResolver:
         return out
 
     def _collect_dependencies(self, virtual_name, stack, out, seen):
-        key = str(virtual_name).replace("\\", "/").lower()
+        key = self._virtual_key(virtual_name)
         if key in stack or key in seen:
             return
 
@@ -391,24 +402,42 @@ class XmlResolver:
         finally:
             stack.pop()
 
-    def _dependencies_signature(self, path) -> str:
-        cache_key = path_key(path)
+    def _dependencies_signature(self, path, overlay=None) -> str:
+        config_key = path_key(self.config_dir)
+        path_key_value = path_key(path)
+        overlay_key = _xml_overlay_signature(overlay)
+        cache_key = (
+            XML_DEPS_CACHE_VERSION,
+            config_key,
+            path_key_value,
+            overlay_key,
+        )
+        snapshot_id = overlay_key or config_key
+        cache_service = self._cache_service
 
         # Проверяем закэшированный список зависимостей по их меткам.
         # Если ни один файл не менялся, читать include-дерево заново не
         # нужно: это и есть основной расход при cache hit.
-        with self._dep_lock:
-            cached = self._dep_cache.get(cache_key)
+        cached = cache_service.get(
+            XML_DEPS_NAMESPACE,
+            cache_key,
+            snapshot_id=snapshot_id,
+        )
         if cached is not None:
             entries, signature = cached
             if all(file_stamp(dep) == stamp for dep, stamp in entries):
                 return signature
+            cache_service.discard(
+                XML_DEPS_NAMESPACE,
+                cache_key,
+                snapshot_id=snapshot_id,
+            )
 
         seen = set()
         deps = []
         for dep in self.dependency_paths(path):
             dep = Path(dep)
-            key = os.path.normcase(os.path.abspath(str(dep)))
+            key = path_key(dep)
             if key in seen:
                 continue
             seen.add(key)
@@ -425,66 +454,85 @@ class XmlResolver:
             digest.update(b"\1")
 
         signature = digest.hexdigest()
-        with self._dep_lock:
-            self._dep_cache[cache_key] = (tuple(entries), signature)
+        dep_paths = tuple(dep for _key, dep in deps)
+        cache_service.set(
+            XML_DEPS_NAMESPACE,
+            cache_key,
+            (tuple(entries), signature),
+            deps=dep_paths,
+            snapshot_id=snapshot_id,
+        )
         return signature
 
+    @heavy_operation("XmlResolver.scripts_signature")
     def scripts_signature(self) -> str:
         """Подпись dxml_core.script и всех modxml_*.script."""
-        sig = getattr(self, "_scripts_signature", None)
-        if sig is not None:
-            return sig
-
         if not self._dxml_enabled or self.scripts_dir is None:
-            self._scripts_signature = ""
             return ""
 
         scripts_dir = Path(self.scripts_dir)
-        files = []
-        core = scripts_dir / "dxml_core.script"
-        if core.is_file():
-            files.append(core)
-        try:
-            files.extend(
-                sorted(
-                    scripts_dir.glob("modxml_*.script"),
-                    key=lambda p: p.name.lower(),
+        scripts_key = path_key(scripts_dir)
+
+        def compute():
+            files = []
+            core = scripts_dir / "dxml_core.script"
+            if core.is_file():
+                files.append(core)
+            try:
+                files.extend(
+                    sorted(
+                        scripts_dir.glob("modxml_*.script"),
+                        key=lambda p: p.name.lower(),
+                    )
                 )
-            )
-        except OSError:
-            pass
+            except OSError:
+                pass
 
-        digest = hashlib.sha1()
-        for script in files:
-            key = os.path.normcase(os.path.abspath(str(script)))
-            digest.update(key.encode("utf-8", "replace"))
-            digest.update(b"\0")
-            digest.update(file_stamp(script).encode("ascii"))
-            digest.update(b"\1")
+            digest = hashlib.sha1()
+            for script in files:
+                key = path_key(script)
+                digest.update(key.encode("utf-8", "replace"))
+                digest.update(b"\0")
+                digest.update(file_stamp(script).encode("ascii"))
+                digest.update(b"\1")
+            return digest.hexdigest()
 
-        sig = digest.hexdigest()
-        self._scripts_signature = sig
-        return sig
+        return self._cache_service.get_or_compute(
+            XML_SCRIPTS_NAMESPACE,
+            (XML_SCRIPTS_CACHE_VERSION, scripts_key),
+            compute,
+            deps=(scripts_dir,),
+            snapshot_id=scripts_key,
+        )
 
     def cache_key(self, path, dxml=None, overlay=None):
         """Ключ кэша результата: файл + include-дерево + overlay + скрипты."""
         use_dxml = self._dxml_enabled if dxml is None else bool(dxml)
+        previous = getattr(self._overlay_local, "view", None)
+        if overlay is not None:
+            self._set_overlay(overlay)
+        try:
+            deps_signature = self._dependencies_signature(
+                path,
+                overlay=overlay,
+            )
+        finally:
+            self._overlay_local.view = previous
         return (
             XML_CACHE_VERSION,
             path_key(self.config_dir),
             path_key(path),
-            self._dependencies_signature(path),
+            deps_signature,
             _xml_overlay_signature(overlay),
             self.scripts_signature() if use_dxml else "",
             bool(use_dxml),
         )
 
     def refresh(self):
-        """Сбросить внутрисессионные кэши каталога/скриптов/зависимостей."""
-        self._all_files_cache = None
-        self._scripts_signature = None
-        with self._dep_lock:
-            self._dep_cache.clear()
+        """Сбросить кэши каталога/скриптов/зависимостей в CacheService."""
+        self._cache_service.clear_namespace(XML_FILES_NAMESPACE)
+        self._cache_service.clear_namespace(XML_SCRIPTS_NAMESPACE)
+        self._cache_service.clear_namespace(XML_DEPS_NAMESPACE)
 
     # -------------------------------------------------- include-сборка
     def assemble_with_origins(self, virtual_name: str):
@@ -496,7 +544,7 @@ class XmlResolver:
         return self.assemble_with_origins(virtual_name)[0]
 
     def _parse_file_with_origins(self, virtual_name: str, stack):
-        key = str(virtual_name).replace("\\", "/").lower()
+        key = self._virtual_key(virtual_name)
         if key in stack:
             raise XmlResolveError(
                 "Циклический #include: %s" % " -> ".join(stack + [key])
@@ -566,6 +614,7 @@ class XmlResolver:
         return "".join(out), origins
 
     # -------------------------------------------------- публичный API
+    @heavy_operation("XmlResolver.resolve")
     def resolve(self, virtual_name: str, dxml=None) -> str:
         text = self.assemble(virtual_name)
         use_dxml = self._dxml_enabled if dxml is None else bool(dxml)
@@ -576,6 +625,7 @@ class XmlResolver:
             )
         return text
 
+    @heavy_operation("XmlResolver.resolve_file")
     def resolve_file(self, path, dxml=None) -> str:
         return self.resolve(self.virtual_name(path), dxml=dxml)
 

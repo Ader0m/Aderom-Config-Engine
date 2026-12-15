@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import codecs
 import os
 import tempfile
 from pathlib import Path
@@ -185,17 +186,30 @@ class PatchWriter:
 
                 destination.parent.mkdir(parents=True, exist_ok=True)
 
-                if file.data is not None:
-                    data = bytes(file.data)
-                else:
-                    data = file.text.encode(file.encoding, errors="strict")
                 fd, temp_name = tempfile.mkstemp(
                     prefix=".ace_patch_",
                     suffix=".tmp",
                     dir=str(destination.parent),
                 )
                 with os.fdopen(fd, "wb") as handle:
-                    handle.write(data)
+                    if file.data is not None:
+                        handle.write(memoryview(file.data))
+                    else:
+                        # Большой текст пишем потоково: не материализуем
+                        # вторую полную bytes-копию файла в памяти.
+                        encoder = codecs.getincrementalencoder(
+                            file.encoding
+                        )(errors="strict")
+                        text = str(file.text or "")
+                        step = 1024 * 1024
+                        for offset in range(0, len(text), step):
+                            chunk = text[offset : offset + step]
+                            encoded = encoder.encode(chunk)
+                            if encoded:
+                                handle.write(encoded)
+                        tail = encoder.encode("", final=True)
+                        if tail:
+                            handle.write(tail)
 
                 prepared.append((Path(temp_name), destination))
 

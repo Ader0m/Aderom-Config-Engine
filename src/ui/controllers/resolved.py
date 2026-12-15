@@ -13,24 +13,33 @@ from app.documents import (
     ResolvedDocumentSession,
     FieldEditIntent,
     LineEditIntent,
+    PreparedFieldEdit,
+    PreparedLineEdit,
     RedoIntent,
     RenameFieldIntent,
     ReplaceTextIntent,
     ResetIntent,
     UndoIntent,
     FIELD_EDIT_PROCESS_MIN_CHARS,
+    apply_line_edit as apply_document_line_edit,
     prepare_field_edit,
-    prepare_field_edit_job,
+    prepare_field_edit_target_job,
     prepare_line_edit,
+    prepare_line_edit_target_job,
 )
 from app.projects import ProjectError
 from PyQt5.QtCore import QTimer
 from sdk.features.items import ItemCardRequest
-from sdk.features.documents import ResolvedDraftInfo
+from sdk.features.documents import (
+    ResolvedDraftInfo,
+    normalize_document_format,
+)
 from sdk.contracts.events import Events, PLATFORM_OWNER
 
+from ..platform.task_runner import TaskRunnerMixin
 
-class ResolvedDocumentMixin:
+
+class ResolvedDocumentMixin(TaskRunnerMixin):
     """Операции над живыми resolved-документами."""
 
     def _on_project_changed(self, payload):
@@ -197,7 +206,7 @@ class ResolvedDocumentMixin:
         overlay = self.project_overlay()
         project_id = str(getattr(self.project.active, "id", ""))
         title = "[Res]%s" % path.name
-        document_format = "xml" if is_xml else "ltx"
+        document_format = self._resolved_document_format(path)
 
         def work(log):
             if is_xml:
@@ -272,29 +281,38 @@ class ResolvedDocumentMixin:
             setter = getattr(current, "set_editable", None)
             if callable(setter):
                 setter(self.can_edit_documents())
-            self._reload_resolved_view(
+            self.refresh_resolved_view(
                 current,
                 document.current_text,
                 document.line_sources,
                 document.root_path,
                 change_ranges=self._resolved_change_ranges(document.tab_id),
+                dirty=document.is_dirty,
             )
-            current.set_dirty_state(document.is_dirty)
             editor.set_tab_dirty(tab_id, document.is_dirty)
             set_tab_busy = getattr(editor, "set_tab_busy", None)
             if callable(set_tab_busy):
                 set_tab_busy(tab_id, False)
             self.log("Проект: вкладка обновлена из проекта: %s" % title)
 
-        self.tasks.run(
+        launched = self._run_task(
             work,
-            on_done=done,
+            done,
             on_log=self.log,
             operation_key="platform.documents.reload:%s" % tab_id,
             title="Обновление документа: %s" % title,
             owner=PLATFORM_OWNER,
+            on_error=lambda exc: self.log(
+                "Не удалось запустить обновление документа %s: %s"
+                % (title, exc)
+            ),
         )
-        return True
+        return launched is not False
+
+    @staticmethod
+    def _resolved_document_format(root_path, document_format=None):
+        """Формат resolved-документа (единый алгоритм SDK)."""
+        return normalize_document_format(root_path, document_format)
 
     def _ensure_resolved_document(
         self,
@@ -304,7 +322,7 @@ class ResolvedDocumentMixin:
         text="",
         line_sources=(),
         retain=False,
-        document_format="ltx",
+        document_format=None,
     ):
         """Вернуть живой документ, создав его из черновика или текста."""
         tab_id = str(tab_id or "")
@@ -332,6 +350,10 @@ class ResolvedDocumentMixin:
             if root_path is None:
                 return None
 
+            document_format = self._resolved_document_format(
+                root_path,
+                document_format,
+            )
             document = ResolvedDocumentSession(
                 tab_id,
                 root_path,
@@ -358,68 +380,6 @@ class ResolvedDocumentMixin:
             document.retain()
         return document
 
-    def ensure_resolved_document(
-        self,
-        tab_id,
-        root_path,
-        title="",
-        text="",
-        line_sources=(),
-        document_format="ltx",
-        owner=None,
-    ):
-        """Публичная точка создания/получения документа для модулей."""
-        if not self._check_resolved_owner(tab_id, owner):
-            return None
-        document = self._ensure_resolved_document(
-            tab_id,
-            root_path=root_path,
-            title=title,
-            text=text,
-            line_sources=line_sources,
-            document_format=document_format,
-        )
-        if (
-            document is not None
-            and text
-            and not document.is_dirty
-            and not document.has_changes
-            and str(text) != document.current_text
-        ):
-            # Свежий резолв (например, после создания нового файла)
-            # обновляет только чистый документ без сохранённых правок.
-            if self.project.is_active:
-                try:
-                    self.project.remove_resolved_draft(document.tab_id)
-                except Exception:
-                    pass
-            document.apply(
-                ResetIntent(
-                    text,
-                    line_sources=line_sources,
-                    saved_text=text,
-                    original_text=text,
-                    persist=False,
-                )
-            )
-            view = (
-                self.window.editor.get_tab(document.tab_id)
-                if self.window is not None
-                else None
-            )
-            if view is not None and hasattr(view, "set_content"):
-                self._reload_resolved_view(
-                    view,
-                    document.current_text,
-                    document.line_sources,
-                    document.root_path,
-                    change_ranges=self._resolved_change_ranges(
-                        document.tab_id
-                    ),
-                )
-                view.set_dirty_state(False)
-        return document
-
     def _resolved_change_ranges(self, tab_id):
         if not self.project.is_active:
             return None
@@ -434,43 +394,37 @@ class ResolvedDocumentMixin:
         ):
             # Карта могла не посчитаться линейным diff на большом тексте.
             # Фоновая задача пересчитает её семантически и обновит вид.
-            self._schedule_resolved_change_map(tab_id)
+            self._schedule_change_map("resolved", tab_id)
         return ranges
 
-    @staticmethod
-    def _reload_resolved_view(
+    def refresh_resolved_view(
+        self,
         view,
         text,
         line_sources,
         root_path,
         change_ranges=None,
+        sources_visible=None,
+        dirty=None,
     ):
-        """Перезалить текст вкладки, сохранив прокрутку и курсор."""
-        widget = getattr(view, "editor", None)
-        first_line = 0
-        cursor = (0, 0)
-        if widget is not None:
-            try:
-                first_line = widget.firstVisibleLine()
-                cursor = widget.getCursorPosition()
-            except Exception:
-                pass
+        """Канонический вход обновления resolved-вкладки.
 
-        view.set_content(
+        Используется открытием, синхронизацией и перезагрузкой проекта:
+        сохраняет ``change_ranges``, ``sources_visible``, dirty и viewport.
+        """
+        if view is None:
+            return False
+        view.refresh_resolved_view(
             text,
             line_sources,
             root_path,
             change_ranges=change_ranges,
+            sources_visible=sources_visible,
+            dirty=dirty,
         )
+        return True
 
-        if widget is not None:
-            try:
-                widget.setFirstVisibleLine(first_line)
-                widget.setCursorPosition(cursor[0], cursor[1])
-            except Exception:
-                pass
-
-    def _persist_resolved_document(self, document):
+    def _persist_resolved_document(self, document, *, mark_preview_stale=True):
         if not self.project.is_active:
             return False
         try:
@@ -491,7 +445,8 @@ class ResolvedDocumentMixin:
 
         # Кеш резолва не сбрасываем: правка ещё не сохранена, а ключ
         # учитывает overlay. Инвалидация выполняется при сохранении.
-        self._mark_patch_preview_stale()
+        if mark_preview_stale:
+            self._mark_patch_preview_stale()
         try:
             self._update_project_status()
         except Exception as exc:
@@ -499,55 +454,25 @@ class ResolvedDocumentMixin:
         return True
 
     def _save_resolved_document_state(self, document):
+        """Сохранить документ только через общую очередь проекта.
+
+        Запись resolved JSON выполняет фоновый проход
+        ``request_project_save``; здесь нельзя вызывать прямой
+        ``save_resolved_draft`` в обход очереди.
+        """
         if not self.project.is_active:
             self.set_status(
                 "Создайте проект, чтобы сохранять изменения",
                 7000,
             )
             return False
-        try:
-            self.project.save_resolved_draft(
-                document.tab_id,
-                document.current_text,
-                defer_change_map=True,
-            )
-        except ProjectError as exc:
-            self.show_error(str(exc))
-            return False
-        self._schedule_resolved_change_map(document.tab_id)
-
-        try:
-            self._invalidate_paths(
-                [document.root_path],
-                mark_preview_stale=False,
-            )
-        except Exception as exc:
-            self.log("Проект: не удалось сбросить кэш резолва: %s" % exc)
-
-        if self.window is not None:
-            try:
-                self.window.editor.mark_tab_clean(
-                    document.tab_id,
-                    document.current_text,
-                )
-            except Exception as exc:
-                self.log("Проект: не удалось обновить вкладку: %s" % exc)
-
-        self.set_status("Resolved сохранён в проекте", 5000)
-        self.log(
-            "Проект: сохранён resolved-черновик %s" % document.tab_id
-        )
-        try:
-            self._update_project_status()
-        except Exception as exc:
-            self.log("Проект: не удалось обновить статус: %s" % exc)
-        return True
+        return bool(self.save_resolved_document(document.tab_id))
 
     def resolved_document(self, tab_id):
         """Живой документ по id вкладки (или ``None``)."""
         return self._resolved_documents.get(str(tab_id or ""))
 
-    def _get_or_restore_document(self, tab_id, document_format="ltx"):
+    def _get_or_restore_document(self, tab_id, document_format=None):
         """Документ из реестра или восстановленный из черновика проекта."""
         tab_id = str(tab_id or "")
         document = self._resolved_documents.get(tab_id)
@@ -566,7 +491,10 @@ class ResolvedDocumentMixin:
             draft.title,
             draft.current_text,
             draft.line_sources,
-            document_format=document_format,
+            document_format=self._resolved_document_format(
+                draft.root_path,
+                document_format,
+            ),
         )
 
     def has_resolved_document(self, tab_id):
@@ -832,6 +760,43 @@ class ResolvedDocumentMixin:
             section = job.get("section", "")
 
             def work(_log):
+                executor = getattr(self, "process_executor", None)
+                if (
+                    executor is not None
+                    and len(text) >= FIELD_EDIT_PROCESS_MIN_CHARS
+                ):
+                    target = executor.map(
+                        prepare_line_edit_target_job,
+                        [(text, action, line_number, body, section)],
+                        chunksize=1,
+                        label="Правка строки документа",
+                    )[0]
+                    if target.action == "replace":
+                        return PreparedLineEdit(
+                            action=target.action,
+                            line_number=target.line_number,
+                            body=target.body,
+                            new_text=target.new_text,
+                            new_sources=sources,
+                            parsed=None,
+                            section=target.section,
+                        )
+                    new_text, new_sources = apply_document_line_edit(
+                        text,
+                        sources,
+                        target.action,
+                        target.line_number,
+                        target.body,
+                    )
+                    return PreparedLineEdit(
+                        action=target.action,
+                        line_number=target.line_number,
+                        body=target.body,
+                        new_text=new_text,
+                        new_sources=new_sources,
+                        parsed=None,
+                        section=target.section,
+                    )
                 return prepare_line_edit(
                     text,
                     sources,
@@ -872,21 +837,32 @@ class ResolvedDocumentMixin:
                     and needs_parse
                     and len(text) >= FIELD_EDIT_PROCESS_MIN_CHARS
                 ):
-                    payload = (
-                        text,
-                        sources,
-                        section,
-                        key,
-                        value,
-                        old_key,
-                        parsed,
-                    )
-                    return executor.map(
-                        prepare_field_edit_job,
-                        [payload],
+                    target = executor.map(
+                        prepare_field_edit_target_job,
+                        [(text, section, key, value, old_key)],
                         chunksize=1,
                         label="Правка документа",
                     )[0]
+                    if target.action == "replace":
+                        new_text = target.new_text
+                        new_sources = sources
+                    else:
+                        new_text, new_sources = apply_document_line_edit(
+                            text,
+                            sources,
+                            target.action,
+                            target.line_number,
+                            target.body,
+                        )
+                    return PreparedFieldEdit(
+                        action=target.action,
+                        line_number=target.line_number,
+                        body=target.body,
+                        new_text=new_text,
+                        new_sources=new_sources,
+                        parsed=None,
+                        section=target.section,
+                    )
                 return prepare_field_edit(
                     text,
                     sources,
@@ -913,16 +889,19 @@ class ResolvedDocumentMixin:
                 error,
             )
 
-        try:
-            self.tasks.run(
-                work,
-                on_done=done,
-                operation_key=operation_key,
-                title=title,
-                owner=PLATFORM_OWNER,
-            )
-        except Exception as exc:
-            self._finish_resolved_edit(tab_id, job, False, str(exc))
+        self._run_task(
+            work,
+            done,
+            operation_key=operation_key,
+            title=title,
+            owner=PLATFORM_OWNER,
+            on_error=lambda exc: self._finish_resolved_edit(
+                tab_id,
+                job,
+                False,
+                str(exc),
+            ),
+        )
 
     def _apply_resolved_edit_sync(self, document, job):
         tab_id = document.tab_id
@@ -1211,61 +1190,76 @@ class ResolvedDocumentMixin:
         if editor is None:
             return
 
-        getter = getattr(editor, "get_tab", None)
-        view = getter(tab_id) if callable(getter) else None
-        if view is None or not hasattr(view, "set_content"):
+        view = editor.get_tab(str(tab_id or ""))
+        if view is None:
             return
 
-        first_line = 0
-        cursor = (0, 0)
-        widget = getattr(view, "editor", None)
-        if widget is not None:
-            try:
-                first_line = widget.firstVisibleLine()
-                cursor = widget.getCursorPosition()
-            except Exception:
-                pass
-
-        view.set_content(
-            text,
-            line_sources,
-            root_path,
+        effective_text = (
+            document.current_text if document is not None else text
+        )
+        effective_sources = (
+            document.line_sources if document is not None else line_sources
+        )
+        effective_root = (
+            document.root_path if document is not None else root_path
+        )
+        self.refresh_resolved_view(
+            view,
+            effective_text,
+            effective_sources,
+            effective_root,
             change_ranges=(
                 self._resolved_change_ranges(document.tab_id)
                 if document is not None
                 else None
             ),
+            dirty=document.is_dirty if document is not None else None,
         )
-        if document is not None:
-            view.set_dirty_state(document.is_dirty)
 
-        if widget is not None:
-            try:
-                widget.setFirstVisibleLine(first_line)
-                widget.setCursorPosition(cursor[0], cursor[1])
-            except Exception:
-                pass
 
+    def _resolved_open_request_id(self, root_path, request_id=None):
+        """request_id только этого открытия, не чужого запроса."""
+        resolved = int(
+            self._resolve_file_request_id(
+                root_path,
+                request_id,
+                claim=False,
+            )
+            or 0
+        )
+        if resolved:
+            pending = self._pending_file_actions.get(resolved)
+            if pending is not None and pending[0] != self._path_key(root_path):
+                return 0
+        return resolved
 
     def open_resolved_tab(self, tab_id, title, text, line_sources, root_path,
-                          line_number=None, request_id=None, owner=None):
-        """Открыть (или сфокусировать) вкладку живого resolved-документа."""
-        if self.window is None:
-            return
+                          line_number=None, request_id=None, owner=None,
+                          document_format=None):
+        """Единый вход открытия/фокуса resolved-вкладки (LTX и XML).
 
-        request_id = self._resolve_file_request_id(
-            root_path,
-            request_id,
-            claim=True,
-        )
+        ``document_format`` — ``"ltx"``/``"xml"``; ``None`` определяется
+        по пути. Существующая вкладка сохраняет карту изменений,
+        видимость источников, dirty и viewport.
+        """
+        if self.window is None:
+            return False
+
         tab_id = str(tab_id or "")
         if not self._check_resolved_open(tab_id, owner):
             return False
+        document_format = self._resolved_document_format(
+            root_path,
+            document_format,
+        )
         existing_widget = self.window.editor.get_tab(tab_id)
         from ..editor import ResolvedView
 
         if isinstance(existing_widget, ResolvedView):
-            document = self._get_or_restore_document(tab_id)
+            document = self._get_or_restore_document(
+                tab_id,
+                document_format=document_format,
+            )
             if document is None:
                 document = self._ensure_resolved_document(
                     tab_id,
@@ -1273,10 +1267,13 @@ class ResolvedDocumentMixin:
                     title=title,
                     text=text,
                     line_sources=line_sources,
+                    document_format=document_format,
                 )
+            refreshed = False
             if document is not None:
                 if existing_widget.document is not document:
                     existing_widget.bind_document(document)
+                    document_format = document.document_format
                 if (
                     not document.is_dirty
                     and not document.has_changes
@@ -1293,29 +1290,43 @@ class ResolvedDocumentMixin:
                             persist=False,
                         )
                     )
-                    self._reload_resolved_view(
+                    self.refresh_resolved_view(
                         existing_widget,
                         document.current_text,
                         document.line_sources,
                         document.root_path,
                         change_ranges=self._resolved_change_ranges(tab_id),
+                        dirty=document.is_dirty,
                     )
-                    existing_widget.set_dirty_state(False)
-            existing_widget.set_change_ranges(
-                self._resolved_change_ranges(tab_id)
+                    refreshed = True
+            if not refreshed:
+                if document is not None:
+                    existing_widget.set_dirty_state(document.is_dirty)
+                existing_widget.set_change_ranges(
+                    self._resolved_change_ranges(tab_id)
+                )
+            if document is None or not document.is_xml:
+                self._wire_section_card(existing_widget, tab_id)
+            effective_root = (
+                document.root_path
+                if document is not None and document.root_path is not None
+                else root_path
             )
-            self._wire_section_card(existing_widget, tab_id)
-            self.window.editor.open_tab(
+            request_id = self._resolved_open_request_id(
+                effective_root,
+                request_id,
+            )
+            opened = self.window.editor.open_tab(
                 tab_id,
                 title,
                 existing_widget,
-                source_path=str(root_path),
+                source_path=str(effective_root),
                 request_id=request_id,
                 owner=self._editor_tab_owner(tab_id, owner),
             )
-            if line_number is not None:
+            if opened and line_number is not None:
                 existing_widget.goto_line(int(line_number))
-            return
+            return bool(opened)
 
         document = self._ensure_resolved_document(
             tab_id,
@@ -1323,12 +1334,13 @@ class ResolvedDocumentMixin:
             title=title,
             text=text,
             line_sources=line_sources,
+            document_format=document_format,
         )
         if document is None:
             self.show_error(
                 "Не удалось открыть resolved-документ: %s" % tab_id
             )
-            return
+            return False
 
         started = time.perf_counter()
         view = ResolvedView(
@@ -1337,26 +1349,45 @@ class ResolvedDocumentMixin:
         )
 
         view.set_editable(self.can_edit_documents())
-        view.set_content(
+        self.refresh_resolved_view(
+            view,
             document.current_text,
             document.line_sources,
             document.root_path,
             change_ranges=self._resolved_change_ranges(tab_id),
+            sources_visible=(
+                any(src is not None for src in document.line_sources)
+                if document.is_xml
+                else True
+            ),
+            dirty=document.is_dirty,
         )
         view.bind_document(document)
-        view.set_dirty_state(document.is_dirty)
         content_elapsed = time.perf_counter() - started
 
         view.source_activated.connect(
-            lambda path, search: self.request_open_file_with_search(path, search)
-        )
-        view.source_raw_activated.connect(
-            lambda path, search: self.request_open_file_raw_with_search(
+            lambda path, search: self.open_document(
                 path,
-                search,
+                context="view",
+                search=search,
             )
         )
-        view.diagnostic.connect(lambda msg: self.log("[resolved] %s" % msg))
+        view.source_raw_activated.connect(
+            lambda path, search: self.open_document(
+                path,
+                context="edit",
+                raw=True,
+                search=search,
+            )
+        )
+        diagnostic_prefix = (
+            "[xml-resolved]" if document.is_xml else "[resolved]"
+        )
+        view.diagnostic.connect(
+            lambda msg, prefix=diagnostic_prefix: self.log(
+                "%s %s" % (prefix, msg)
+            )
+        )
         view.diagnostic.connect(lambda msg: self.set_status(msg, 8000))
         view.lexer_status.connect(self.on_lexer_status)
         view.save_requested.connect(
@@ -1368,32 +1399,48 @@ class ResolvedDocumentMixin:
                 dirty,
             )
         )
-        view.item_requested.connect(
-            lambda section, tid=tab_id, v=view: self._request_item_card(
-                tid,
-                section,
-                v.cursor_line(),
+        if not document.is_xml:
+            view.item_requested.connect(
+                lambda section, tid=tab_id, v=view: self._request_item_card(
+                    tid,
+                    section,
+                    v.cursor_line(),
+                )
             )
-        )
-        self._wire_section_card(view, tab_id)
+            self._wire_section_card(view, tab_id)
 
+        effective_root = (
+            document.root_path if document.root_path is not None else root_path
+        )
+        request_id = self._resolved_open_request_id(
+            effective_root,
+            request_id,
+        )
         started = time.perf_counter()
-        self.window.editor.open_tab(
+        opened = self.window.editor.open_tab(
             tab_id,
             title,
             view,
-            source_path=root_path,
+            source_path=str(effective_root),
             request_id=request_id,
             owner=self._editor_tab_owner(tab_id, owner),
         )
         tab_elapsed = time.perf_counter() - started
-        self._log_slow_view("resolved", title, content_elapsed, tab_elapsed)
+        self._log_slow_view(
+            "xml-resolved" if document.is_xml else "resolved",
+            title,
+            content_elapsed,
+            tab_elapsed,
+        )
+        if not opened:
+            return False
 
         if document.is_dirty:
             self.window.editor.set_tab_dirty(tab_id, True)
 
         if line_number is not None:
             view.goto_line(int(line_number))
+        return True
 
     def _request_item_card(self, tab_id, section, line_number):
         self.dispatch_action(
@@ -1436,157 +1483,23 @@ class ResolvedDocumentMixin:
                 draft.title,
                 draft.current_text,
                 draft.line_sources,
+                document_format=self._resolved_document_format(
+                    draft.root_path
+                ),
             )
         if document is None:
             return False
 
-        self.open_resolved_tab(
-            tab_id,
-            document.title,
-            document.current_text,
-            document.line_sources,
-            document.root_path,
-            line_number=line_number,
-            owner=owner,
-        )
-        return True
-
-    def open_xml_resolved_tab(self, tab_id, title, text, root_path,
-                              line_sources=None, line_number=None,
-                              request_id=None, owner=None):
-        """Открыть XML-резолв в отдельной вкладке с панелью источников."""
-        if self.window is None:
-            return
-        if not self._check_resolved_open(tab_id, owner):
-            return False
-        from ..editor import ResolvedView
-
-        request_id = self._resolve_file_request_id(
-            root_path,
-            request_id,
-            claim=True,
-        )
-        sources = list(line_sources or [])
-        has_sources = any(src is not None for src in sources)
-        started = time.perf_counter()
-
-        document = self._get_or_restore_document(
-            tab_id,
-            document_format="xml",
-        )
-        if document is None:
-            document = self._ensure_resolved_document(
+        return bool(
+            self.open_resolved_tab(
                 tab_id,
-                root_path=root_path,
-                title=title,
-                text=text,
-                line_sources=sources,
-                document_format="xml",
-            )
-        if document is None:
-            self.show_error(
-                "Не удалось открыть XML-resolved-документ: %s" % tab_id
-            )
-            return
-
-        existing_widget = self.window.editor.get_tab(tab_id)
-        if isinstance(existing_widget, ResolvedView):
-            if existing_widget.document is not document:
-                existing_widget.bind_document(document)
-            if (
-                not document.is_dirty
-                and not document.has_changes
-                and str(text) != document.current_text
-            ):
-                if self.project.is_active:
-                    # Свежий XML-резолв заменяет только чистый черновик.
-                    try:
-                        self.project.remove_resolved_draft(tab_id)
-                    except Exception:
-                        pass
-                document.apply(
-                    ResetIntent(
-                        text,
-                        line_sources=sources,
-                        saved_text=text,
-                        original_text=text,
-                        persist=False,
-                    )
-                )
-                self._reload_resolved_view(
-                    existing_widget,
-                    document.current_text,
-                    document.line_sources,
-                    document.root_path,
-                    change_ranges=self._resolved_change_ranges(tab_id),
-                )
-            existing_widget.set_dirty_state(document.is_dirty)
-            existing_widget.set_change_ranges(
-                self._resolved_change_ranges(tab_id)
-            )
-            self.window.editor.open_tab(
-                tab_id,
-                title,
-                existing_widget,
-                source_path=str(root_path),
-                request_id=request_id,
-                owner=self._editor_tab_owner(tab_id, owner),
-            )
-            if line_number is not None:
-                existing_widget.goto_line(int(line_number))
-            return
-
-        view = ResolvedView(
-            hint_attach=self.attach_text_hints,
-            lexer_operation=self.on_lexer_operation,
-        )
-
-        view.set_editable(self.can_edit_documents())
-        view.set_content(
-            document.current_text,
-            document.line_sources,
-            str(document.root_path),
-            sources_visible=has_sources,
-            change_ranges=self._resolved_change_ranges(tab_id),
-        )
-        view.bind_document(document)
-        view.set_dirty_state(document.is_dirty)
-        content_elapsed = time.perf_counter() - started
-
-        view.source_activated.connect(
-            lambda path, search: self.request_open_file_with_search(path, search)
-        )
-        view.source_raw_activated.connect(
-            lambda path, search: self.request_open_file_raw_with_search(path, search)
-        )
-        view.diagnostic.connect(lambda msg: self.log("[xml-resolved] %s" % msg))
-        view.diagnostic.connect(lambda msg: self.set_status(msg, 8000))
-        view.lexer_status.connect(self.on_lexer_status)
-        view.save_requested.connect(
-            lambda tid=tab_id: self.save_resolved_document(tid)
-        )
-        view.dirty_changed.connect(
-            lambda dirty, tid=tab_id: self.window.editor.set_tab_dirty(
-                tid,
-                dirty,
+                document.title,
+                document.current_text,
+                document.line_sources,
+                document.root_path,
+                line_number=line_number,
+                owner=owner,
+                document_format=document.document_format,
             )
         )
-
-        started = time.perf_counter()
-        self.window.editor.open_tab(
-            tab_id,
-            title,
-            view,
-            source_path=str(root_path),
-            request_id=request_id,
-            owner=self._editor_tab_owner(tab_id, owner),
-        )
-        tab_elapsed = time.perf_counter() - started
-        self._log_slow_view("xml-resolved", title, content_elapsed, tab_elapsed)
-
-        if document.is_dirty:
-            self.window.editor.set_tab_dirty(tab_id, True)
-
-        if line_number is not None:
-            view.goto_line(int(line_number))
 

@@ -222,12 +222,21 @@ class ProjectPreviewBuilderTest(unittest.TestCase):
     def test_invalidate_clears_cache(self):
         builder = _builder()
         builder._cached_preview_items(("key",), lambda: ("value",))
-        self.assertTrue(builder._preview_cache)
+        self.assertEqual(
+            builder._cache_service.namespace_entry_count(
+                builder.PREVIEW_CACHE_NAMESPACE,
+            ),
+            1,
+        )
 
         builder.invalidate()
 
-        self.assertFalse(builder._preview_cache)
-        self.assertEqual(builder._preview_cache_chars, 0)
+        self.assertEqual(
+            builder._cache_service.namespace_entry_count(
+                builder.PREVIEW_CACHE_NAMESPACE,
+            ),
+            0,
+        )
 
 
 class PreviewItemPlanRangesTest(unittest.TestCase):
@@ -368,7 +377,12 @@ class ServicePreviewBuilderTest(unittest.TestCase):
 
             service.invalidate_preview_cache()
 
-            self.assertFalse(builder._preview_cache)
+            self.assertEqual(
+                builder._cache_service.namespace_entry_count(
+                    builder.PREVIEW_CACHE_NAMESPACE,
+                ),
+                0,
+            )
 
 
 if __name__ == "__main__":

@@ -41,7 +41,7 @@ class OggSectionGraphContributor:
                 )
             )
             return
-        self.ctx.ui.open_file(target)
+        self.ctx.ui.open_document(Path(target), context="view")
 
     def __call__(self, request):
         graph = getattr(request, "graph", None)
@@ -79,7 +79,6 @@ class OggSectionGraphContributor:
                 for reference in found_refs
             }
             vfs_refs = self._vfs_references(
-                services,
                 graph,
                 request.section_name,
                 sounds_root,
@@ -120,7 +119,7 @@ class OggSectionGraphContributor:
             key_fn=self.ctx.paths.key,
         )
 
-    def _vfs_references(self, services, graph, section_name, sounds_root):
+    def _vfs_references(self, graph, section_name, sounds_root):
         """РЎСЃС‹Р»РєРё РёР· РІСЃРµС… VFS-С„Р°Р№Р»РѕРІ, РіРґРµ РІСЃС‚СЂРµС‡Р°РµС‚СЃСЏ СЃРµРєС†РёСЏ."""
         paths = []
         root = getattr(graph, "root", None)
@@ -145,15 +144,9 @@ class OggSectionGraphContributor:
                 continue
             seen.add(key)
             try:
-                text = services.read_text(path)
+                text = self.ctx.documents.read_effective_text(path).text
             except Exception:
-                try:
-                    text = path.read_text(
-                        encoding="utf-8",
-                        errors="replace",
-                    )
-                except Exception:
-                    continue
+                continue
             references.extend(
                 extract_sound_references(
                     text,

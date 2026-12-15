@@ -5,6 +5,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from core.tools.paths import path_key
+
 
 class CacheControl:
     """Явные операции инвалидации поверх узких сервисов ядра."""
@@ -36,11 +38,23 @@ class CacheControl:
         """Сбросить только резолвер/XML/граф, не трогая локализацию."""
         self.prebuild.mark_stale()
         self.resolve.invalidate_cache()
+        if self.cache_service is not None:
+            for namespace in (
+                "xml",
+                "xml.files",
+                "xml.deps",
+                "xml.scripts",
+            ):
+                self.cache_service.clear_namespace(namespace)
         self.graph.clear_cache()
 
     def invalidate_paths(self, roots):
         """Инвалидировать кэш только для заданных корней."""
-        roots = {Path(path) for path in (roots or ())}
+        by_key = {}
+        for path in (roots or ()):
+            item = Path(path)
+            by_key.setdefault(path_key(item), item)
+        roots = set(by_key.values())
         self.prebuild.mark_stale(roots or None)
         if roots:
             self.resolve.invalidate_roots(roots)

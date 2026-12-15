@@ -33,6 +33,11 @@ class OverlayBuilderTest(unittest.TestCase):
             self.assertEqual(overlay.source_files, {})
             self.assertEqual(overlay.resolved_edits, {})
             self.assertEqual(overlay.new_files, frozenset())
+            self.assertTrue(overlay.revision_token)
+            self.assertEqual(
+                overlay.revision_token,
+                overlay.revision,
+            )
 
     def test_maps_drafts_resolved_and_new_files(self):
         with tempfile.TemporaryDirectory() as d:
@@ -123,7 +128,9 @@ class OverlayBuilderTest(unittest.TestCase):
                 first.source_files,
                 second.source_files,
             )
-            self.assertNotEqual(
+            # Подпись канонически зависит от содержимого: тот же overlay
+            # после сброса кэша даёт тот же токен.
+            self.assertEqual(
                 first.revision_token,
                 second.revision_token,
             )

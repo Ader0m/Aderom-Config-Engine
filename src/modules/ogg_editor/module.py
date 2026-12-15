@@ -40,6 +40,7 @@ from .sections import (
     section_label,
 )
 from .sound_types_ui import configure_theme as configure_sound_type_theme
+from .tasks import TaskRunnerMixin
 
 
 OGG_SAVE_SETTING = ProjectSetting(
@@ -83,17 +84,21 @@ class _OggEditorProvider:
         self._module = module
 
     def open_file(self, path) -> None:
-        self._module.open_file(path)
+        self._module._open_via_router(path)
 
     def add_file(self) -> None:
         self._module.add_file()
 
 
-class OggEditorModule(ModuleBase):
+class OggEditorModule(TaskRunnerMixin, ModuleBase):
     WINDOW_KEY = "ogg_editor.window"
     WINDOW_COMMAND = "ogg_editor.window"
     OPEN_COMMAND = "ogg_editor.open"
     ADD_COMMAND = "ogg_editor.add"
+
+    def __init__(self):
+        super().__init__()
+        self._saved_revisions = {}
 
     def init(self, ctx):
         super().init(ctx)
@@ -112,6 +117,7 @@ class OggEditorModule(ModuleBase):
         self._section_graph_handle = None
         self._dragdrop_enabled = False
         self._suspend_refresh = False
+        self._saved_revisions = {}
 
         self._subs.append(
             ctx.events.subscribe(Events.TREE_READY, self._on_tree_ready)
@@ -220,7 +226,7 @@ class OggEditorModule(ModuleBase):
         ctx.ui.register_open_handler(SoundOpenHandler(self))
         ctx.ui.register_tree_context_action(
             "Открыть в редакторе .ogg",
-            self.open_file,
+            self._open_via_router,
             predicate=_is_ogg,
         )
 
@@ -290,7 +296,7 @@ class OggEditorModule(ModuleBase):
         if self._window is None:
             self._window = OggExplorerWindow(
                 self.ctx,
-                on_open=self.open_file,
+                on_open=self._open_via_router,
                 on_add=self.add_file,
                 on_multi_edit=self.multi_edit,
                 on_edit_field=self.edit_file_params,
@@ -323,41 +329,43 @@ class OggEditorModule(ModuleBase):
             self._window.set_game_root(self._game_root())
 
     # ------------------------------------------------------------ открытие
+    def _open_via_router(self, path):
+        """Открыть звук через общий маршрутизатор обработчиков."""
+        return self.ctx.ui.open_document(Path(path), context="view")
+
     def open_file(self, path):
         path = Path(path)
         if not _is_ogg(path):
-            return
+            return False
 
         tab_id = "ogg_editor." + hashlib.sha1(
             self.ctx.paths.key(path).encode("utf-8", "replace")
         ).hexdigest()[:16]
+        spec = TabSpec(
+            id=tab_id,
+            title=path.name,
+            kind="document_tab",
+            source_path=path,
+            request_id=int(
+                self.ctx.ui.current_file_request_id() or 0
+            ),
+            close_policy="ask_if_dirty",
+        )
 
         existing = self._tabs.get(tab_id)
         if existing is not None:
-            self.ctx.ui.open_tab(
-                TabSpec(
-                    id=tab_id,
-                    title=path.name,
-                    kind="document_tab",
-                    source_path=path,
-                    close_policy="ask_if_dirty",
-                ),
-                existing,
-            )
-            return
+            return bool(self.ctx.ui.open_tab(spec, existing))
 
         widget = OggEditorTab(self.ctx, tab_id, path)
         self._tabs[tab_id] = widget
-        self.ctx.ui.open_tab(
-            TabSpec(
-                id=tab_id,
-                title=path.name,
-                kind="document_tab",
-                source_path=path,
-                close_policy="ask_if_dirty",
-            ),
-            widget,
-        )
+        opened = bool(self.ctx.ui.open_tab(spec, widget))
+        if not opened:
+            self._tabs.pop(tab_id, None)
+            try:
+                widget.dispose()
+            except Exception:
+                pass
+        return opened
 
     def _on_tab_closed(self, tab_id):
         widget = self._tabs.pop(str(tab_id), None)
@@ -392,7 +400,10 @@ class OggEditorModule(ModuleBase):
             return
 
         def read_work(_log):
-            data = Path(source).read_bytes()
+            effective = self.ctx.documents.read_effective_bytes(source)
+            if not effective.exists:
+                raise FileNotFoundError(str(source))
+            data = effective.data
             validate_crc(data)
             read_comments(data)
             return data
@@ -411,6 +422,7 @@ class OggEditorModule(ModuleBase):
             operation_key="ogg_editor.add:%s"
             % self.ctx.paths.key(source),
             title="OGG: добавление %s" % Path(source).name,
+            on_error=lambda exc: read_done(None, exc),
         )
 
     def _add_loaded_file(self, source, game_root, data):
@@ -468,15 +480,14 @@ class OggEditorModule(ModuleBase):
             if answer != QMessageBox.Yes:
                 return
 
-        if not self.ctx.projects.update_project_asset(target, data):
+        # Импорт — уже готовое изменение: один вызов обновляет черновик
+        # и ставит его запись в общую очередь сохранения проекта.
+        if not self.ctx.projects.save_project_asset(target, data):
             return
-        # Импорт — уже готовое изменение: сразу кладём его в каталог
-        # проекта, чтобы новый звук не потерялся до автосохранения.
-        self.ctx.projects.save_project_asset(target, data)
 
         if self._window is not None:
             self._window.reload()
-        self.open_file(target)
+        self._open_via_router(target)
 
     # ------------------------------------------------------------ секции
     def open_section(self):
@@ -589,36 +600,24 @@ class OggEditorModule(ModuleBase):
                         6000,
                     )
 
-        self.ctx.tasks.run(
+        self._run_task(
             work,
-            on_done=done,
-            on_log=self.ctx.log,
+            done,
             operation_key="ogg_editor.section:%s" % section_name,
             title="OGG: секция %s" % section_name,
+            on_log=self.ctx.log,
+            on_error=lambda exc: done(None, exc),
         )
 
     # ------------------------------------------------------------ мультиредактирование
-    def _run_task(self, work, on_done, operation_key, title):
-        try:
-            self.ctx.tasks.run(
-                work,
-                on_done=on_done,
-                operation_key=operation_key,
-                title=title,
-            )
-        except Exception as exc:
-            on_done(None, exc)
-            return False
-        return True
-
     def _background_available(self):
         return self.ctx.tasks is not None
 
     def _read_current_bytes(self, path):
-        data = self.ctx.projects.read_project_asset(path)
-        if data is None:
-            data = Path(path).read_bytes()
-        return bytes(data)
+        effective = self.ctx.documents.read_effective_bytes(path)
+        if not effective.exists:
+            raise FileNotFoundError(str(path))
+        return bytes(effective.data)
 
     @staticmethod
     def _merge_multi_values(base, patch):
@@ -703,15 +702,6 @@ class OggEditorModule(ModuleBase):
 
             self._suspend_refresh = True
             try:
-                if not self.ctx.projects.update_project_asset(
-                    path,
-                    rewritten,
-                ):
-                    outcome["ok"] = False
-                    outcome["error"] = (
-                        "Не удалось обновить черновик проекта."
-                    )
-                    return
                 if not self.ctx.projects.save_project_asset(
                     path,
                     rewritten,
@@ -842,19 +832,16 @@ class OggEditorModule(ModuleBase):
                                 "%s: %s" % (path.name, reason)
                             )
                             continue
-                        if self.ctx.projects.update_project_asset(
+                        if self.ctx.projects.save_project_asset(
                             path,
                             rewritten,
                         ):
                             applied += 1
                         else:
                             failed.append(
-                                "%s: не удалось обновить черновик"
+                                "%s: не удалось сохранить черновик"
                                 % path.name
                             )
-
-                    if applied:
-                        self.ctx.ui.save_project_now()
                 finally:
                     self._suspend_refresh = False
 
@@ -879,12 +866,13 @@ class OggEditorModule(ModuleBase):
                         % "\n".join(failed[:20]),
                     )
 
-            self.ctx.tasks.run(
+            self._run_task(
                 work,
-                on_done=done,
-                on_log=self.ctx.log,
+                done,
                 operation_key="ogg_editor.multi_edit",
                 title="OGG: мультиредактирование",
+                on_log=self.ctx.log,
+                on_error=lambda exc: done(None, exc),
             )
 
         self._run_task(
@@ -895,15 +883,67 @@ class OggEditorModule(ModuleBase):
         )
 
     # ------------------------------------------------------------ события
-    def _on_project_saved(self, event):
-        if getattr(event, "kind", "") != "asset":
-            return
-        if self._suspend_refresh:
-            return
-        if self._window is not None:
-            self._window.reload()
+    def _saved_event_matches_owner(self, event, key) -> bool:
+        """Соответствует ли событие текущему черновику проекта."""
+        if not self.ctx.ui.is_project_active():
+            return False
+        drafts = tuple(self.ctx.projects.project_asset_drafts())
+        for draft in drafts:
+            if self.ctx.paths.key(draft.path) != key:
+                continue
+            if draft.dirty:
+                return False
+            size = int(draft.size)
+            if size and size != int(event.size):
+                return False
+            return True
+        # Минимальный контекст без перечисления черновиков: ревизию
+        # проверяют обработчик модуля и вкладка. В реальном проекте
+        # сохранённый asset всегда имеет запись черновика.
+        return not drafts
 
-    def _on_project_changed(self, _project):
+    def _on_project_saved(self, event):
+        """Единственный revision-aware обработчик PROJECT_SAVED."""
+        events = (
+            event if isinstance(event, (list, tuple)) else (event,)
+        )
+        for saved in events:
+            if saved is None or saved.kind != "asset":
+                continue
+            path = saved.path
+            if path is None or not _is_ogg(path):
+                continue
+            key = self.ctx.paths.key(path)
+            revision = int(saved.revision)
+            last = self._saved_revisions.get(key)
+            if last is not None and revision <= last:
+                continue
+            if not self._saved_event_matches_owner(saved, key):
+                continue
+            self._saved_revisions[key] = revision
+            for widget in tuple(self._tabs.values()):
+                if self.ctx.paths.key(widget.path) != key:
+                    continue
+                try:
+                    widget.apply_project_saved(saved)
+                except Exception as exc:
+                    self.ctx.log(
+                        "ogg_editor: не удалось применить сохранение "
+                        "%s: %s" % (path.name, exc)
+                    )
+            if not self._suspend_refresh and self._window is not None:
+                self._window.reload()
+
+    def _on_project_changed(self, project):
+        self._saved_revisions = {}
+        for widget in tuple(self._tabs.values()):
+            try:
+                widget.apply_project_changed(project)
+            except Exception as exc:
+                self.ctx.log(
+                    "ogg_editor: не удалось обновить вкладку после "
+                    "смены проекта: %s" % exc
+                )
         if self._window is not None:
             self._window.reload()
 

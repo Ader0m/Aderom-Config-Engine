@@ -15,6 +15,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
+from runtime_guard import heavy_operation
+
 from core.patching.ltx.document import LtxDocument, LtxSectionModel, SectionView
 
 
@@ -347,6 +349,7 @@ def diff_documents(before: LtxDocument, after: LtxDocument) -> DocumentDiff:
     )
 
 
+@heavy_operation("diff_texts")
 def diff_texts(
     before_text: str,
     after_text: str,

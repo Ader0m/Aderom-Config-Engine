@@ -51,6 +51,12 @@ class _Ui:
         self.errors = []
         self.active = True
         self.document = None
+        self.overlay = None
+        self.generation = 0
+        self._last_overlay = object()
+        self.assemble_calls = []
+        self.assemble_result = ("[item]\nkind = i_food\n", (None, None))
+        self.assemble_by_overlay = None
 
     def ensure_prebuild(self, forest, config_dir, overlay=None):
         self.prebuild_ensures.append((forest, config_dir, overlay))
@@ -68,7 +74,12 @@ class _Ui:
 
     def assemble_resolved(self, root, forest, config_dir, log=None,
                           overlay=None):
-        return "[item]\nkind = i_food\n", (None, None)
+        self.assemble_calls.append((Path(root), overlay))
+        if self.assemble_by_overlay is not None:
+            key = getattr(overlay, "revision_token", "")
+            if key in self.assemble_by_overlay:
+                return self.assemble_by_overlay[key]
+        return self.assemble_result
 
     def build_item_catalog(self, forest, log=None, resolved_text=None,
                            reuse_snapshot_cache=False, overlay=None):
@@ -99,9 +110,16 @@ class _Ui:
     def open_resolved_document(self, tab_id, line_number=None):
         return True
 
-    def ensure_resolved_document(self, tab_id, root_path, title="", text="",
-                                 line_sources=()):
-        self.ensured.append((tab_id, Path(root_path), text))
+    def update_resolved_draft(
+        self,
+        tab_id,
+        root_path,
+        title,
+        original_text,
+        current_text,
+        line_sources=(),
+    ):
+        self.ensured.append((tab_id, Path(root_path), current_text))
         return True
 
     def retain_resolved_document(self, tab_id):
@@ -160,7 +178,13 @@ class _Ui:
         return self.active
 
     def project_overlay(self):
-        return None
+        if self.overlay is not self._last_overlay:
+            self._last_overlay = self.overlay
+            self.generation += 1
+        return self.overlay
+
+    def workspace_generation(self):
+        return self.generation
 
     def register_action_handler(self, action, handler, priority=0):
         return _Sub()
@@ -168,7 +192,11 @@ class _Ui:
 
 class _Tasks:
     def run(self, work, on_done, on_log=None, **kwargs):
-        result = work(lambda message: None)
+        def log(message):
+            if on_log is not None:
+                on_log(message)
+
+        result = work(log)
         on_done(result, None)
 
     def progress(self, done=None, total=None, message=None):
@@ -265,6 +293,10 @@ class ItemViewerShowTest(unittest.TestCase):
             self.assertEqual(len(ctx.ui.prebuild_ensures), 1)
             self.assertEqual(len(ctx.ui.prebuild_waits), 1)
             self.assertEqual(ctx.ui.prebuild_waits[0][1], 300)
+            logs = "\n".join(ctx.ui.logs)
+            self.assertIn("Предметы: prebuild ensure", logs)
+            self.assertIn("Предметы: prebuild wait", logs)
+            self.assertIn("Предметы: catalog work", logs)
         finally:
             feature.close()
 
@@ -386,6 +418,44 @@ class ItemViewerShowTest(unittest.TestCase):
             self.assertEqual(
                 ctx.ui.window.card.section(),
                 "item",
+            )
+        finally:
+            feature.close()
+
+    def test_item_browser_uses_common_resolved_service_and_tab_factory(self):
+        import modules.base.ltx_open as ltx_open
+        import modules.base.xml_open as xml_open
+        import modules.item_browser.session as item_session
+        from sdk.features.documents import make_tab_id
+
+        for module, name in (
+            (ltx_open, "resolved_tab_id"),
+            (ltx_open, "raw_tab_id"),
+            (xml_open, "xml_resolved_tab_id"),
+            (item_session, "resolved_tab_id"),
+        ):
+            self.assertFalse(hasattr(module, name), name)
+
+        ctx = _Ctx()
+        feature = ItemViewerFeature(ctx, _Session())
+        try:
+            self.assertFalse(
+                hasattr(ctx.ui, "ensure_resolved_document")
+            )
+            feature.show()
+            self.assertEqual(
+                feature._tab_id,
+                make_tab_id("resolved", "system.ltx"),
+            )
+            self.assertEqual(
+                ctx.ui.ensured,
+                [
+                    (
+                        make_tab_id("resolved", "system.ltx"),
+                        Path("system.ltx"),
+                        "[item]\nkind = i_food\n",
+                    )
+                ],
             )
         finally:
             feature.close()
@@ -605,6 +675,171 @@ class ProjectSwitchRebindTest(unittest.TestCase):
                 "base.resolved:system.ltx",
             )
             self.assertIn(feature._tab_id, ctx.ui.retained)
+        finally:
+            feature.close()
+
+    def test_project_change_re_resolves_root_text(self):
+        ctx, feature = self._feature()
+        try:
+            feature.show()
+            self.assertEqual(len(ctx.ui.assemble_calls), 1)
+            old_text = "[item]\nkind = i_food\n"
+            ctx.ui.assemble_result = (
+                "[item]\nkind = i_med\ncost = 25\n",
+                (None, None, None),
+            )
+            ctx.ui.ensured.clear()
+            ctx.ui.retained.clear()
+
+            ctx.events.publish(
+                Events.PROJECT_CHANGED,
+                ProjectChanged(active=True, project_id="project-2"),
+            )
+
+            self.assertEqual(len(ctx.ui.assemble_calls), 2)
+            self.assertEqual(
+                ctx.ui.ensured,
+                [
+                    (
+                        "base.resolved:system.ltx",
+                        Path("system.ltx"),
+                        "[item]\nkind = i_med\ncost = 25\n",
+                    )
+                ],
+            )
+            self.assertNotIn(
+                old_text,
+                [item[2] for item in ctx.ui.ensured],
+            )
+            self.assertFalse(hasattr(feature, "_root_text"))
+            self.assertFalse(hasattr(feature, "_root_sources"))
+        finally:
+            feature.close()
+
+    def test_project_change_discards_stale_resolution(self):
+        ctx, feature = self._feature()
+        try:
+            feature.show()
+            ctx.tasks = _WaitingTasks()
+            ctx.ui.ensured.clear()
+            ctx.ui.retained.clear()
+            old_overlay = SimpleNamespace(revision_token="old")
+            new_overlay = SimpleNamespace(revision_token="new")
+            ctx.ui.assemble_by_overlay = {
+                "old": ("[item]\nkind = i_old\n", (None, None)),
+                "new": ("[item]\nkind = i_new\n", (None, None)),
+            }
+
+            ctx.ui.overlay = old_overlay
+            ctx.events.publish(
+                Events.PROJECT_CHANGED,
+                ProjectChanged(active=True, project_id="project-old"),
+            )
+            self.assertEqual(len(ctx.tasks.calls), 1)
+            old_work, old_done, old_kwargs = ctx.tasks.calls[0]
+
+            ctx.ui.overlay = new_overlay
+            ctx.events.publish(
+                Events.PROJECT_CHANGED,
+                ProjectChanged(active=True, project_id="project-new"),
+            )
+            self.assertEqual(len(ctx.tasks.calls), 2)
+            new_work, new_done, new_kwargs = ctx.tasks.calls[1]
+            self.assertNotEqual(
+                old_kwargs["operation_key"],
+                new_kwargs["operation_key"],
+            )
+
+            old_result = old_work(lambda _message: None)
+            old_done(old_result, None)
+            self.assertEqual(ctx.ui.ensured, [])
+
+            new_result = new_work(lambda _message: None)
+            new_done(new_result, None)
+            self.assertEqual(
+                ctx.ui.ensured,
+                [
+                    (
+                        "base.resolved:system.ltx",
+                        Path("system.ltx"),
+                        "[item]\nkind = i_new\n",
+                    )
+                ],
+            )
+        finally:
+            feature.close()
+
+    def test_project_change_does_not_replace_existing_document(self):
+        ctx, feature = self._feature()
+        try:
+            feature.show()
+            ctx.tasks = _WaitingTasks()
+            ctx.ui.ensured.clear()
+            ctx.ui.retained.clear()
+
+            ctx.events.publish(
+                Events.PROJECT_CHANGED,
+                ProjectChanged(active=True, project_id="project-2"),
+            )
+            self.assertEqual(len(ctx.tasks.calls), 1)
+            work, done, _kwargs = ctx.tasks.calls[0]
+
+            result = work(lambda _message: None)
+            # Пока шёл резолв, платформа/base уже восстановили документ.
+            ctx.ui.document = object()
+            done(result, None)
+
+            self.assertEqual(ctx.ui.ensured, [])
+            self.assertEqual(
+                ctx.ui.retained,
+                ["base.resolved:system.ltx"],
+            )
+        finally:
+            feature.close()
+
+    def test_project_change_discards_inflight_catalog_build(self):
+        ctx = _Ctx()
+        ctx.events = _Events()
+        ctx.tasks = _WaitingTasks()
+        ctx.ui.overlay = SimpleNamespace(revision_token="old")
+        ctx.ui.assemble_by_overlay = {
+            "old": ("[item]\nkind = i_old\n", (None, None)),
+            "new": ("[item]\nkind = i_new\n", (None, None)),
+        }
+        feature = ItemViewerFeature(ctx, _Session())
+        try:
+            feature.show()
+            self.assertEqual(len(ctx.tasks.calls), 1)
+            old_work, old_done, _kwargs = ctx.tasks.calls[0]
+
+            ctx.ui.overlay = SimpleNamespace(revision_token="new")
+            ctx.events.publish(
+                Events.PROJECT_CHANGED,
+                ProjectChanged(active=True, project_id="project-new"),
+            )
+            self.assertIsNone(feature._window)
+            self.assertEqual(ctx.ui.ensured, [])
+
+            old_result = old_work(lambda _message: None)
+            old_done(old_result, None)
+            self.assertIsNone(feature._window)
+            self.assertEqual(ctx.ui.ensured, [])
+            self.assertEqual(len(ctx.tasks.calls), 2)
+
+            new_work, new_done, _kwargs = ctx.tasks.calls[1]
+            new_result = new_work(lambda _message: None)
+            new_done(new_result, None)
+            self.assertIsNotNone(feature._window)
+            self.assertEqual(
+                ctx.ui.ensured,
+                [
+                    (
+                        "base.resolved:system.ltx",
+                        Path("system.ltx"),
+                        "[item]\nkind = i_new\n",
+                    )
+                ],
+            )
         finally:
             feature.close()
 

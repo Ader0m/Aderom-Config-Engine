@@ -10,10 +10,12 @@ from tests.support import SRC  # noqa: F401
 
 from sdk.contracts import FileOpened, FileOpenFailed, TreeReady
 from sdk import FileOpenHandler, ForestRef
+from sdk.features.documents import EffectiveText
 from sdk.features.projects import ProjectSetting, ProjectSettingChoice
 from sdk.contracts.events import Events
 from ui.bus import EventBus
-from ui.platform.operations import DONE
+from ui.file_open_router import TextEditorHandler
+from ui.platform.operations import DONE, FAILED, RUNNING, OperationRegistry
 from ui.platform_api import PlatformApi
 from app.patching.models import PreviewItem
 from app.projects import ProjectService
@@ -149,11 +151,14 @@ class FakeWindow:
         pass
 
 
-class PublishingHandler:
+class PublishingHandler(FileOpenHandler):
     """Имитация обработчика шины: публикует FILE_OPENED после открытия."""
 
     def __init__(self, events):
         self._events = events
+
+    def can_open(self, path):
+        return True
 
     def open(self, path, api):
         api.events.publish(
@@ -163,8 +168,11 @@ class PublishingHandler:
         return True
 
 
-class SilentHandler:
+class SilentHandler(FileOpenHandler):
     """Открывает файл, не публикуя событие (для проверки pending-навигации)."""
+
+    def can_open(self, path):
+        return True
 
     def open(self, path, api):
         return True
@@ -185,8 +193,50 @@ class RecordingHandler(FileOpenHandler):
         return True
 
 
+class _QueuedTasks:
+    """Откладывает выполнение работы до явного complete()."""
+
+    def __init__(self):
+        self.jobs = []
+
+    def run(self, fn, on_done=None, on_log=None, **kwargs):
+        self.jobs.append((fn, on_done, kwargs))
+        return None
+
+    def complete(self, index=0):
+        fn, on_done, _kwargs = self.jobs[index]
+        try:
+            result = fn(lambda _message: None)
+        except Exception as exc:
+            on_done(None, exc)
+            return
+        on_done(result, None)
+
+
+class _EventEditor(FakeEditor):
+    """Редактор, публикующий FILE_OPENED как EditorTabs."""
+
+    def __init__(self, events):
+        super().__init__()
+        self.events = events
+        self.open_calls = []
+
+    def open_file(self, path, text=None, request_id=0,
+                  baseline_text=None, change_ranges=None):
+        self.open_calls.append((Path(path), text, request_id))
+        self.events.publish(
+            Events.FILE_OPENED,
+            FileOpened(
+                path=Path(path),
+                tab_id="ui.editor",
+                request_id=request_id,
+            ),
+        )
+        return True
+
+
 class PlatformApiTest(unittest.TestCase):
-    def test_request_open_file_passes_context_to_router(self):
+    def test_open_document_passes_context_to_router(self):
         events = FakeEvents()
         commands = FakeCommands()
         api = PlatformApi(events, commands, None, None, None)
@@ -196,21 +246,21 @@ class PlatformApiTest(unittest.TestCase):
         api.router.set_default(default)
 
         self.assertTrue(
-            api.request_open_file(Path("a.ltx"), context="view")
+            api.open_document(Path("a.ltx"), context="view")
         )
         self.assertEqual(view.calls, [Path("a.ltx")])
         self.assertEqual(default.calls, [])
 
         self.assertTrue(
-            api.request_open_file(Path("a.ltx"), context="edit")
+            api.open_document(Path("a.ltx"), context="edit")
         )
         self.assertEqual(view.calls, [Path("a.ltx")])
         self.assertEqual(default.calls, [Path("a.ltx")])
 
-    def test_request_open_file_rejects_unknown_context(self):
+    def test_open_document_rejects_unknown_context(self):
         api = PlatformApi(FakeEvents(), FakeCommands(), None, None, None)
         self.assertFalse(
-            api.request_open_file(Path("a.ltx"), context="unknown")
+            api.open_document(Path("a.ltx"), context="unknown")
         )
 
     def test_file_opened_uses_tab_id_not_current_widget(self):
@@ -234,7 +284,7 @@ class PlatformApiTest(unittest.TestCase):
         self.assertEqual(target.lines, [77])
         self.assertEqual(other.lines, [])
 
-    def test_open_at_line_applies_pending_navigation(self):
+    def test_open_document_line_applies_pending_navigation(self):
         events = FakeEvents()
         commands = FakeCommands()
         api = PlatformApi(events, commands, None, None, None)
@@ -242,7 +292,9 @@ class PlatformApiTest(unittest.TestCase):
         api.router.set_default(PublishingHandler(events))
 
         path = Path("a.ltx")
-        self.assertTrue(api.request_open_file_at_line(path, 42))
+        self.assertTrue(
+            api.open_document(path, context="view", line=42)
+        )
 
         self.assertEqual(api.window.editor.widget.lines, [42])
         self.assertEqual(api._pending_file_actions, {})
@@ -290,7 +342,7 @@ class PlatformApiTest(unittest.TestCase):
             done_snapshot,
         )
 
-    def test_rejected_show_text_does_not_claim_request_id(self):
+    def test_rejected_show_raw_text_does_not_claim_request_id(self):
         events = FakeEvents()
         commands = FakeCommands()
         api = PlatformApi(events, commands, None, None, None)
@@ -307,10 +359,11 @@ class PlatformApiTest(unittest.TestCase):
             wraps=api._resolve_file_request_id,
         ) as resolver:
             self.assertFalse(
-                api.show_text(
+                api.show_raw_text(
                     "[foreign]\n",
                     "Foreign",
                     source_path=path,
+                    tab_id="base.raw:a.ltx",
                     owner="mod_x",
                 )
             )
@@ -318,14 +371,14 @@ class PlatformApiTest(unittest.TestCase):
 
         self.assertEqual(len(api._pending_file_actions), 1)
 
-    def test_open_raw_at_line_bypasses_module_handlers(self):
+    def test_open_document_raw_at_line_bypasses_module_handlers(self):
         events = FakeEvents()
         commands = FakeCommands()
         api = PlatformApi(events, commands, None, None, None)
         api.window = FakeWindow()
         api.router.set_default(PublishingHandler(events))
 
-        class ResolvingHandler:
+        class ResolvingHandler(FileOpenHandler):
             priority = 100
 
             def can_open(self, path):
@@ -337,7 +390,14 @@ class PlatformApiTest(unittest.TestCase):
         api.router.register(ResolvingHandler())
 
         path = Path("a.xml")
-        self.assertTrue(api.request_open_file_raw_at_line(path, 42))
+        self.assertTrue(
+            api.open_document(
+                path,
+                context="edit",
+                raw=True,
+                line=42,
+            )
+        )
         self.assertEqual(api.window.editor.widget.lines, [42])
         self.assertEqual(api._pending_file_actions, {})
 
@@ -347,7 +407,10 @@ class PlatformApiTest(unittest.TestCase):
         api = PlatformApi(events, commands, None, None, None)
         api.window = FakeWindow()
 
-        class FailingHandler:
+        class FailingHandler(FileOpenHandler):
+            def can_open(self, path):
+                return True
+
             def open(self, path, api):
                 api.events.publish(
                     Events.FILE_OPEN_FAILED,
@@ -358,7 +421,9 @@ class PlatformApiTest(unittest.TestCase):
         api.router.set_default(FailingHandler())
 
         path = Path("a.ltx")
-        self.assertTrue(api.request_open_file_at_line(path, 42))
+        self.assertTrue(
+            api.open_document(path, context="view", line=42)
+        )
 
         self.assertEqual(api.window.editor.widget.lines, [])
         self.assertEqual(api._pending_file_actions, {})
@@ -372,7 +437,9 @@ class PlatformApiTest(unittest.TestCase):
         path = Path("a.ltx")
         other = Path("b.ltx")
 
-        self.assertTrue(api.request_open_file_at_line(path, 42))
+        self.assertTrue(
+            api.open_document(path, context="view", line=42)
+        )
         # Событие о другом файле не должно применить навигацию.
         events.publish(
             Events.FILE_OPENED,
@@ -394,6 +461,106 @@ class PlatformApiTest(unittest.TestCase):
         self.assertEqual(api.window.editor.widget.lines, [42])
         self.assertEqual(api._pending_file_actions, {})
 
+    def test_async_text_open_applies_deferred_navigation_by_request_id(self):
+        events = FakeEvents()
+        tasks = _QueuedTasks()
+        api = PlatformApi(events, FakeCommands(), tasks, None, None)
+        window = FakeWindow()
+        editor = _EventEditor(events)
+        window.editor = editor
+        api.window = window
+        api.read_effective_text = lambda _path: EffectiveText(
+            text="text",
+            has_draft=False,
+            exists=True,
+        )
+        api.router.set_default(TextEditorHandler(editor))
+        path = Path("a.ltx")
+
+        self.assertTrue(
+            api.open_document(path, context="view", line=42)
+        )
+        self.assertEqual(editor.open_calls, [])
+        self.assertEqual(api.current_file_request_id(), 0)
+        request_id = list(api._pending_file_actions)[0]
+
+        tasks.complete(0)
+
+        self.assertEqual(editor.open_calls, [(path, "text", request_id)])
+        self.assertEqual(editor.widget.lines, [42])
+        self.assertEqual(api._pending_file_actions, {})
+
+    def test_async_text_open_keeps_request_ids_for_same_path(self):
+        events = FakeEvents()
+        tasks = _QueuedTasks()
+        api = PlatformApi(events, FakeCommands(), tasks, None, None)
+        window = FakeWindow()
+        editor = _EventEditor(events)
+        window.editor = editor
+        api.window = window
+        api.read_effective_text = lambda _path: EffectiveText(
+            text="text",
+            has_draft=False,
+            exists=True,
+        )
+        api.router.set_default(TextEditorHandler(editor))
+        path = Path("a.ltx")
+
+        self.assertTrue(
+            api.open_document(path, context="view", line=42)
+        )
+        self.assertTrue(
+            api.open_document(path, context="view", line=77)
+        )
+        first_id, second_id = list(api._pending_file_actions)
+
+        # Второй запрос завершился раньше первого: навигация должна
+        # примениться именно к нему, не забрав чужой pending.
+        tasks.complete(1)
+        self.assertEqual(editor.widget.lines, [77])
+        self.assertIn(first_id, api._pending_file_actions)
+        self.assertNotIn(second_id, api._pending_file_actions)
+
+        tasks.complete(0)
+        self.assertEqual(editor.widget.lines, [77, 42])
+        self.assertEqual(api._pending_file_actions, {})
+
+    def test_async_text_read_error_publishes_failed_for_own_request(self):
+        events = FakeEvents()
+        tasks = _QueuedTasks()
+        api = PlatformApi(events, FakeCommands(), tasks, None, None)
+        window = FakeWindow()
+        editor = _EventEditor(events)
+        window.editor = editor
+        api.window = window
+        def unreadable(_path):
+            raise OSError("unreadable")
+
+        api.read_effective_text = unreadable
+        api.router.set_default(TextEditorHandler(editor))
+        failed = []
+        events.subscribe(Events.FILE_OPEN_FAILED, failed.append)
+        path = Path("a.ltx")
+
+        self.assertTrue(
+            api.open_document(path, context="view", line=42)
+        )
+        self.assertTrue(
+            api.open_document(path, context="view", line=77)
+        )
+        first_id, second_id = list(api._pending_file_actions)
+
+        tasks.complete(1)
+
+        self.assertEqual(len(failed), 1)
+        self.assertIsInstance(failed[0], FileOpenFailed)
+        self.assertEqual(failed[0].request_id, second_id)
+        self.assertIn("unreadable", failed[0].reason)
+        self.assertIn(first_id, api._pending_file_actions)
+        self.assertNotIn(second_id, api._pending_file_actions)
+        self.assertEqual(editor.open_calls, [])
+        self.assertEqual(editor.widget.lines, [])
+
     def test_request_open_without_line_does_not_add_navigation(self):
         events = FakeEvents()
         commands = FakeCommands()
@@ -402,7 +569,7 @@ class PlatformApiTest(unittest.TestCase):
         api.router.set_default(PublishingHandler(events))
 
         path = Path("a.ltx")
-        self.assertTrue(api.request_open_file(path))
+        self.assertTrue(api.open_document(path, context="view"))
 
         self.assertEqual(api._pending_file_actions, {})
         self.assertEqual(api.window.editor.widget.lines, [])
@@ -413,9 +580,12 @@ class PlatformApiTest(unittest.TestCase):
         api = PlatformApi(events, commands, None, None, None)
         api.window = FakeWindow()
 
-        class RequestAwareHandler:
+        class RequestAwareHandler(FileOpenHandler):
             def __init__(self):
                 self.ids = []
+
+            def can_open(self, path):
+                return True
 
             def open(self, path, api):
                 request_id = api.current_file_request_id()
@@ -434,8 +604,12 @@ class PlatformApiTest(unittest.TestCase):
         api.router.set_default(handler)
         path = Path("a.ltx")
 
-        self.assertTrue(api.request_open_file_at_line(path, 42))
-        self.assertTrue(api.request_open_file_at_line(path, 77))
+        self.assertTrue(
+            api.open_document(path, context="view", line=42)
+        )
+        self.assertTrue(
+            api.open_document(path, context="view", line=77)
+        )
 
         self.assertEqual(handler.ids, [1, 2])
         self.assertEqual(api.window.editor.widget.lines, [42, 77])
@@ -448,8 +622,12 @@ class PlatformApiTest(unittest.TestCase):
         api.router.set_default(SilentHandler())
         path = Path("a.ltx")
 
-        self.assertTrue(api.request_open_file_at_line(path, 42))
-        self.assertTrue(api.request_open_file_at_line(path, 77))
+        self.assertTrue(
+            api.open_document(path, context="view", line=42)
+        )
+        self.assertTrue(
+            api.open_document(path, context="view", line=77)
+        )
         first_id, second_id = list(api._pending_file_actions)
 
         events.publish(
@@ -474,7 +652,9 @@ class PlatformApiTest(unittest.TestCase):
         events.subscribe(Events.FILE_OPEN_FAILED, seen.append)
         path = Path("missing.ltx")
 
-        self.assertFalse(api.request_open_file_at_line(path, 10))
+        self.assertFalse(
+            api.open_document(path, context="view", line=10)
+        )
 
         self.assertEqual(len(seen), 1)
         self.assertIsInstance(seen[0], FileOpenFailed)
@@ -521,16 +701,30 @@ class PlatformApiTest(unittest.TestCase):
         self.assertFalse(api.request_window("missing"))
         self.assertEqual(focused, ["known", "missing"])
 
-    def test_request_file_open_returns_command_result(self):
-        events = FakeEvents()
-        commands = FakeCommands()
-        api = PlatformApi(events, commands, None, None, None)
-        commands.register("ui.open_file", lambda path: False)
+    def test_open_document_dispatches_interceptable_action(self):
+        events = EventBus()
+        api = PlatformApi(events, FakeCommands(), None, None, None)
+        seen = []
+        api.register_action_handler(
+            Events.UI_FILE_OPEN_REQUESTED,
+            lambda path: seen.append(Path(path)) or True,
+        )
 
-        self.assertFalse(api.request_file_open(Path("a.ltx")))
+        self.assertTrue(api.open_document(Path("a.ltx"), context="view"))
+        self.assertEqual(seen, [Path("a.ltx")])
 
-        commands.register("ui.open_file", lambda path: True)
-        self.assertTrue(api.request_file_open(Path("a.ltx")))
+    def test_old_open_entries_are_removed(self):
+        api = PlatformApi(FakeEvents(), FakeCommands(), None, None, None)
+        for name in (
+            "request_file_open",
+            "request_open_file",
+            "request_open_file_raw",
+            "request_open_file_at_line",
+            "request_open_file_with_search",
+            "request_open_file_raw_at_line",
+            "request_open_file_raw_with_search",
+        ):
+            self.assertFalse(hasattr(api, name), name)
 
 
     def test_project_activation_locks_tabs_and_marks_busy(self):
@@ -857,8 +1051,10 @@ class ProjectVfsRestoreTest(unittest.TestCase):
             # Лес в этом тесте не пересобирается; фиксируем ревизию и
             # снимок, для которых он актуален, чтобы проверить именно
             # механизм добавления/удаления виртуальных файлов.
-            overlay = api.project_overlay()
-            api._forest.overlay_revision = overlay.revision
+            api.project_overlay()
+            api._forest.overlay_revision = str(
+                api.project.content_revision
+            )
             api._forest.cache_id = api.workspace.snapshot_id
 
             added, removed = api._restore_project_virtual_files()
@@ -868,8 +1064,10 @@ class ProjectVfsRestoreTest(unittest.TestCase):
             self.assertEqual(api.services.resolver.invalidations, 1)
 
             api.project.remove_draft(path)
-            overlay = api.project_overlay()
-            api._forest.overlay_revision = overlay.revision
+            api.project_overlay()
+            api._forest.overlay_revision = str(
+                api.project.content_revision
+            )
             api._forest.cache_id = api.workspace.snapshot_id
             added, removed = api._restore_project_virtual_files()
 
@@ -932,10 +1130,11 @@ class ResolvedDocumentPlatformTest(unittest.TestCase):
             api, _events = self._api(d)
             tab_id = "base.resolved:system.ltx"
 
-            api.ensure_resolved_document(
+            api.update_resolved_draft(
                 tab_id,
                 Path(d) / "system.ltx",
                 "[Res]system.ltx",
+                "[sec]\nx = 1\n",
                 "[sec]\nx = 1\n",
                 (None, None, None),
             )
@@ -966,10 +1165,11 @@ class ResolvedDocumentPlatformTest(unittest.TestCase):
             api._patch_preview_stale = False
             tab_id = "base.resolved:system.ltx"
 
-            api.ensure_resolved_document(
+            api.update_resolved_draft(
                 tab_id,
                 Path(d) / "system.ltx",
                 "[Res]system.ltx",
+                "[sec]\nx = 1\n",
                 "[sec]\nx = 1\n",
                 (None, None, None),
             )
@@ -988,10 +1188,11 @@ class ResolvedDocumentPlatformTest(unittest.TestCase):
             api, _events = self._api(d)
             tab_id = "base.resolved:system.ltx"
 
-            api.ensure_resolved_document(
+            api.update_resolved_draft(
                 tab_id,
                 Path(d) / "system.ltx",
                 "[Res]system.ltx",
+                "[sec]\nx = 1\n",
                 "[sec]\nx = 1\n",
                 (None, None, None),
             )
@@ -1023,10 +1224,11 @@ class ResolvedDocumentPlatformTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             api, events = self._api(d)
             tab_id = "base.resolved:system.ltx"
-            api.ensure_resolved_document(
+            api.update_resolved_draft(
                 tab_id,
                 Path(d) / "system.ltx",
                 "[Res]system.ltx",
+                "[sec]\nx = 1\n",
                 "[sec]\nx = 1\n",
                 (None, None, None),
             )
@@ -1044,10 +1246,11 @@ class ResolvedDocumentPlatformTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             api, _events = self._api(d)
             tab_id = "base.resolved:system.ltx"
-            api.ensure_resolved_document(
+            api.update_resolved_draft(
                 tab_id,
                 Path(d) / "system.ltx",
                 "[Res]system.ltx",
+                "[sec]\nkind = i_food\n",
                 "[sec]\nkind = i_food\n",
                 (None, None, None),
             )
@@ -1113,7 +1316,7 @@ class ResolvedDocumentPlatformTest(unittest.TestCase):
 
             self.assertFalse(api.project.get_draft(path).is_dirty)
 
-    def test_write_project_texts_async_rolls_back_on_failure(self):
+    def test_save_text_draft_batch_rolls_back_on_failure(self):
         from unittest.mock import patch
 
         from app.projects import ProjectError
@@ -1142,7 +1345,7 @@ class ResolvedDocumentPlatformTest(unittest.TestCase):
                 side_effect=failing_write,
             ):
                 self.assertTrue(
-                    api.write_project_texts_async(
+                    api.save_text_draft(
                         ((first, "new"), (second, "new")),
                         on_done=lambda ok, error: done.append(
                             (ok, error)
@@ -1161,47 +1364,60 @@ class ResolvedDocumentPlatformTest(unittest.TestCase):
             self.assertEqual(api.project.get_text(first), "old")
             self.assertIsNone(api.project.get_text(second))
 
-    def test_ensure_refreshes_clean_document(self):
+    def test_update_creates_live_document_and_skips_same_text(self):
         with tempfile.TemporaryDirectory() as d:
             api, _events = self._api(d)
             tab_id = "base.resolved:system.ltx"
-            api.ensure_resolved_document(
-                tab_id,
-                Path(d) / "system.ltx",
-                "[Res]system.ltx",
-                "[a]\nx = 1\n",
-                (None, None, None),
+            self.assertTrue(
+                api.update_resolved_draft(
+                    tab_id,
+                    Path(d) / "system.ltx",
+                    "[Res]system.ltx",
+                    "[a]\nx = 1\n",
+                    "[a]\nx = 1\n",
+                    (None, None, None),
+                )
             )
-            api.ensure_resolved_document(
-                tab_id,
-                Path(d) / "system.ltx",
-                "[Res]system.ltx",
-                "[a]\nx = 2\n",
-                (None, None, None),
+            document = api.resolved_document(tab_id)
+            self.assertIsNotNone(document)
+            revision = document.revision
+            self.assertTrue(
+                api.update_resolved_draft(
+                    tab_id,
+                    Path(d) / "system.ltx",
+                    "[Res]system.ltx",
+                    "[a]\nx = 1\n",
+                    "[a]\nx = 1\n",
+                    (None, None, None),
+                )
             )
-            self.assertEqual(
-                api.resolved_document(tab_id).current_text,
-                "[a]\nx = 2\n",
-            )
+            self.assertEqual(document.revision, revision)
 
-    def test_ensure_keeps_dirty_document(self):
+    def test_update_keeps_document_text_on_repeated_snapshot(self):
         with tempfile.TemporaryDirectory() as d:
             api, _events = self._api(d)
             tab_id = "base.resolved:system.ltx"
-            api.ensure_resolved_document(
-                tab_id,
-                Path(d) / "system.ltx",
-                "[Res]system.ltx",
-                "[a]\nx = 1\n",
-                (None, None, None),
+            self.assertTrue(
+                api.update_resolved_draft(
+                    tab_id,
+                    Path(d) / "system.ltx",
+                    "[Res]system.ltx",
+                    "[a]\nx = 1\n",
+                    "[a]\nx = 1\n",
+                    (None, None, None),
+                )
             )
             api.apply_resolved_line_edit(tab_id, "replace", 2, "x = 5")
-            api.ensure_resolved_document(
-                tab_id,
-                Path(d) / "system.ltx",
-                "[Res]system.ltx",
-                "[a]\nx = 2\n",
-                (None, None, None),
+            snapshot = api.resolved_draft(tab_id)
+            self.assertTrue(
+                api.update_resolved_draft(
+                    tab_id,
+                    Path(d) / "system.ltx",
+                    "[Res]system.ltx",
+                    snapshot.original_text,
+                    snapshot.text,
+                    snapshot.line_sources,
+                )
             )
             self.assertEqual(
                 api.resolved_document(tab_id).current_text,
@@ -1256,9 +1472,32 @@ class _DeferredTasks:
         self.cancelled = []
         self.cancelled_operations = []
         self.last_kwargs = {}
+        self.operations = OperationRegistry()
 
     def run(self, fn, on_done=None, on_log=None, owner=None, **kwargs):
-        self.calls.append((fn, on_done))
+        key = kwargs.get("operation_key")
+        title = kwargs.get("title") or ""
+        if key:
+            self.operations.upsert_external(
+                key,
+                owner=owner or "",
+                title=title,
+                state=RUNNING,
+            )
+
+        def finish(result, error):
+            if key:
+                self.operations.upsert_external(
+                    key,
+                    owner=owner or "",
+                    title=title,
+                    state=FAILED if error is not None else DONE,
+                    error="" if error is None else str(error),
+                )
+            if on_done is not None:
+                on_done(result, error)
+
+        self.calls.append((fn, finish if on_done is not None else None))
         self.last_kwargs = dict(kwargs)
         return object()
 
@@ -1268,7 +1507,7 @@ class _DeferredTasks:
 
     def cancel_operation(self, key):
         self.cancelled_operations.append(str(key))
-        return True
+        return self.operations.cancel(key)
 
     def wait_owner(self, owner, timeout_ms=5000):
         return True
@@ -1607,7 +1846,12 @@ class ProjectAutosaveTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             api = self._api(_DeferredTasks())
             self._dirty_project(api, d)
-            api._patch_write_running = True
+            api.operations.upsert_external(
+                "project.patch_write:%s" % api.project.active.id,
+                owner=api.project.active.id,
+                title="Запись патча",
+                state=RUNNING,
+            )
 
             self.assertFalse(api.on_app_close())
             self.assertTrue(api._close_pending)
@@ -1653,7 +1897,7 @@ class ProjectAutosaveTest(unittest.TestCase):
 
             self.assertFalse(api.on_app_close())
             self.assertTrue(api.project.get_draft(source).is_dirty)
-            self.assertTrue(api._close_flush_running)
+            self.assertTrue(api._close_flush_active())
             self.assertEqual(
                 tasks.last_kwargs.get("operation_key"),
                 "project.close:%s" % api.project.active.id,
@@ -1663,7 +1907,7 @@ class ProjectAutosaveTest(unittest.TestCase):
             work(lambda _message: None)
             on_done([], None)
 
-            self.assertFalse(api._close_flush_running)
+            self.assertFalse(api._close_flush_active())
             self.assertFalse(api.project.get_draft(source).is_dirty)
             self.assertTrue(api.on_app_close())
 
@@ -1980,7 +2224,7 @@ class PatchPreviewVfsDependencyTest(unittest.TestCase):
     def test_build_patch_preview_waits_for_running_save(self):
         tasks = _DeferredTasks()
         api, _project, saves = self._patch_ready_api(tasks)
-        api._autosave_running = True
+        api._save_queue.autosave_running = True
 
         api.build_patch_preview()
 
@@ -2012,8 +2256,8 @@ class PatchPreviewVfsDependencyTest(unittest.TestCase):
         self.assertFalse(api._patch_preview_after_save)
 
 
-class DocumentTextReaderTest(unittest.TestCase):
-    def test_document_text_uses_services_instead_of_core_import(self):
+class EffectiveTextReaderTest(unittest.TestCase):
+    def test_read_effective_text_uses_services_instead_of_core_import(self):
         with tempfile.TemporaryDirectory() as d:
             calls = []
 
@@ -2031,6 +2275,10 @@ class DocumentTextReaderTest(unittest.TestCase):
                     calls.append(("xml", Path(path)))
                     return "XML"
 
+                def read_bytes(self, path):
+                    calls.append(("bytes", Path(path)))
+                    return b"BYTES"
+
             api = PlatformApi(
                 FakeEvents(),
                 FakeCommands(),
@@ -2042,11 +2290,25 @@ class DocumentTextReaderTest(unittest.TestCase):
                 ),
             )
 
-            self.assertEqual(api.document_text(Path("a.ltx")), "TEXT")
-            self.assertEqual(api.document_text(Path("a.xml")), "XML")
+            self.assertEqual(
+                api.read_effective_text(Path("a.ltx")),
+                EffectiveText(text="TEXT", has_draft=False, exists=True),
+            )
+            self.assertEqual(
+                api.read_effective_text(Path("a.xml")),
+                EffectiveText(text="XML", has_draft=False, exists=True),
+            )
+            self.assertEqual(
+                api.read_effective_bytes(Path("a.ogg")).data,
+                b"BYTES",
+            )
             self.assertEqual(
                 calls,
-                [("text", Path("a.ltx")), ("xml", Path("a.xml"))],
+                [
+                    ("text", Path("a.ltx")),
+                    ("xml", Path("a.xml")),
+                    ("bytes", Path("a.ogg")),
+                ],
             )
 
 

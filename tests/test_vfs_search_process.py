@@ -34,7 +34,7 @@ class VfsSearchServiceTest(unittest.TestCase):
         self._write("sub/b.xml", "<root>needle</root>\n")
         calls = []
 
-        result = self.service.search(
+        result = self.service.search_text(
             self.forest,
             "needle",
             source_files={first: "draft needle\n"},
@@ -60,7 +60,7 @@ class VfsSearchServiceTest(unittest.TestCase):
         for index in range(5):
             self._write("f%d.ltx" % index, "needle\n")
 
-        result = self.service.search(
+        result = self.service.search_text(
             self.forest,
             "needle",
             max_files=2,
@@ -74,7 +74,7 @@ class VfsSearchServiceTest(unittest.TestCase):
         self._write("a.ltx", "needle\n")
 
         with self.assertRaises(ProcessCancelled):
-            self.service.search(
+            self.service.search_text(
                 self.forest,
                 "needle",
                 should_stop=lambda: True,

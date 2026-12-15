@@ -10,10 +10,13 @@ from __future__ import annotations
 from pathlib import Path
 
 from core.patching.targets import resolve_patch_target
+from core.tools.cache import project_overlay_signature
 from core.tools.fs import (
     find_system_ltx,
     game_root_from_scan_dir,
+    read_bytes,
     read_text_safe,
+    read_xml_text,
 )
 from core.tools.text_search import (
     DEFAULT_MAX_RESULT_FILES,
@@ -63,14 +66,21 @@ class TreeServices:
         log=None,
         clean=False,
         overlay=None,
+        overlay_revision=None,
     ):
-        """Построить дерево файлов с наложением черновиков проекта."""
+        """Построить дерево файлов с наложением черновиков проекта.
+
+        ``overlay_revision`` — уже известная ревизия overlay (например,
+        монотонная ``ProjectService.content_revision`` из UI); без неё
+        считается каноническая подпись overlay.
+        """
         if clean and self.cache_control is not None:
             self.cache_control.invalidate_cache()
 
-        overlay_revision = (
-            getattr(overlay, "revision", "") if overlay else ""
-        )
+        if overlay_revision is None:
+            overlay_revision = project_overlay_signature(overlay)
+        else:
+            overlay_revision = str(overlay_revision or "")
         snapshot_service = self.snapshot_service
         snapshot_id = ""
         use_cache = True
@@ -190,14 +200,16 @@ class TreeServices:
         """Убрать виртуальный файл из дерева VFS."""
         return remove_virtual_file(forest, path)
 
+    def read_bytes(self, path):
+        """Прочитать исходные байты файла каноническим способом ядра."""
+        return read_bytes(path)
+
     def read_text(self, path):
         """Прочитать текстовый файл с автоопределением кодировки."""
         return read_text_safe(path)
 
     def read_xml_text(self, path):
         """Прочитать XML строго как windows-1251 (правило X-Ray)."""
-        from core.tools.fs import read_xml_text
-
         return read_xml_text(path)
 
 

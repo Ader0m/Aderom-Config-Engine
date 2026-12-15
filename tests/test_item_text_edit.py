@@ -13,6 +13,7 @@ from tests.qt_support import qapp
 from PyQt5.QtCore import QPoint, Qt
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QLineEdit
+from sdk.features.documents import EffectiveText
 from sdk.features.items import ItemEntry, ItemField, LocalizationString
 from sdk.contracts import ProjectOverlay
 from app.features.items.catalog import ItemCatalogService
@@ -593,11 +594,27 @@ class _Ui:
         self.opened_raw = []
         self.busy = []
 
-    def open_raw_at_line(self, path, line_number):
-        self.opened_raw.append((Path(path), int(line_number)))
-
-    def open_raw(self, path):
-        self.opened_raw.append((Path(path), 0))
+    def open_document(
+        self,
+        path,
+        *,
+        context,
+        line=None,
+        search=None,
+        raw=False,
+        quiet=False,
+        request_id=None,
+        owner=None,
+    ):
+        self.opened_raw.append(
+            (
+                Path(path),
+                int(line or 0),
+                context,
+                bool(raw),
+            )
+        )
+        return True
 
     def is_project_active(self):
         return True
@@ -636,28 +653,40 @@ class _Documents:
     def resolved_document_title(self, tab_id):
         return ""
 
-    def read_project_text(self, path):
-        return self.files.get(Path(path), "")
+    def resolved_draft(self, tab_id):
+        return None
 
-    def write_project_text(self, path, text):
-        self.files[Path(path)] = str(text)
-        return True
+    def read_effective_text(self, path):
+        key = Path(path)
+        present = key in self.files
+        return EffectiveText(
+            text=self.files.get(key, ""),
+            has_draft=present,
+            exists=present,
+        )
 
-    def write_project_text_async(
+    def save_text_draft(
         self,
         path,
-        text,
+        text=None,
+        *,
         on_done=None,
         original_text=None,
     ):
+        if isinstance(path, (tuple, list)):
+            for item_path, item_text in path:
+                self.files[Path(item_path)] = str(item_text)
+            if on_done is not None:
+                on_done(True, None)
+            return True
         self.async_calls.append((Path(path), text, original_text))
         if self.defer_async:
             self.pending.append((Path(path), text, on_done))
             return True
-        ok = self.write_project_text(path, text)
+        self.files[Path(path)] = str(text)
         if on_done is not None:
-            on_done(ok, None if ok else "write failed")
-        return ok
+            on_done(True, None)
+        return True
 
 
 class _Items:
@@ -786,7 +815,10 @@ class TextSourceNavigationTest(unittest.TestCase):
         )
 
         self.assertTrue(feature._open_text_source(source))
-        self.assertEqual(ui.opened_raw, [(path, 17)])
+        self.assertEqual(
+            ui.opened_raw,
+            [(path, 17, "edit", True)],
+        )
 
     def test_field_source_uses_text_sources_for_short_name(self):
         path = Path("ru.xml")
@@ -819,6 +851,9 @@ class _FakeCard:
 
     def section(self):
         return self._section
+
+    def is_saving(self):
+        return bool(self.saving and self.saving[-1])
 
     def set_saving(self, saving):
         self.saving.append(bool(saving))
@@ -891,7 +926,7 @@ class AsyncItemTextFeatureTest(unittest.TestCase):
 
         self.assertEqual(card.saving, [True, False])
         self.assertIn(("card-tab", False), ui.busy)
-        self.assertEqual(feature._text_save_jobs, {})
+        self.assertFalse(hasattr(feature, "_text_save_jobs"))
 
     def test_edit_is_rolled_back_when_save_fails(self):
         path = Path("gamedata") / "configs" / "text" / "rus" / "ru.xml"
@@ -912,7 +947,7 @@ class AsyncItemTextFeatureTest(unittest.TestCase):
 
         self.assertTrue(ui.errors)
         self.assertEqual(card.saving, [True, False])
-        self.assertEqual(feature._text_save_jobs, {})
+        self.assertFalse(hasattr(feature, "_text_save_jobs"))
 
 
 if __name__ == "__main__":

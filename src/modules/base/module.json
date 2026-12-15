@@ -7,21 +7,12 @@
   "author": "ACE",
   "entrypoint": "module:MODULE",
   "sdk": {
-    "min": "0.12.0"
+    "min": "0.26.0"
   },
   "requires": [],
-  "optional_requires": [],
   "needs": [],
   "optional_needs": [],
   "provides": [
-    {
-      "name": "document.viewer.ltx",
-      "version": "1.0.0"
-    },
-    {
-      "name": "document.viewer.xml",
-      "version": "1.0.0"
-    },
     {
       "name": "section.graph",
       "version": "1.0.0"

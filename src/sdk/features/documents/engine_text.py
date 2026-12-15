@@ -35,6 +35,10 @@ _ATTR_RE = re.compile(
 )
 
 
+def _drop_controls(text) -> str:
+    return "".join(ch for ch in str(text or "") if ord(ch) >= 0x20)
+
+
 @dataclass(frozen=True)
 class EngineTextRun:
     """Кусок текста с цветом движка (``None`` — цвет контрола)."""
@@ -197,9 +201,7 @@ def engine_source_text(text) -> str:
     попадают, иначе Qt покажет из них лишние переносы и огромные
     отступы. Литералы ``\\n`` и ``%c[...]`` сохраняются как есть.
     """
-    return "".join(
-        ch for ch in str(text or "") if ord(ch) >= 0x20
-    )
+    return _drop_controls(text)
 
 
 def engine_text_lines(text) -> Tuple[str, ...]:
@@ -210,6 +212,5 @@ def engine_text_lines(text) -> Tuple[str, ...]:
     они удаляются, а строки делит только литерал ``\\n``.
     """
     runs = parse_engine_text(text)
-    plain = "".join(run.text for run in runs)
-    plain = "".join(ch for ch in plain if ord(ch) >= 0x20)
+    plain = _drop_controls("".join(run.text for run in runs))
     return tuple(plain.replace("\\n", "\n").split("\n"))

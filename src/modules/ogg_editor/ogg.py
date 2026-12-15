@@ -22,7 +22,6 @@ from __future__ import annotations
 import re
 import struct
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 CAPTURE = b"OggS"
@@ -587,10 +586,6 @@ def read_comments_prefix(data: bytes) -> VorbisComments:
     if len(stream.packets) < 2:
         raise OggError("В начале файла нет Vorbis-комментария")
     return parse_comment_packet(stream.packets[1])
-
-
-def read_comments_from_file(path) -> VorbisComments:
-    return read_comments(Path(path).read_bytes())
 
 
 # ---------------------------------------------------------------- X-Ray

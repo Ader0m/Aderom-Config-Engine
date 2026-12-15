@@ -7,6 +7,7 @@ from pathlib import Path
 
 from tests.support import SRC  # noqa: F401
 
+from sdk.features.documents import EffectiveText
 from sdk.features.items import decode_item_section, encode_item_section
 from sdk.contracts import GraphNode, SectionGraph, SectionGraphRequest
 from modules.ogg_editor.section_links import OggSectionGraphContributor
@@ -185,8 +186,21 @@ snd_reload = weapon\\shot
                 def assemble_resolved(self, *_args, **_kwargs):
                     return text, []
 
+            class Documents:
+                def read_effective_text(self, path):
+                    target = Path(path)
+                    return EffectiveText(
+                        text=target.read_text(
+                            encoding="utf-8",
+                            errors="replace",
+                        ),
+                        has_draft=False,
+                        exists=target.is_file(),
+                    )
+
             class Ctx:
                 services = Services()
+                documents = Documents()
                 paths = type(
                     "Paths",
                     (),
@@ -290,8 +304,21 @@ snd_1_layer = weapon\\shot
                 def assemble_resolved(self, *_args, **_kwargs):
                     return text, []
 
+            class Documents:
+                def read_effective_text(self, path):
+                    target = Path(path)
+                    return EffectiveText(
+                        text=target.read_text(
+                            encoding="utf-8",
+                            errors="replace",
+                        ),
+                        has_draft=False,
+                        exists=target.is_file(),
+                    )
+
             class Ctx:
                 services = Services()
+                documents = Documents()
                 paths = type(
                     "Paths",
                     (),

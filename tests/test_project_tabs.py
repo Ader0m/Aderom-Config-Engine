@@ -47,6 +47,11 @@ class _Services:
 
         return read_xml_text(path)
 
+    def read_bytes(self, path):
+        from core.tools.fs import read_bytes
+
+        return read_bytes(path)
+
 
 class _Window(QMainWindow):
     def __init__(self, events):
@@ -174,6 +179,17 @@ class RestoreProjectTabsTest(unittest.TestCase):
     def setUp(self):
         self.app = qapp()
 
+    @staticmethod
+    def _save_open_tabs(api):
+        records = api._collect_open_tabs()
+        if records is None:
+            return False
+        return api.project.save_tabs(records)
+
+    @staticmethod
+    def _load_saved_tabs(api):
+        return api.project.load_tabs()
+
     def _api(self, root, tasks=None, window_service=None):
         events = EventBus()
         api = PlatformApi(
@@ -210,9 +226,9 @@ class RestoreProjectTabsTest(unittest.TestCase):
             )
             window.editor.set_current_tab("ogg_editor.abc")
 
-            self.assertTrue(api._save_open_tabs())
+            self.assertTrue(self._save_open_tabs(api))
             window.editor.close_all_tabs()
-            api._restore_editor_tabs()
+            api._restore_editor_tabs(self._load_saved_tabs(api))
 
             file_tab = window.editor.get_tab("ui.editor")
             self.assertIsNotNone(file_tab)
@@ -243,13 +259,17 @@ class RestoreProjectTabsTest(unittest.TestCase):
             api, window, project = self._api(d)
             api.project.save_draft(source, "[a]\nx = 2\n")
             window.editor.open_file(source, text="[a]\nx = 2\n")
-            self.assertTrue(api._save_open_tabs())
+            self.assertTrue(self._save_open_tabs(api))
 
             project_id = project.id
             api._begin_project_activation()
             try:
                 loaded = api.project.load(project_id)
-                api._activate_project_state(loaded, "Проект загружен")
+                api._activate_project_state(
+                    loaded,
+                    "Проект загружен",
+                    saved_tabs=self._load_saved_tabs(api),
+                )
             finally:
                 api._end_project_activation()
 
@@ -272,7 +292,7 @@ class RestoreProjectTabsTest(unittest.TestCase):
             api, window, project = self._api(d, tasks=tasks)
             api.project.save_draft(source, "[a]\nx = 2\n")
             window.editor.open_file(source, text="[a]\nx = 2\n")
-            self.assertTrue(api._save_open_tabs())
+            self.assertTrue(self._save_open_tabs(api))
 
             project_id = project.id
             api._begin_project_activation()
@@ -281,7 +301,11 @@ class RestoreProjectTabsTest(unittest.TestCase):
                 draft = api.project.get_draft(source)
                 self.assertIsNotNone(draft)
                 draft.change_ranges = None
-                api._activate_project_state(loaded, "Проект загружен")
+                api._activate_project_state(
+                    loaded,
+                    "Проект загружен",
+                    saved_tabs=self._load_saved_tabs(api),
+                )
             finally:
                 api._end_project_activation()
 
@@ -306,7 +330,7 @@ class RestoreProjectTabsTest(unittest.TestCase):
             api.project.save_draft(source, "[a]\nx = 2\n")
             tab_id = "base.raw:mod_a.ltx"
             self.assertTrue(
-                api.show_text(
+                api.show_raw_text(
                     "[a]\nx = 2\n",
                     "[Raw]mod_a.ltx",
                     readonly=False,
@@ -315,13 +339,17 @@ class RestoreProjectTabsTest(unittest.TestCase):
                     owner="base",
                 )
             )
-            self.assertTrue(api._save_open_tabs())
+            self.assertTrue(self._save_open_tabs(api))
 
             project_id = project.id
             api._begin_project_activation()
             try:
                 loaded = api.project.load(project_id)
-                api._activate_project_state(loaded, "Проект загружен")
+                api._activate_project_state(
+                    loaded,
+                    "Проект загружен",
+                    saved_tabs=self._load_saved_tabs(api),
+                )
             finally:
                 api._end_project_activation()
 
@@ -330,7 +358,7 @@ class RestoreProjectTabsTest(unittest.TestCase):
             self.assertIn("x = 2", tab.text())
             self.assertTrue(self._has_change_marker(tab.editor, 1))
 
-    def test_module_show_text_uses_project_change_map(self):
+    def test_module_show_raw_text_uses_project_change_map(self):
         with tempfile.TemporaryDirectory() as d:
             source = Path(d) / "mod_a.ltx"
             source.write_text("[a]\nx = 1\n", encoding="windows-1251")
@@ -339,7 +367,7 @@ class RestoreProjectTabsTest(unittest.TestCase):
             api.project.save_draft(source, "[a]\nx = 2\n")
             tab_id = "base.raw:mod_a.ltx"
             self.assertTrue(
-                api.show_text(
+                api.show_raw_text(
                     "[a]\nx = 2\n",
                     "[Raw]mod_a.ltx",
                     readonly=False,
@@ -369,7 +397,7 @@ class RestoreProjectTabsTest(unittest.TestCase):
                     return Path(path).suffix.lower() == ".ltx"
 
                 def open(self, path, ctx):
-                    ctx.show_text(
+                    ctx.show_raw_text(
                         "[a]\nx = 1\n",
                         "DLTX PATCH: mod_items_patch.ltx",
                         readonly=False,
@@ -391,9 +419,9 @@ class RestoreProjectTabsTest(unittest.TestCase):
                 owner="base",
             )
 
-            self.assertTrue(api._save_open_tabs())
+            self.assertTrue(self._save_open_tabs(api))
             window.editor.close_all_tabs()
-            api._restore_editor_tabs()
+            api._restore_editor_tabs(self._load_saved_tabs(api))
 
             restored = window.editor.get_tab(tab_id)
             self.assertIsNotNone(restored)
@@ -414,10 +442,12 @@ class RestoreProjectTabsTest(unittest.TestCase):
                 source_path=source,
                 tab_id=tab_id,
             )
-            records = api._capture_open_tabs()
+            records = api._collect_open_tabs()
             self.assertEqual(len(records), 1)
 
-            api.request_open_file = lambda _path: True
+            api.open_document = (
+                lambda _path, context=None, **_kwargs: True
+            )
             api._activate_project_state(
                 project,
                 "Проект создан",
@@ -451,13 +481,17 @@ class RestoreProjectTabsTest(unittest.TestCase):
                 QWidget(),
                 owner="ogg_editor",
             )
-            self.assertTrue(api._save_open_tabs())
+            self.assertTrue(self._save_open_tabs(api))
 
             project_id = project.id
             api._begin_project_activation()
             try:
                 loaded = api.project.load(project_id)
-                api._activate_project_state(loaded, "Проект загружен")
+                api._activate_project_state(
+                    loaded,
+                    "Проект загружен",
+                    saved_tabs=self._load_saved_tabs(api),
+                )
             finally:
                 api._end_project_activation()
 
@@ -542,7 +576,7 @@ class RestoreProjectTabsTest(unittest.TestCase):
                 ]
             )
 
-            api._restore_editor_tabs()
+            api._restore_editor_tabs(self._load_saved_tabs(api))
 
             self.assertIsNotNone(window.editor.get_tab("ui.editor"))
 

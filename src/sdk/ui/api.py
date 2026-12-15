@@ -154,8 +154,31 @@ class UiApi(Protocol):
     def save_project_now(self) -> int:
         """Сохранить черновики проекта сейчас (аналог Ctrl+S)."""
 
-    def open_file_with_search(self, path: Path, search_text: str) -> None:
-        """Открыть файл и перейти к первому вхождению ``search_text``."""
+    def open_document(
+        self,
+        path: Path,
+        *,
+        context: str,
+        line: Optional[int] = None,
+        search: Optional[str] = None,
+        raw: bool = False,
+        quiet: bool = False,
+        request_id: Optional[int] = None,
+        owner: Optional[str] = None,
+    ) -> bool:
+        """Открыть документ каноническим маршрутом платформы.
+
+        ``context`` — контекст открытия (``view``/``edit``/``preview``/
+        ``patch``). ``line`` и ``search`` задают отложенную навигацию по
+        событию ``FILE_OPENED``; ``raw=True`` открывает исходный текст
+        через платформенный raw-presenter ``show_raw_text``: метаданные
+        формата берутся из ``FileOpenHandler.raw_metadata``, а для
+        форматов без raw-обработчика используется обработчик по умолчанию.
+        ``quiet`` подавляет пользовательское сообщение об ошибке.
+        ``request_id`` связывает открытие с уже существующим запросом;
+        ``owner`` — владелец запроса (по умолчанию — модуль-вызывающий).
+        """
+        ...
 
     def log(self, message: str) -> None:
         """Записать сообщение в журнал."""
@@ -175,27 +198,30 @@ class UiApi(Protocol):
     def ask_text(self, prompt: str, initial: str = "") -> str:
         """Запросить строку у пользователя."""
 
-    def show_text(
+    def show_raw_text(
         self,
         text: str,
         label: str,
-        readonly: bool = True,
+        *,
         source_path: Optional[Path] = None,
-        line_number: Optional[int] = None,
-        syntax: bool = True,
-        notice: Optional[str] = None,
-        request_id: Optional[int] = None,
         tab_id: Optional[str] = None,
-    ) -> None:
-        """Показать текст в редакторе/просмотрщике платформы.
+        readonly: bool = True,
+        notice: Optional[str] = None,
+        line_number: Optional[int] = None,
+        request_id: Optional[int] = None,
+        owner: Optional[str] = None,
+    ) -> bool:
+        """Единственный платформенный raw-presenter текста.
 
-        ``source_path`` — файл, содержимое которого показано. Нужен, чтобы
-        событие открытия можно было сопоставить с отложенной навигацией.
-        ``line_number`` — перейти к строке после показа.
-        ``request_id`` — id запроса открытия; ``None`` — взять активный
-        запрос или ожидающий запрос для ``source_path``.
-        ``tab_id`` — открыть/переиспользовать отдельную текстовую вкладку;
-        ``None`` — зарезервированная вкладка ``ui.editor``.
+        ``source_path`` — файл, содержимое которого показано; по нему
+        событие ``FILE_OPENED`` сопоставляется с отложенной навигацией,
+        а карта изменённых строк берётся из проекта. ``tab_id`` задаёт
+        именованную вкладку (``None`` — базовая вкладка ``ui.editor``);
+        ``readonly`` и ``notice`` — режим и уведомление из метаданных
+        формата. ``line_number`` переходит к строке после показа.
+        ``request_id`` — id запроса открытия (``None`` — активный или
+        ожидающий запрос для ``source_path``); ``owner`` — владелец
+        вкладки (по умолчанию — модуль-вызывающий).
         """
 
     def open_window(self, spec: WindowSpec, widget) -> bool:
@@ -210,6 +236,8 @@ class UiApi(Protocol):
         """Открыть вкладку редактора по описанию.
 
         ``spec.owner`` обязателен; фактический владелец — текущий модуль.
+        ``spec.source_path`` и ``spec.request_id`` связывают вкладку с
+        файлом и запросом открытия.
         """
 
     def open_dock(self, spec: DockSpec, widget) -> bool:
@@ -261,26 +289,13 @@ class UiApi(Protocol):
     def request_tab(self, tab_id: str) -> bool:
         """Попросить модуль открыть/сфокусировать вкладку по ключу."""
 
-    def request_file_open(self, path: Path) -> bool:
-        """Попросить открыть файл через перехватываемое действие.
-
-        Если никто не перехватил запрос, платформа открывает файл сама.
-        ``False`` означает, что открытие не удалось.
-        """
-
     def current_file_request_id(self) -> int:
         """id текущего запроса открытия (``0`` вне обработчика).
 
         Асинхронный обработчик должен сохранить значение при старте и
-        передать его в ``open_resolved_tab``/``open_xml_resolved_tab``/
+        передать его в ``ctx.documents.open_resolved_tab``/
         ``notify_file_open_failed``.
         """
-
-    def open_file(self, path: Path) -> None:
-        """Открыть файл через общий маршрутизатор обработчиков."""
-
-    def open_raw(self, path: Path) -> None:
-        """Открыть файл в редакторе без обработчиков модуля."""
 
     def notify_file_open_failed(
         self,
@@ -293,12 +308,6 @@ class UiApi(Protocol):
         ``request_id`` нужен асинхронным обработчикам: без него платформа
         отменит самый старый ожидающий запрос для этого пути.
         """
-
-    def open_at_line(self, path: Path, line_number: int) -> None:
-        """Открыть файл и перейти к строке."""
-
-    def open_raw_at_line(self, path: Path, line_number: int) -> None:
-        """Открыть исходный файл без обработчиков и перейти к строке."""
 
     def undo(self) -> None:
         """Отменить действие в редакторе."""

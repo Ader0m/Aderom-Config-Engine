@@ -69,14 +69,19 @@ class TextDraftStorageTest(unittest.TestCase):
             draft = _text_draft(source, "[a]\nx = 2\n", "[a]\nx = 1\n")
 
             payload = store.build_text_payload(draft)
-            self.assertEqual(payload["current_text"], "[a]\nx = 2\n")
-            self.assertEqual(payload["original_text"], "[a]\nx = 1\n")
+            self.assertEqual(payload["format"], "line-delta-v1")
+            self.assertNotIn("current_text", payload)
+            self.assertNotIn("original_text", payload)
             self.assertNotIn("saved_text", payload)
+            self.assertTrue(payload["delta"]["edits"])
 
-            store.write_payload(
-                store.text_target(Path(d), source),
-                payload,
-            )
+            target = store.text_target(Path(d), source)
+            store.write_payload(target, payload)
+            written = json.loads(target.read_text(encoding="utf-8"))
+            self.assertNotIn("_base_text", written)
+            self.assertNotIn("current_text", written)
+            self.assertTrue((target.parent / written["base_file"]).is_file())
+
             loaded = store.read_text_drafts(Path(d))
             self.assertEqual(len(loaded), 1)
             self.assertEqual(loaded[0].path, source)
@@ -85,24 +90,30 @@ class TextDraftStorageTest(unittest.TestCase):
             self.assertEqual(loaded[0].saved_text, "[a]\nx = 2\n")
             self.assertEqual(loaded[0].revision, 2)
 
-    def test_large_text_is_compressed(self):
+    def test_large_text_base_is_compressed_and_delta_is_small(self):
         with tempfile.TemporaryDirectory() as d:
             store = DraftStore()
             source = Path(d) / "system.ltx"
-            draft = _text_draft(source, BIG_TEXT)
+            changed = BIG_TEXT.replace("x = 1", "x = 2", 1)
+            draft = _text_draft(source, changed, BIG_TEXT)
 
             payload = store.build_text_payload(draft)
+            target = store.text_target(Path(d), source)
+            store.write_payload(target, payload)
+            base_path = target.parent / payload["base_file"]
+            base_payload = json.loads(base_path.read_text(encoding="utf-8"))
             self.assertEqual(
-                payload["current_text"]["encoding"],
+                base_payload["text"]["encoding"],
                 "zlib+base64",
             )
-
-            store.write_payload(
-                store.text_target(Path(d), source),
-                payload,
-            )
+            # Полный текст не пишется в JSON дельты: только одна строка.
+            written = json.loads(target.read_text(encoding="utf-8"))
+            self.assertLess(target.stat().st_size, 1024)
+            self.assertEqual(len(written["delta"]["edits"]), 1)
+            self.assertEqual(len(written["delta"]["edits"][0]["text"]), 6)
             loaded = store.read_text_drafts(Path(d))
-            self.assertEqual(loaded[0].current_text, BIG_TEXT)
+            self.assertEqual(loaded[0].current_text, changed)
+            self.assertEqual(loaded[0].original_text, BIG_TEXT)
 
     def test_corrupted_draft_is_skipped(self):
         with tempfile.TemporaryDirectory() as d:
@@ -130,8 +141,14 @@ class TextDraftStorageTest(unittest.TestCase):
             )
             self.assertTrue(target.is_file())
 
+            for base_path in target.parent.glob(target.stem + ".*.base"):
+                self.assertTrue(base_path.is_file())
             store.delete_text(Path(d), source)
             self.assertFalse(target.is_file())
+            self.assertEqual(
+                list(target.parent.glob(target.stem + ".*.base")),
+                [],
+            )
             store.delete_text(Path(d), source)
 
 
@@ -177,6 +194,9 @@ class ResolvedDraftStorageTest(unittest.TestCase):
 
             payload = store.build_resolved_payload(draft)
             self.assertEqual(payload["version"], RESOLVED_DRAFT_VERSION)
+            self.assertEqual(payload["format"], "line-delta-v1")
+            self.assertNotIn("current_text", payload)
+            self.assertNotIn("original_text", payload)
             self.assertEqual(
                 payload["line_sources"]["version"],
                 LINE_SOURCE_IDS_VERSION,
@@ -223,15 +243,53 @@ class ResolvedDraftStorageTest(unittest.TestCase):
             "app.projects.drafts._serialize_line_sources",
             side_effect=AssertionError("line_sources пересобраны"),
         ):
-            cached = DraftStore.build_resolved_payload(
-                draft,
-                line_sources_payload=payload["line_sources"],
-            )
+            cached = DraftStore.build_resolved_payload(draft)
 
         self.assertIs(
             cached["line_sources"],
             payload["line_sources"],
         )
+
+    def test_update_line_sources_keeps_incremental_cache(self):
+        old = (
+            LineSource(kind="key", display="system.ltx:1"),
+            None,
+            LineSource(kind="key", display="system.ltx:3"),
+        )
+        inserted = old[:2] + (None,) + old[2:]
+        draft = _resolved_draft(
+            Path("configs"),
+            "[a]\nx = 1\n",
+            old,
+        )
+        DraftStore.build_resolved_payload(draft)
+
+        self.assertTrue(
+            DraftStore.update_line_sources(
+                draft,
+                inserted,
+                ("insert", 2),
+            )
+        )
+        with patch(
+            "app.projects.drafts._serialize_line_sources",
+            side_effect=AssertionError("line_sources пересобраны"),
+        ):
+            updated = DraftStore.build_resolved_payload(draft)[
+                "line_sources"
+            ]
+        full = DraftStore.build_resolved_payload(
+            _resolved_draft(
+                Path("configs"),
+                "[a]\nx = 1\n",
+                inserted,
+            )
+        )["line_sources"]
+        self.assertEqual(
+            _deserialize_line_sources(updated),
+            _deserialize_line_sources(full),
+        )
+        self.assertEqual(updated["sources"], full["sources"])
 
     def test_line_sources_payload_updates_on_insert_and_delete(self):
         old = (
@@ -311,6 +369,15 @@ class ResolvedDraftStorageTest(unittest.TestCase):
             )
             self.assertEqual(
                 loaded._line_sources_payload["ids"],
+                payload["line_sources"]["ids"],
+            )
+            with patch(
+                "app.projects.drafts._serialize_line_sources",
+                side_effect=AssertionError("line_sources пересобраны"),
+            ):
+                rebuilt = DraftStore.build_resolved_payload(loaded)
+            self.assertEqual(
+                rebuilt["line_sources"]["ids"],
                 payload["line_sources"]["ids"],
             )
 

@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from tests.support import SRC  # noqa: F401
 
 from sdk.contracts import ProjectOverlay
-from sdk.features.documents import ResolvedDraftInfo
+from sdk.features.documents import EffectiveText, ResolvedDraftInfo
 from sdk.features.items import ItemEntry, LocalizationString
 from sdk.kernel import ModuleManifest
 from core.localization import edit_localization_text
@@ -60,37 +60,52 @@ class _Platform:
     def project_overlay(self):
         return ProjectOverlay()
 
-    def document_text(self, path):
+    def read_effective_text(self, path):
+        key = Path(path)
         if self.project is not None:
-            text = self.project.get_text(Path(path))
+            text = self.project.get_text(key)
             if text is not None:
-                return text
-        return self.files.get(Path(path), "")
+                return EffectiveText(
+                    text=text,
+                    has_draft=True,
+                    exists=True,
+                )
+        present = key in self.files
+        return EffectiveText(
+            text=self.files.get(key, ""),
+            has_draft=False,
+            exists=present,
+        )
 
-    def write_project_text(self, path, text):
-        if self.project is not None:
-            self.project.update_draft(path, text)
-            return True
-        self.files[Path(path)] = str(text)
-        return True
-
-    def write_project_text_async(
+    def save_text_draft(
         self,
         path,
-        text,
+        text=None,
+        *,
         on_done=None,
         original_text=None,
     ):
-        self.async_text_writes.append(
-            (Path(path), str(text), original_text)
-        )
-        if self.project is not None:
-            self.project.update_draft(path, text)
+        if isinstance(path, (tuple, list)):
+            for item_path, item_text in path:
+                self._write_one(item_path, item_text, None)
         else:
-            self.files[Path(path)] = str(text)
+            self.async_text_writes.append(
+                (Path(path), str(text), original_text)
+            )
+            self._write_one(path, text, original_text)
         if on_done is not None:
             on_done(True, None)
         return True
+
+    def _write_one(self, path, text, original_text):
+        if self.project is not None:
+            self.project.update_draft(
+                path,
+                text,
+                original_text=original_text,
+            )
+        else:
+            self.files[Path(path)] = str(text)
 
     def resolved_draft(self, tab_id):
         return ResolvedDraftInfo(

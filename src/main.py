@@ -13,6 +13,7 @@
 """
 
 import ctypes
+import os
 import shutil
 import sys
 import time
@@ -22,20 +23,6 @@ from pathlib import Path
 # Открытый файл диагностики держим на уровне модуля: faulthandler не
 # копирует дескриптор и должен иметь живой объект.
 _CRASH_LOG = None
-
-
-def _application_root(app_dir):
-    """Каталог portable-приложения, рядом с которым лежат данные.
-
-    В исходной раскладке код лежит в ``<root>/src``, поэтому данные
-    должны быть в ``<root>``. В замороженной сборке — рядом с exe.
-    """
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent
-    app_dir = Path(app_dir).resolve()
-    if app_dir.name.lower() == "src":
-        return app_dir.parent
-    return app_dir
 
 
 def _migrate_generated_dir(old_dir, new_dir):
@@ -116,15 +103,94 @@ def _dpi():
             pass
 
 
+def _register_platform_actions(
+    api,
+    commands,
+    workspace_actions,
+    common_actions,
+    vfs_search,
+):
+    """Зарегистрировать меню, действия и команды платформы.
+
+    У каждого действия один обработчик: меню, контекстное действие и
+    команда ссылаются на один и тот же метод, а не на разные обёртки.
+    """
+    api.register_menu(
+        "Файл", "Открыть папку...",
+        workspace_actions.choose_directory, "Ctrl+O",
+    )
+    api.register_menu(
+        "Файл", "Пересобрать VFS",
+        workspace_actions.run, "Ctrl+Shift+R",
+    )
+    api.register_menu(
+        "Вид", "Сортировать по убыванию (Файлов в дереве)",
+        api.sort_file_tree_by_files_desc,
+    )
+    api.register_menu("Правка", "Отменить", api.request_editor_undo)
+    api.register_menu("Правка", "Повторить", api.request_editor_redo)
+    api.register_menu("Правка", "Найти в файле", api.request_editor_find)
+    api.register_menu(
+        "Правка",
+        "Найти в файлах VFS…",
+        vfs_search.show,
+        "Ctrl+Shift+F",
+    )
+    api.register_tree_context_action(
+        "Открыть исходный файл",
+        common_actions.open_raw,
+    )
+    api.register_tree_context_action(
+        "Открыть в Notepad++",
+        common_actions.open_in_external_editor,
+    )
+    api.register_tree_context_action(
+        "Копировать относительный путь",
+        common_actions.copy_relative_path,
+    )
+    api.register_file_action(
+        "Открыть исходный файл",
+        common_actions.open_raw,
+    )
+    api.register_file_action(
+        "Открыть в Notepad++",
+        common_actions.open_in_external_editor,
+    )
+    commands.register(
+        "workspace.choose_dir",
+        workspace_actions.choose_directory,
+    )
+    commands.register("workspace.rebuild", workspace_actions.run)
+    commands.register("platform.open_raw", common_actions.open_raw)
+    commands.register(
+        "platform.open_notepad",
+        common_actions.open_in_external_editor,
+    )
+    commands.register(
+        "platform.assemble_open",
+        common_actions.assemble_and_open,
+    )
+    commands.register(
+        "platform.copy_relative_path",
+        common_actions.copy_relative_path,
+    )
+    commands.register(
+        "platform.sort_tree_files_desc",
+        api.sort_file_tree_by_files_desc,
+    )
+    commands.register(vfs_search.COMMAND, vfs_search.show)
+
+
 def main():
     import multiprocessing as mp
 
     mp.freeze_support()
 
+    from PyQt5.QtCore import QThread
     from PyQt5.QtWidgets import QApplication
 
     from app.patching.audit import PatchAuditLog
-    from app.paths import PathsAdapter
+    from app.paths import PathsAdapter, application_root
     from app.processes import ProcessExecutor
     from app.search import VfsSearchService
     from app.settings import AppSettings
@@ -179,7 +245,7 @@ def main():
     # Portable-раскладка: код может лежать в src/, но все данные
     # приложения — generated/projects — находятся рядом с приложением.
     app_dir = Path(__file__).resolve().parent
-    app_root = _application_root(app_dir)
+    app_root = application_root(app_dir)
     generated_dir = app_root / "generated"
     projects_dir = app_root / "projects"
     settings = AppSettings(app_root / "config" / "app.json")
@@ -200,6 +266,16 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName("Aderom Config Editor")
     app.setApplicationVersion("0.4.0")
+
+    # Тяжёлые операции не должны выполняться в UI-потоке: в strict-режиме
+    # вызов падает сразу, иначе пишется предупреждение. Отключение для
+    # отладки: ACE_STRICT_UI_THREAD=0.
+    from runtime_guard import configure_heavy_guard
+
+    configure_heavy_guard(
+        lambda: QThread.currentThread() is app.thread(),
+        strict=os.environ.get("ACE_STRICT_UI_THREAD", "1") != "0",
+    )
     apply_theme(app)
 
     _install_crash_log(generated_dir)
@@ -223,6 +299,15 @@ def main():
         resolved_max_disk_bytes=1_000_000_000,
         format_version=CACHE_FORMAT_VERSION,
     )
+    from core.patching.targets import (
+        configure_cache_service as configure_patch_names_cache,
+    )
+    from core.tools.vfs import (
+        configure_cache_service as configure_vfs_cache,
+    )
+
+    configure_vfs_cache(cache_service)
+    configure_patch_names_cache(cache_service)
     tree_builder = TreeBuilder(
         cache_service=cache_service,
     )
@@ -234,6 +319,7 @@ def main():
     # Резолвер и сборка
     resolver_service = ResolverService(
         cache_service=cache_service,
+        process_executor=process_executor,
     )
     xml_resolve_service = XmlResolveService(
         cache_service=cache_service,
@@ -299,7 +385,7 @@ def main():
             "Кэш старого формата удалён: %s (пересборка при первом обращении)"
             % ", ".join(removed_caches)
         )
-    # Внешний редактор не должен сохранять правки в проект, которого нет.
+    # Внешний редактор всегда открывает файлы только для чтения.
     services.resolve.set_project_active(api.can_edit_documents)
 
     # Движок подсказок: провайдеры регистрируются в composition root,
@@ -350,63 +436,13 @@ def main():
         tasks,
         search_service=VfsSearchService(process_executor),
     )
-    api.register_menu(
-        "Файл", "Открыть папку...",
-        workspace_actions.choose_directory, "Ctrl+O",
+    _register_platform_actions(
+        api,
+        commands,
+        workspace_actions,
+        common_actions,
+        vfs_search,
     )
-    api.register_menu(
-        "Файл", "Пересобрать VFS",
-        workspace_actions.run, "Ctrl+Shift+R",
-    )
-    api.register_menu(
-        "Вид", "Сортировать по убыванию (Файлов в дереве)",
-        common_actions.sort_tree_by_files_desc,
-    )
-    api.register_menu("Правка", "Отменить", common_actions.undo)
-    api.register_menu("Правка", "Повторить", common_actions.redo)
-    api.register_menu("Правка", "Найти в файле", common_actions.find)
-    api.register_menu(
-        "Правка",
-        "Найти в файлах VFS…",
-        vfs_search.show,
-        "Ctrl+Shift+F",
-    )
-    api.register_tree_context_action(
-        "Открыть исходный файл",
-        common_actions.open_raw,
-    )
-    api.register_tree_context_action(
-        "Открыть в Notepad++",
-        common_actions.open_in_external_editor,
-    )
-    api.register_tree_context_action(
-        "Копировать относительный путь",
-        common_actions.copy_relative_path,
-    )
-    api.register_file_action(
-        "Открыть в Notepad++",
-        common_actions.open_in_external_editor,
-    )
-    commands.register("workspace.choose_dir", workspace_actions.choose_directory)
-    commands.register("workspace.rebuild", workspace_actions.run)
-    commands.register("common.open_raw", common_actions.open_raw)
-    commands.register(
-        "common.open_notepad",
-        common_actions.open_in_external_editor,
-    )
-    commands.register("common.assemble_open", common_actions.assemble_and_open)
-    commands.register(
-        "common.copy_rel_path",
-        common_actions.copy_relative_path,
-    )
-    commands.register(
-        "common.sort_tree_files_desc",
-        common_actions.sort_tree_by_files_desc,
-    )
-    commands.register("common.edit_undo", common_actions.undo)
-    commands.register("common.edit_redo", common_actions.redo)
-    commands.register("common.edit_find", common_actions.find)
-    commands.register(VfsSearchAction.COMMAND, vfs_search.show)
 
     # 3) Загрузка модулей (до построения окна, чтобы регистрации попали в меню).
     def make_context(manifest):

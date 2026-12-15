@@ -4,12 +4,98 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 from typing import Mapping, Optional  # noqa: F401
 
 from .forest import ForestRef, forest_ref
+from .heavy import heavy_operation
+
+
+_OVERLAY_SIGNATURE_VERSION = "ace-overlay-v2"
+_SOURCE_DIGEST_MIN_CACHE = 1024
+_EMPTY_SOURCE_DIGEST = hashlib.sha1(b"").digest()
+
+
+def _canonical_path_key(path) -> str:
+    """Канонический ключ пути для подписи overlay.
+
+    Формула совпадает с ``core.tools.paths.path_key``: SDK не может
+    импортировать ядро, поэтому зеркальная функция проверяется
+    parity-тестом.
+    """
+    try:
+        value = os.fspath(path)
+    except TypeError:
+        value = str(path)
+    if isinstance(value, bytes):
+        value = os.fsdecode(value)
+    return os.path.normcase(
+        os.path.normpath(os.path.abspath(value))
+    )
+
+
+def _signature_update(digest, value) -> None:
+    if isinstance(value, str):
+        value = value.encode("utf-8", "replace")
+    elif not isinstance(value, (bytes, bytearray)):
+        value = str(value).encode("utf-8", "replace")
+    payload = bytes(value)
+    digest.update(len(payload).to_bytes(8, "big"))
+    digest.update(payload)
+
+
+def _line_sources_digest(sources, cache=None) -> bytes:
+    """Быстрый канонический digest последовательности line_sources.
+
+    ``cache`` — внутренний кэш ProjectOverlay, общий для полного и его
+    scoped-проекций: одна и та же неизменяемая последовательность
+    LineSource не пересчитывается на каждый ключ/сборку.
+    """
+    if not sources:
+        return _EMPTY_SOURCE_DIGEST
+    if cache is None:
+        cache = {}
+    cacheable = (
+        isinstance(sources, tuple)
+        and len(sources) >= _SOURCE_DIGEST_MIN_CACHE
+    )
+    if cacheable:
+        cached = cache.get(id(sources))
+        if cached is not None and cached[0] is sources:
+            return cached[1]
+
+    digest = hashlib.sha1()
+    for source in sources:
+        if source is None:
+            digest.update(b"N\n")
+            continue
+        path = getattr(source, "path", None)
+        if path not in (None, ""):
+            try:
+                path = _canonical_path_key(path)
+            except Exception:
+                path = str(path)
+        record = (
+            repr(
+                (
+                    getattr(source, "kind", None),
+                    getattr(source, "display", None),
+                    path,
+                    getattr(source, "line", None),
+                    getattr(source, "open_raw", None),
+                )
+            ).encode("utf-8", "replace")
+        )
+        digest.update(b"L")
+        digest.update(record)
+        digest.update(b"\n")
+    result = digest.digest()
+    if cacheable:
+        cache[id(sources)] = (sources, result)
+    return result
 
 
 @dataclass(frozen=True)
@@ -19,14 +105,28 @@ class ProjectOverlay:
     ``source_files`` — черновики реальных файлов ``{path: text}``.
     ``resolved_edits`` — правки resolved-корней:
     ``{root_path: (original_text, current_text, line_sources)}``.
+    ``asset_files`` — двоичные черновики ``{path: bytes}``,
+    ``new_assets`` — пути новых двоичных файлов.
+
+    ``revision_token`` — единственная подпись состояния overlay: всегда
+    непустая, считается каноническим алгоритмом по содержимому и не
+    принимается извне. ``revision`` — то же значение (совместимое
+    чтение).
     """
 
     source_files: dict = field(default_factory=dict)
     resolved_edits: dict = field(default_factory=dict)
     new_files: frozenset = field(default_factory=frozenset)
-    # Дешёвый токен состояния черновиков из ProjectService. Если он
-    # передан, ревизия не пересчитывает тексты и line_sources.
-    revision_token: str = ""
+    asset_files: dict = field(default_factory=dict)
+    new_assets: frozenset = field(default_factory=frozenset)
+    # Внутренний кэш digest line_sources; исключён из сравнения/repra и
+    # общий между полным overlay и его scoped-проекциями.
+    _source_digest_cache: dict = field(
+        default_factory=dict,
+        init=False,
+        repr=False,
+        compare=False,
+    )
 
     def __post_init__(self):
         # Слой правок — снимок. После создания его нельзя менять:
@@ -62,16 +162,23 @@ class ProjectOverlay:
             "new_files",
             frozenset(self.new_files or ()),
         )
+        normalized_assets = {}
+        for path, data in (self.asset_files or {}).items():
+            if isinstance(data, str):
+                normalized_assets[path] = data.encode("utf-8")
+            else:
+                normalized_assets[path] = bytes(data or b"")
         object.__setattr__(
             self,
-            "revision_token",
-            str(self.revision_token or ""),
+            "asset_files",
+            MappingProxyType(normalized_assets),
         )
         object.__setattr__(
             self,
-            "_revision",
-            str(self.revision_token or "") or None,
+            "new_assets",
+            frozenset(self.new_assets or ()),
         )
+        object.__setattr__(self, "_revision", None)
 
     def __reduce__(self):
         # MappingProxyType не picklable, а overlay передаётся в
@@ -82,94 +189,148 @@ class ProjectOverlay:
                 dict(self.source_files),
                 dict(self.resolved_edits),
                 frozenset(self.new_files),
-                self.revision_token,
+                dict(self.asset_files),
+                frozenset(self.new_assets),
             ),
         )
 
+    def scoped(
+        self,
+        *,
+        source_files=None,
+        resolved_edits=None,
+        new_files=None,
+        asset_files=None,
+        new_assets=None,
+    ) -> "ProjectOverlay":
+        """Проекция overlay: те же данные, суженные вызывающим слоем.
+
+        Подпись проекции считается тем же каноническим алгоритмом.
+        """
+        result = ProjectOverlay(
+            source_files=(
+                self.source_files
+                if source_files is None
+                else source_files
+            ),
+            resolved_edits=(
+                self.resolved_edits
+                if resolved_edits is None
+                else resolved_edits
+            ),
+            new_files=(
+                self.new_files if new_files is None else new_files
+            ),
+            asset_files=(
+                self.asset_files
+                if asset_files is None
+                else asset_files
+            ),
+            new_assets=(
+                self.new_assets
+                if new_assets is None
+                else new_assets
+            ),
+        )
+        # Кэш digest line_sources общий с родителем: scoped-копия не
+        # пересчитывает миллион источников заново.
+        object.__setattr__(
+            result,
+            "_source_digest_cache",
+            self._source_digest_cache,
+        )
+        return result
+
+    @heavy_operation("ProjectOverlay.revision_token")
     def _compute_revision(self) -> str:
         digest = hashlib.sha1()
+        _signature_update(digest, _OVERLAY_SIGNATURE_VERSION)
 
         for path, text in sorted(
             self.source_files.items(),
-            key=lambda item: str(item[0]).lower(),
+            key=lambda item: _canonical_path_key(item[0]),
         ):
-            digest.update(str(path).lower().encode("utf-8", "replace"))
-            digest.update(b"\0")
-            digest.update(
-                hashlib.sha1(
-                    str(text).encode("utf-8", "replace")
-                ).digest()
-            )
-            digest.update(b"\1")
+            _signature_update(digest, "S")
+            _signature_update(digest, _canonical_path_key(path))
+            _signature_update(digest, str(text))
 
         for path, value in sorted(
             self.resolved_edits.items(),
-            key=lambda item: str(item[0]).lower(),
+            key=lambda item: _canonical_path_key(item[0]),
         ):
-            digest.update(str(path).lower().encode("utf-8", "replace"))
-            digest.update(b"\2")
-            digest.update(
-                hashlib.sha1(
-                    str(value[0]).encode("utf-8", "replace")
-                ).digest()
-            )
-            digest.update(b"\0")
-            digest.update(
-                hashlib.sha1(
-                    str(value[1]).encode("utf-8", "replace")
-                ).digest()
-            )
+            _signature_update(digest, "R")
+            _signature_update(digest, _canonical_path_key(path))
+            _signature_update(digest, str(value[0]))
+            _signature_update(digest, str(value[1]))
             # Карта источников входит в ревизию по содержимому, а не по
             # длине: иначе смена владельца строки оставляла бы старый
-            # resolved-кэш. Ревизия считается один раз на overlay.
-            digest.update(b"\3")
+            # resolved-кэш. Digest последовательности считается один раз
+            # на неизменяемый кортеж и переиспользуется scoped-проекциями.
             sources = value[2] if len(value) > 2 else ()
-            for source in sources or ():
-                if source is None:
-                    digest.update(b"none")
-                else:
-                    for attr in (
-                        "kind",
-                        "display",
-                        "path",
-                        "line",
-                        "open_raw",
-                    ):
-                        digest.update(
-                            repr(getattr(source, attr, None)).encode(
-                                "utf-8",
-                                "replace",
-                            )
-                        )
-                        digest.update(b"\0")
-                digest.update(b"\1")
-            digest.update(b"\1")
+            _signature_update(digest, str(len(sources)))
+            digest.update(
+                _line_sources_digest(
+                    sources,
+                    self._source_digest_cache,
+                )
+            )
 
         for path in sorted(
-            (self.new_files or ()),
-            key=lambda item: str(item).lower(),
+            self.new_files or (),
+            key=_canonical_path_key,
         ):
-            digest.update(str(path).lower().encode("utf-8", "replace"))
-            digest.update(b"\4")
+            _signature_update(digest, "N")
+            _signature_update(digest, _canonical_path_key(path))
+
+        for path in sorted(
+            self.new_assets or (),
+            key=_canonical_path_key,
+        ):
+            _signature_update(digest, "A+")
+            _signature_update(digest, _canonical_path_key(path))
+
+        new_asset_keys = {
+            _canonical_path_key(item) for item in self.new_assets
+        }
+        for path, data in sorted(
+            self.asset_files.items(),
+            key=lambda item: _canonical_path_key(item[0]),
+        ):
+            key = _canonical_path_key(path)
+            _signature_update(digest, "A")
+            _signature_update(digest, key)
+            _signature_update(
+                digest,
+                "1" if key in new_asset_keys else "0",
+            )
+            _signature_update(digest, bytes(data or b""))
 
         return digest.hexdigest()
 
     @property
+    @heavy_operation("ProjectOverlay.revision_token")
+    def revision_token(self) -> str:
+        """Каноническая подпись overlay. Всегда непустая."""
+        token = self._revision
+        if token is None:
+            token = self._compute_revision()
+            object.__setattr__(self, "_revision", token)
+        return token
+
+    @property
+    @heavy_operation("ProjectOverlay.revision")
     def revision(self) -> str:
-        """Подпись снимка. Считается лениво и один раз на overlay."""
-        if self._revision is None:
-            object.__setattr__(
-                self,
-                "_revision",
-                self._compute_revision(),
-            )
-        return self._revision
+        """То же значение подписи, что ``revision_token``."""
+        return self.revision_token
 
     def source_map(self) -> dict:
         return dict(self.source_files)
 
     def resolved_map(self) -> dict:
         return dict(self.resolved_edits)
+
+    def asset_map(self) -> dict:
+        return dict(self.asset_files)
 
 @dataclass(frozen=True)
 class SnapshotChanged:

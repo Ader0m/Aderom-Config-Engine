@@ -8,12 +8,14 @@
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Tuple
 
+from runtime_guard import heavy_operation
+
 from core.api.patches import PatchCommitResult
+from core.api.vfs import safe_filename_component
 
 from app.patching.models import PreviewStaleError, ProjectPatchPreview
 from app.projects.models import ProjectError
@@ -31,14 +33,15 @@ class PreviewWriteResult:
 
 
 def _patch_mod_name(project_name) -> str:
-    safe_name = re.sub(
-        r'[<>:"/\\|?*]+',
-        "_",
-        str(project_name or ""),
-    ).strip(" .") or "ACE Patch"
+    safe_name = safe_filename_component(
+        project_name,
+        "ACE Patch",
+        allow_spaces=True,
+    )
     return "ACE Patch - " + safe_name
 
 
+@heavy_operation("write_preview")
 def write_preview(
     project_service,
     patch,
