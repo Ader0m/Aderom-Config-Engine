@@ -51,7 +51,6 @@ from .section_index import SectionIndex
 from .session import ProjectSession
 from .repository import (
     ASSETS_DIR as PROJECT_ASSETS_DIR,
-    CHANGE_MAP_MARKER,
     DRAFTS_DIR as PROJECT_DRAFTS_DIR,
     META_NAME as PROJECT_META_NAME,
     RESOLVED_DIR as PROJECT_RESOLVED_DIR,
@@ -242,10 +241,6 @@ class ProjectService:
         # autosave/flush/load в фоновом потоке, UI не ждёт запись.
         self._pending_deletes = {}
         self.overlay_builder = OverlayBuilder(self._state_lock)
-        # Путь фактического JSON-файла resolved-черновика. Нужен для
-        # миграции старых имён файлов: при сохранении перезаписываем
-        # именно исходный файл, а не создаём рядом второй.
-        self._resolved_draft_files = {}
         # Единый индекс секций на платформу и кэш области сохранённых
         # снимков для revision-aware уведомлений модулей.
         self.section_index = SectionIndex()
@@ -277,16 +272,13 @@ class ProjectService:
     def _reset_project_runtime(self):
         """Единый сброс производного состояния при смене/закрытии проекта."""
         self.invalidate_preview_cache()
-        self._resolved_draft_files.clear()
         self._clear_overlay_cache()
         self._save_scopes.clear()
         self.section_index.invalidate()
 
-    def _activate_project(self, project, resolved_files=None):
+    def _activate_project(self, project):
         """Единственная точка активации нового проекта в сессии."""
         self._reset_project_runtime()
-        if resolved_files:
-            self._resolved_draft_files.update(resolved_files)
         self.session.activate(project)
         self._bump_content_revision()
 
@@ -304,17 +296,17 @@ class ProjectService:
         без повторного чтения с диска и без вызова ``load``.
         """
         previous = self.active
-        previous_resolved = dict(self._resolved_draft_files)
         if previous is not None:
             self.close()
         else:
             self._reset_project_runtime()
         try:
-            resolved_files = prepare() if prepare is not None else None
-            self._activate_project(project, resolved_files)
+            if prepare is not None:
+                prepare()
+            self._activate_project(project)
         except Exception:
             if previous is not None:
-                self._activate_project(previous, previous_resolved)
+                self._activate_project(previous)
             raise
         return project
 
@@ -554,9 +546,9 @@ class ProjectService:
         xml_patch_mode = str(meta["xml_patch_mode"]).lower()
         if xml_patch_mode not in ("dxml_lua", "xml", "xml_override"):
             raise ProjectError("Неизвестный режим XML-патча: %s" % xml_patch_mode)
-        # Схема переводится только после проверки: повреждённый или
-        # чужой проект не перезаписывается. Ошибка чтения, проверки или
-        # миграции не закрывает уже активный проект.
+        # Схема проверяется до активации: повреждённый или чужой проект
+        # не перезаписывается. Ошибка чтения или проверки не закрывает
+        # уже активный проект.
         meta = self.repository.ensure_current(root_dir, meta)
 
         module_settings = {}
@@ -589,86 +581,23 @@ class ProjectService:
             for draft in self.draft_store.read_text_drafts(root_dir):
                 project.drafts[self.path_key(draft.path)] = draft
 
-            resolved_files = {}
-            for draft_path, draft in self.draft_store.read_resolved_drafts(
+            for _draft_path, draft in self.draft_store.read_resolved_drafts(
                 root_dir
             ):
                 key = resolved_key(draft.tab_id, draft.root_path)
-                existing = project.resolved_drafts.get(key)
-                # В старых проектах имя файла не совпадало с ключом,
-                # поэтому после миграции могли остаться два файла на один
-                # черновик. Выбираем более свежий по saved_at.
-                if (
-                    existing is not None
-                    and existing.saved_at > draft.saved_at
-                ):
-                    continue
                 project.resolved_drafts[key] = draft
-                resolved_files[key] = draft_path
 
             for draft in self.draft_store.read_asset_drafts(root_dir):
                 project.assets[self.path_key(draft.path)] = draft
 
-            self._resolved_draft_files.update(resolved_files)
-
-            # Карты изменений — производные данные. Старые проекты могли
-            # не хранить: считаем в памяти и при первом обнаружении
-            # выполняем явную one-time миграцию с backup и маркером. Без
-            # маркера файлы черновиков при загрузке не перезаписываются.
-            text_maps = []
-            resolved_maps = []
-            legacy_text = []
-            legacy_resolved = []
+            # Карты изменений — производные данные; если их нет в
+            # сохранённом черновике, считаем в памяти без перезаписи.
             for draft in project.drafts.values():
-                if getattr(draft, "_legacy_storage", False):
-                    legacy_text.append(draft)
                 if draft.change_ranges is None:
                     draft.change_ranges = self._draft_change_ranges(draft)
-                    text_maps.append(draft)
             for draft in project.resolved_drafts.values():
-                if getattr(draft, "_legacy_storage", False):
-                    legacy_resolved.append(draft)
                 if draft.change_ranges is None:
                     draft.change_ranges = self._draft_change_ranges(draft)
-                    resolved_maps.append(draft)
-
-            if legacy_text or legacy_resolved:
-                if self._migrate_delta_storage(
-                    project,
-                    legacy_text,
-                    legacy_resolved,
-                ):
-                    migrated_text = {id(draft) for draft in legacy_text}
-                    migrated_resolved = {
-                        id(draft) for draft in legacy_resolved
-                    }
-                    text_maps = [
-                        draft
-                        for draft in text_maps
-                        if id(draft) not in migrated_text
-                    ]
-                    resolved_maps = [
-                        draft
-                        for draft in resolved_maps
-                        if id(draft) not in migrated_resolved
-                    ]
-
-            if text_maps or resolved_maps:
-                marker = project.root_dir / CHANGE_MAP_MARKER
-                if marker.is_file():
-                    log.debug(
-                        "Проект %s: карты строк уже мигрированы, "
-                        "файлы черновиков не перезаписываются",
-                        project.id,
-                    )
-                else:
-                    self._migrate_change_maps(
-                        project,
-                        text_maps,
-                        resolved_maps,
-                        marker,
-                    )
-            return resolved_files
 
         return self._switch_active_project(
             project,
@@ -1071,87 +1000,6 @@ class ProjectService:
                 log.exception("Карта изменений: процессный diff недоступен")
         return changed_line_ranges(original, current)
 
-    def _migrate_change_maps(
-        self,
-        project,
-        text_maps,
-        resolved_maps,
-        marker,
-    ) -> bool:
-        """One-time backfill карт строк с backup и маркером."""
-        try:
-            backup_dir = self.repository.create_backup(project.root_dir)
-        except ProjectError as exc:
-            log.warning(
-                "Проект %s: backup перед миграцией карт не создан; "
-                "файлы черновиков не изменены: %s",
-                project.id,
-                exc,
-            )
-            return False
-
-        complete = True
-        for draft in text_maps:
-            try:
-                self._write_draft(project, draft)
-            except Exception as exc:
-                complete = False
-                log.warning(
-                    "Проект: не удалось сохранить карту изменений %s: %s",
-                    draft.path,
-                    exc,
-                )
-        for draft in resolved_maps:
-            try:
-                self._write_resolved_draft(
-                    project,
-                    draft,
-                    saved_text=draft.saved_text,
-                    saved_at=draft.saved_at,
-                    change_ranges=draft.change_ranges,
-                    allow_inactive=True,
-                )
-            except Exception as exc:
-                complete = False
-                log.warning(
-                    "Проект: не удалось сохранить карту изменений %s: %s",
-                    draft.tab_id or draft.root_path,
-                    exc,
-                )
-
-        if not complete:
-            log.warning(
-                "Проект %s: миграция карт строк неполная, маркер не записан; "
-                "backup %s",
-                project.id,
-                backup_dir.name,
-            )
-            return False
-
-        try:
-            write_json_atomic(
-                marker,
-                {
-                    "version": 1,
-                    "created_at": time.time(),
-                    "backup": backup_dir.name,
-                },
-            )
-        except Exception as exc:
-            log.warning(
-                "Проект %s: не удалось записать маркер миграции карт: %s",
-                project.id,
-                exc,
-            )
-            return False
-
-        log.info(
-            "Проект %s: one-time миграция карт строк, backup %s",
-            project.id,
-            backup_dir.name,
-        )
-        return True
-
     def _record_save_scope(
         self,
         project,
@@ -1204,93 +1052,6 @@ class ProjectService:
         )
         with self._state_lock:
             return self._save_scopes.get(cache_key, ((), True))
-
-    def _migrate_delta_storage(
-        self,
-        project,
-        text_drafts,
-        resolved_drafts,
-    ) -> bool:
-        """One-time перевод старых полных черновиков в базу + дельту.
-
-        Перед перезаписью создаётся backup. Если запись не удалась,
-        старый черновик остаётся читаемым и будет мигрирован позже.
-        """
-        try:
-            backup_dir = self.repository.create_backup(project.root_dir)
-        except ProjectError as exc:
-            log.warning(
-                "Проект %s: backup перед миграцией дельт не создан; "
-                "черновики не изменены: %s",
-                project.id,
-                exc,
-            )
-            return False
-
-        complete = True
-        for draft in text_drafts:
-            try:
-                if not self._persist_text_draft(
-                    project,
-                    draft,
-                    allow_inactive=True,
-                ):
-                    complete = False
-                    continue
-                legacy_path = getattr(
-                    draft,
-                    "_legacy_storage_path",
-                    None,
-                )
-                if legacy_path is not None:
-                    target = self.draft_store.text_target(
-                        project.root_dir,
-                        draft.path,
-                    )
-                    if self.path_key(legacy_path) != self.path_key(target):
-                        try:
-                            Path(legacy_path).unlink()
-                        except OSError:
-                            pass
-            except Exception as exc:
-                complete = False
-                log.warning(
-                    "Проект: не удалось перевести черновик в дельту %s: %s",
-                    draft.path,
-                    exc,
-                )
-        for draft in resolved_drafts:
-            try:
-                if not self._write_resolved_draft(
-                    project,
-                    draft,
-                    saved_text=draft.saved_text,
-                    saved_at=draft.saved_at,
-                    change_ranges=draft.change_ranges,
-                    allow_inactive=True,
-                ):
-                    complete = False
-            except Exception as exc:
-                complete = False
-                log.warning(
-                    "Проект: не удалось перевести resolved-черновик "
-                    "в дельту %s: %s",
-                    draft.tab_id or draft.root_path,
-                    exc,
-                )
-        if complete:
-            log.info(
-                "Проект %s: one-time миграция черновиков в дельту, backup %s",
-                project.id,
-                backup_dir.name,
-            )
-        else:
-            log.warning(
-                "Проект %s: миграция черновиков в дельту неполная, backup %s",
-                project.id,
-                backup_dir.name,
-            )
-        return complete
 
     # -------------------------------------------------- черновики
     def update_draft(
@@ -2327,7 +2088,6 @@ class ProjectService:
                     self.draft_store.resolved_target(
                         project.root_dir,
                         draft,
-                        existing=self._resolved_draft_files.get(key),
                     )
                 )
                 project.resolved_drafts[key] = draft
@@ -2432,13 +2192,10 @@ class ProjectService:
             self._bump_content_revision()
             self.invalidate_autosave()
             self._clear_overlay_cache()
-            target = self._resolved_draft_files.pop(key, None)
-            if target is None:
-                target = self.draft_store.resolved_target(
-                    project.root_dir,
-                    draft,
-                )
-            return target
+            return self.draft_store.resolved_target(
+                project.root_dir,
+                draft,
+            )
 
         return self._remove_or_defer(mutate)
 
@@ -2912,7 +2669,6 @@ class ProjectService:
             target = self.draft_store.resolved_target(
                 project.root_dir,
                 draft,
-                existing=self._resolved_draft_files.get(key),
             )
             # Снимок для сериализации: тяжёлое сжатие 40 МБ не должно
             # держать state-lock, за которым ждёт UI.
@@ -2956,7 +2712,6 @@ class ProjectService:
                 expected_target = self.draft_store.resolved_target(
                     project.root_dir,
                     draft,
-                    existing=self._resolved_draft_files.get(key),
                 )
                 if self.path_key(expected_target) != self.path_key(target):
                     return False
@@ -2972,7 +2727,6 @@ class ProjectService:
                         snapshot,
                     )
                     draft.change_ranges = effective_ranges
-                    self._resolved_draft_files[key] = target
         return True
 
     def _make_project_id(self, name: str) -> str:

@@ -9,7 +9,6 @@ from tests.support import SRC  # noqa: F401
 from tests.helpers import write_text
 
 from core.patching.targets import root_candidates
-from core.tools.cache import FileCacheSystem
 from core.tree.builder import TreeBuilder, add_virtual_file
 
 
@@ -25,7 +24,7 @@ class TargetIndexInvalidationTest(unittest.TestCase):
                 cfg / "items" / "item_base.ltx",
                 "[base_item]\ncost = 1\n",
             )
-            forest = TreeBuilder(FileCacheSystem()).build(
+            forest = TreeBuilder().build(
                 cfg,
                 system,
                 use_cache=False,

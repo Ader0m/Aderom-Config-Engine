@@ -8,7 +8,6 @@ from pathlib import Path
 from tests.support import SRC  # noqa: F401
 from tests.helpers import write_text
 
-from core.tools.cache import FileCacheSystem
 from core.tree.builder import TreeBuilder
 from core.tree.query import TreeQueryService
 
@@ -25,7 +24,7 @@ class TreeQueryServiceTest(unittest.TestCase):
         write_text(cfg / "weapons.ltx", "[w]\nx = 1\n")
         write_text(cfg / "ui" / "menu.xml", "<menu/>\n")
         self.cfg = cfg
-        self.forest = TreeBuilder(FileCacheSystem()).build(
+        self.forest = TreeBuilder().build(
             cfg,
             root,
             use_cache=False,

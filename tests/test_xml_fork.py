@@ -91,7 +91,6 @@ class XmlForkTest(unittest.TestCase):
         self.services = Services()
 
     def test_root_mode_merges_references_from_different_ltx_files(self):
-        from core.tools.cache import FileCacheSystem
         from core.tree.builder import TreeBuilder
         from tests.helpers import write_text
 
@@ -126,7 +125,7 @@ class XmlForkTest(unittest.TestCase):
                 '  <string id="old_key"><text>new</text></string>\n'
                 "</string_table>\n"
             )
-            forest = TreeBuilder(FileCacheSystem()).build(
+            forest = TreeBuilder().build(
                 cfg,
                 cfg / "system.ltx",
                 use_cache=False,

@@ -5,10 +5,8 @@ from pathlib import Path
 
 from tests.support import SRC  # noqa: F401
 
-from core.tools.cache import FileCacheSystem
 from core.models import LineSource
 from core.resolver.prebuild import PrebuildService
-from core.tools.cache import ResolvedCache
 from core.resolver.service import ResolverService
 from core.tree.builder import TreeBuilder
 
@@ -27,16 +25,12 @@ class LtxResolverTest(unittest.TestCase):
                 encoding="cp1251",
             )
 
-            cache = FileCacheSystem()
-            forest = TreeBuilder(cache=cache).build(
+            forest = TreeBuilder().build(
                 cfg,
                 cfg / "system.ltx",
                 use_cache=False,
             )
-            service = ResolverService(
-                cache=cache,
-                resolved_cache=ResolvedCache(),
-            )
+            service = ResolverService()
 
             text, sources = service.assemble_resolved(
                 cfg / "system.ltx",
@@ -81,16 +75,12 @@ class LtxResolverTest(unittest.TestCase):
                 encoding="cp1251",
             )
 
-            cache = FileCacheSystem()
-            forest = TreeBuilder(cache=cache).build(
+            forest = TreeBuilder().build(
                 cfg,
                 cfg / "system.ltx",
                 use_cache=False,
             )
-            service = ResolverService(
-                cache=cache,
-                resolved_cache=ResolvedCache(),
-            )
+            service = ResolverService()
             prebuild = PrebuildService(service, workers=1)
             prebuild.start(forest, cfg)
             prebuild.wait()

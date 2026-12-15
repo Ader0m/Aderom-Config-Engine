@@ -11,7 +11,6 @@ from core.patching.ltx.diff import diff_texts
 from core.patching.ltx.document import parse_ltx_document
 from core.patching.ltx.generator import DltxGenerator
 from core.composition import CoreComposition
-from core.tools.cache import FileCacheSystem
 from core.patching.models import PatchFile, PatchOptions
 from core.patching.planner import PatchPlanner
 from core.patching.targets import patch_file_name, resolve_patch_target
@@ -21,8 +20,7 @@ from core.patching.ltx.verifier import (
     apply_patch_document,
 )
 from core.patching.writer import PatchWriteError, PatchWriter
-from core.tree.graph import DisabledCache, ReferenceGraphBuilder
-from core.tools.cache import ResolvedCache
+from core.tree.graph import ReferenceGraphBuilder
 from core.resolver.service import ResolverService
 from core.tree.builder import TreeBuilder
 from core.tree.query import TreeQueryService
@@ -283,18 +281,17 @@ class PatchPipelineTest(unittest.TestCase):
                 "[base]\nx = 1\n[weapon]:base\ny = 2\n",
                 encoding="cp1251",
             )
-            cache = FileCacheSystem()
-            forest = TreeBuilder(cache).build(
+            forest = TreeBuilder().build(
                 cfg,
                 root,
                 use_cache=False,
             )
-            resolver = ResolverService(cache, ResolvedCache())
+            resolver = ResolverService()
             resolver.ensure_adapter(forest, cfg)
             services = CoreComposition(
-                tree_builder=TreeBuilder(cache),
+                tree_builder=TreeBuilder(),
                 tree_query=TreeQueryService(),
-                graph_builder=ReferenceGraphBuilder(DisabledCache()),
+                graph_builder=ReferenceGraphBuilder(),
                 resolver_service=resolver,
                 assembly_service=AssemblyService(
                     resolver,
@@ -347,18 +344,17 @@ class PatchPipelineTest(unittest.TestCase):
                 "[weapon]:base\ny = 2\n"
             )
             source.write_text(before, encoding="cp1251")
-            cache = FileCacheSystem()
-            forest = TreeBuilder(cache).build(
+            forest = TreeBuilder().build(
                 cfg,
                 root,
                 use_cache=False,
             )
-            resolver = ResolverService(cache, ResolvedCache())
+            resolver = ResolverService()
             resolver.ensure_adapter(forest, cfg)
             services = CoreComposition(
-                tree_builder=TreeBuilder(cache),
+                tree_builder=TreeBuilder(),
                 tree_query=TreeQueryService(),
-                graph_builder=ReferenceGraphBuilder(DisabledCache()),
+                graph_builder=ReferenceGraphBuilder(),
                 resolver_service=resolver,
                 assembly_service=AssemblyService(
                     resolver,
@@ -404,18 +400,17 @@ class PatchPipelineTest(unittest.TestCase):
                 "[base]\nx = 1\nkeep = 2\n[weapon]:base\ny = 2\n",
                 encoding="cp1251",
             )
-            cache = FileCacheSystem()
-            forest = TreeBuilder(cache).build(
+            forest = TreeBuilder().build(
                 cfg,
                 root,
                 use_cache=False,
             )
-            resolver = ResolverService(cache, ResolvedCache())
+            resolver = ResolverService()
             resolver.ensure_adapter(forest, cfg)
             services = CoreComposition(
-                tree_builder=TreeBuilder(cache),
+                tree_builder=TreeBuilder(),
                 tree_query=TreeQueryService(),
-                graph_builder=ReferenceGraphBuilder(DisabledCache()),
+                graph_builder=ReferenceGraphBuilder(),
                 resolver_service=resolver,
                 assembly_service=AssemblyService(
                     resolver,
@@ -554,8 +549,7 @@ class PatchPipelineTest(unittest.TestCase):
                 encoding="cp1251",
             )
 
-            cache = FileCacheSystem()
-            forest = TreeBuilder(cache=cache).build(
+            forest = TreeBuilder().build(
                 cfg,
                 root,
                 use_cache=False,
@@ -575,10 +569,7 @@ class PatchPipelineTest(unittest.TestCase):
             )
             patch_path.write_text(generated.text, encoding="cp1251")
 
-            service = ResolverService(
-                cache=cache,
-                resolved_cache=ResolvedCache(),
-            )
+            service = ResolverService()
             text, sources = service.assemble_resolved(root, forest, cfg)
 
             self.assertIn("cost = 150", text)
@@ -742,19 +733,18 @@ class PatchPipelineTest(unittest.TestCase):
             root.write_text('[system]\n#include "a.ltx"\n', encoding="cp1251")
             source.write_text("[w]\ncost = 100\n", encoding="cp1251")
 
-            cache = FileCacheSystem()
-            forest = TreeBuilder(cache).build(
+            forest = TreeBuilder().build(
                 cfg,
                 root,
                 use_cache=False,
             )
-            resolver = ResolverService(cache, ResolvedCache())
+            resolver = ResolverService()
             resolver.ensure_adapter(forest, cfg)
 
             services = CoreComposition(
-                tree_builder=TreeBuilder(cache),
+                tree_builder=TreeBuilder(),
                 tree_query=TreeQueryService(),
-                graph_builder=ReferenceGraphBuilder(DisabledCache()),
+                graph_builder=ReferenceGraphBuilder(),
                 resolver_service=resolver,
                 assembly_service=AssemblyService(
                     resolver,
@@ -812,16 +802,12 @@ class PatchPipelineTest(unittest.TestCase):
                 encoding="cp1251",
             )
 
-            cache = FileCacheSystem()
-            forest = TreeBuilder(cache=cache).build(
+            forest = TreeBuilder().build(
                 cfg,
                 cfg / "system.ltx",
                 use_cache=False,
             )
-            service = ResolverService(
-                cache=cache,
-                resolved_cache=ResolvedCache(),
-            )
+            service = ResolverService()
             adapter = service.ensure_adapter(forest, cfg)
 
             plan = PatchPlanner().plan_document_change(
@@ -853,16 +839,12 @@ class PatchPipelineTest(unittest.TestCase):
                 encoding="cp1251",
             )
 
-            cache = FileCacheSystem()
-            forest = TreeBuilder(cache=cache).build(
+            forest = TreeBuilder().build(
                 cfg,
                 root,
                 use_cache=False,
             )
-            service = ResolverService(
-                cache=cache,
-                resolved_cache=ResolvedCache(),
-            )
+            service = ResolverService()
             adapter = service.ensure_adapter(forest, cfg)
 
             plan = PatchPlanner().plan_document_change(

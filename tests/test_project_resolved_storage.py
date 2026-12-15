@@ -103,15 +103,9 @@ class ResolvedDraftStorageTest(unittest.TestCase):
             self.assertEqual(draft.saved_text, text)
             self.assertFalse(draft.is_dirty)
 
-    def test_legacy_line_sources_are_read_and_share_objects(self):
+    def test_legacy_line_sources_draft_is_not_read(self):
         with tempfile.TemporaryDirectory() as d:
             service, project = self._service(d)
-            source = LineSource(
-                kind="file",
-                display="a.ltx",
-                path=Path(d) / "a.ltx",
-                line=3,
-            )
             legacy = {
                 "tab_id": "resolved:legacy",
                 "root_path": str(Path(d) / "system.ltx"),
@@ -119,46 +113,16 @@ class ResolvedDraftStorageTest(unittest.TestCase):
                 "original_text": "[a]\nx = 1\n",
                 "current_text": "[a]\nx = 2\n",
                 "saved_text": "[a]\nx = 2\n",
-                "line_sources": [
-                    None,
-                    {
-                        "kind": source.kind,
-                        "display": source.display,
-                        "path": str(source.path),
-                        "line": source.line,
-                        "open_raw": source.open_raw,
-                    },
-                    {
-                        "kind": source.kind,
-                        "display": source.display,
-                        "path": str(source.path),
-                        "line": source.line,
-                        "open_raw": source.open_raw,
-                    },
-                ],
+                "line_sources": [None],
             }
-            (project.root_dir / "resolved" / "legacy.json").write_text(
-                json.dumps(legacy),
-                encoding="utf-8",
-            )
+            target = project.root_dir / "resolved" / "legacy.json"
+            target.write_text(json.dumps(legacy), encoding="utf-8")
+            before = target.read_bytes()
 
             loaded = service.load(project.id)
-            self.assertEqual(len(loaded.resolved_drafts), 1)
-            draft = service.get_resolved_draft("resolved:legacy")
-            self.assertIsNone(draft.line_sources[0])
-            self.assertIs(draft.line_sources[1], draft.line_sources[2])
 
-            # При следующем сохранении старый формат мигрирует в v4.
-            service.save_resolved_draft("resolved:legacy")
-            payload = json.loads(
-                (project.root_dir / "resolved" / "legacy.json").read_text(
-                    encoding="utf-8"
-                )
-            )
-            self.assertNotIsInstance(payload["line_sources"], list)
-            self.assertEqual(payload["version"], 4)
-            self.assertEqual(payload["format"], "line-delta-v1")
-            self.assertNotIn("current_text", payload)
+            self.assertEqual(loaded.resolved_drafts, {})
+            self.assertEqual(target.read_bytes(), before)
 
 
 class CorruptedResolvedDraftTest(unittest.TestCase):
@@ -167,25 +131,27 @@ class CorruptedResolvedDraftTest(unittest.TestCase):
             service = ProjectService(Path(d) / "projects")
             project = service.create("Corrupted")
             text = "[a]\nx = 1\n"
-            legacy = {
-                "version": 2,
-                "tab_id": "resolved:corrupted",
-                "root_path": str(Path(d) / "system.ltx"),
-                "title": "RESOLVED",
-                "original_text": text,
-                "current_text": text + text,
-                "line_sources": {"version": 2, "sources": [], "ids": ""},
-            }
-            (project.root_dir / "resolved" / "corrupted.json").write_text(
-                json.dumps(legacy),
-                encoding="utf-8",
+            draft = ProjectResolvedDraft(
+                root_path=Path(d) / "system.ltx",
+                title="RESOLVED",
+                original_text=text,
+                current_text=text + text,
+                saved_text=text + text,
+                tab_id="resolved:corrupted",
             )
+            payload = service.draft_store.build_resolved_payload(draft)
+            target = service.draft_store.resolved_target(
+                project.root_dir,
+                draft,
+            )
+            target.parent.mkdir(parents=True, exist_ok=True)
+            service.draft_store.write_payload(target, payload)
 
             service.load(project.id)
-            draft = service.get_resolved_draft("resolved:corrupted")
-            self.assertEqual(draft.current_text, text)
-            self.assertEqual(draft.saved_text, text)
-            self.assertFalse(draft.is_dirty)
+            loaded = service.get_resolved_draft("resolved:corrupted")
+            self.assertEqual(loaded.current_text, text)
+            self.assertEqual(loaded.saved_text, text)
+            self.assertFalse(loaded.is_dirty)
 
 
 class ResolvedDraftKeyTest(unittest.TestCase):

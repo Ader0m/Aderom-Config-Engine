@@ -15,7 +15,6 @@ from unittest.mock import patch
 from tests.support import SRC  # noqa: F401
 
 from core.resolver.service import ResolverService
-from core.tools.cache import FileCacheSystem, ResolvedCache
 from core.tree.builder import TreeBuilder
 
 
@@ -43,7 +42,7 @@ class LoadCheckTest(unittest.TestCase):
             self.assertEqual(generated["files"], 15)
             self.assertEqual(generated["sections"], 15)
 
-            forest = TreeBuilder(cache=FileCacheSystem()).build(
+            forest = TreeBuilder().build(
                 configs,
                 generated["system"],
                 use_cache=False,
@@ -51,10 +50,7 @@ class LoadCheckTest(unittest.TestCase):
             self.assertEqual(len(forest.files), 15)
             self.assertEqual(len(forest.roots), 4)
 
-            resolver = ResolverService(
-                FileCacheSystem(),
-                ResolvedCache(),
-            )
+            resolver = ResolverService()
             text, _sources = resolver.assemble_resolved(
                 generated["system"],
                 forest,

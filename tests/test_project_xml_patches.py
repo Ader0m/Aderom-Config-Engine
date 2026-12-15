@@ -289,7 +289,6 @@ class ProjectRootMergeTest(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name) / "projects"
 
-        from core.tools.cache import FileCacheSystem
         from core.tree.builder import TreeBuilder
         from tests.helpers import write_text
 
@@ -310,7 +309,7 @@ class ProjectRootMergeTest(unittest.TestCase):
             '\t<string id="st_salmon_descr"><text>old</text></string>\n'
             "</string_table>\n",
         )
-        self.forest = TreeBuilder(FileCacheSystem()).build(
+        self.forest = TreeBuilder().build(
             config,
             config / "system.ltx",
             use_cache=False,

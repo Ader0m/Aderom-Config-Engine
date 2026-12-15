@@ -33,11 +33,7 @@ class TreeBuilder:
     - не генерирует патчи.
     """
 
-    def __init__(self, cache=None, cache_service=None):
-        # ``cache`` — legacy параметр вызовов standalone/тестов;
-        # владельцем кэша всегда является CacheService.
-        del cache
-        self.cache = None
+    def __init__(self, cache_service=None):
         self.cache_service = cache_service or CacheService()
 
     @heavy_operation("TreeBuilder.build")

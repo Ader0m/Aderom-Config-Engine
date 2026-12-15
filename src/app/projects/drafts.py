@@ -5,9 +5,9 @@
 атомарную запись. Он не знает про активный проект, overlay, предпросмотр
 и Qt: этим владеет ``ProjectService``.
 
-Формат расширяется аддитивно: старые черновики читаются без миграции,
-новые поля (карта изменённых строк) пересчитываются лениво. Критические
-изменения формата поднимаются вместе с one-time migration проекта.
+Формат расширяется аддитивно; чтение поддерживает только текущие
+``format``/``version`` черновиков. Старые и неизвестные версии
+пропускаются без преобразования и перезаписи.
 """
 
 from __future__ import annotations
@@ -132,7 +132,7 @@ def _pack_text(value) -> object:
 
 
 def _unpack_text(value, default="") -> str:
-    """Прочитать текстовое поле нового или старого формата."""
+    """Прочитать текстовое поле с поддержкой сжатого представления."""
     if isinstance(value, dict):
         if value.get("encoding") != _ZLIB_BASE64:
             return str(default or "")
@@ -150,7 +150,7 @@ def _unpack_text(value, default="") -> str:
 
 
 def _read_text_field(data, key, default=""):
-    """Прочитать текстовое поле старого (plain) или нового формата."""
+    """Прочитать текстовое поле с поддержкой сжатого представления."""
     if key not in data:
         return default
     return _unpack_text(data.get(key), default=default)
@@ -311,26 +311,13 @@ def update_line_sources_payload(
 
 
 def _deserialize_line_sources(values) -> tuple:
-    """Прочитать новый компактный формат или старый список объектов."""
-    if isinstance(values, dict):
-        return _deserialize_line_sources_v2(values)
-
-    cache = {}
-    result = []
-    for data in values or ():
-        if not isinstance(data, dict):
-            # None — валидная запись «источник неизвестен». Нельзя
-            # выбрасывать её: иначе индексы строк сдвинутся.
-            result.append(None)
-            continue
-        key = _line_source_key(data)
-        source = cache.get(key)
-        if source is None:
-            source = _line_source_from_record(data)
-            if key is not None:
-                cache[key] = source
-        result.append(source)
-    return tuple(result)
+    """Прочитать компактный формат ``line_sources`` текущей версии."""
+    if (
+        not isinstance(values, dict)
+        or values.get("version") != LINE_SOURCE_IDS_VERSION
+    ):
+        raise ValueError("Неподдерживаемый формат line_sources")
+    return _deserialize_line_sources_v2(values)
 
 
 def _deserialize_line_sources_v2(values) -> tuple:
@@ -564,37 +551,27 @@ class DraftStore:
     def _read_text_draft(draft_path: Path) -> Optional[ProjectDraft]:
         try:
             data = json.loads(draft_path.read_text(encoding="utf-8"))
+            if data.get("format") != TEXT_DRAFT_FORMAT:
+                raise ValueError("Неподдерживаемый формат черновика")
+            if int(data.get("version") or 0) != TEXT_DRAFT_VERSION:
+                raise ValueError("Неподдерживаемая версия черновика")
             path = Path(data["path"])
             revision = int(data.get("revision") or 0)
-            legacy = data.get("format") != TEXT_DRAFT_FORMAT
-            if legacy:
-                current = _read_text_field(data, "current_text")
-                original = _read_text_field(
-                    data,
-                    "original_text",
-                    default=current,
-                )
-                saved = _read_text_field(
-                    data,
-                    "saved_text",
-                    default=current,
+            original = _read_base_text(
+                draft_path.parent,
+                data.get("base_file"),
+                data.get("base_sha1"),
+            )
+            edits = deserialize_line_edits(data.get("delta"))
+            current = apply_line_edits(original, edits)
+            if "saved_delta" in data:
+                saved = apply_line_edits(
+                    original,
+                    deserialize_line_edits(data.get("saved_delta")),
                 )
             else:
-                original = _read_base_text(
-                    draft_path.parent,
-                    data.get("base_file"),
-                    data.get("base_sha1"),
-                )
-                edits = deserialize_line_edits(data.get("delta"))
-                current = apply_line_edits(original, edits)
-                if "saved_delta" in data:
-                    saved = apply_line_edits(
-                        original,
-                        deserialize_line_edits(data.get("saved_delta")),
-                    )
-                else:
-                    saved = current
-            draft = ProjectDraft(
+                saved = current
+            return ProjectDraft(
                 path=path,
                 original_text=original,
                 current_text=current,
@@ -608,10 +585,6 @@ class DraftStore:
                     revision,
                 ),
             )
-            if legacy:
-                setattr(draft, "_legacy_storage", True)
-                setattr(draft, "_legacy_storage_path", Path(draft_path))
-            return draft
         except Exception as exc:
             log.warning(
                 "Проект: не удалось прочитать черновик %s: %s",
@@ -718,10 +691,7 @@ class DraftStore:
         self,
         project_dir,
         draft: ProjectResolvedDraft,
-        existing=None,
     ) -> Path:
-        if existing is not None:
-            return Path(existing)
         return (
             Path(project_dir)
             / RESOLVED_DIR
@@ -817,36 +787,30 @@ class DraftStore:
     ) -> Optional[ProjectResolvedDraft]:
         try:
             data = json.loads(draft_path.read_text(encoding="utf-8"))
-            legacy = data.get("format") != TEXT_DRAFT_FORMAT
-            if legacy:
-                raw_current = _read_text_field(data, "current_text")
-                original_text = _read_text_field(
-                    data,
-                    "original_text",
-                    default=raw_current,
+            if data.get("format") != TEXT_DRAFT_FORMAT:
+                raise ValueError(
+                    "Неподдерживаемый формат resolved-черновика"
                 )
-                saved_raw = _read_text_field(
-                    data,
-                    "saved_text",
-                    default=raw_current,
+            if int(data.get("version") or 0) != RESOLVED_DRAFT_VERSION:
+                raise ValueError(
+                    "Неподдерживаемая версия resolved-черновика"
+                )
+            original_text = _read_base_text(
+                draft_path.parent,
+                data.get("base_file"),
+                data.get("base_sha1"),
+            )
+            raw_current = apply_line_edits(
+                original_text,
+                deserialize_line_edits(data.get("delta")),
+            )
+            if "saved_delta" in data:
+                saved_raw = apply_line_edits(
+                    original_text,
+                    deserialize_line_edits(data.get("saved_delta")),
                 )
             else:
-                original_text = _read_base_text(
-                    draft_path.parent,
-                    data.get("base_file"),
-                    data.get("base_sha1"),
-                )
-                raw_current = apply_line_edits(
-                    original_text,
-                    deserialize_line_edits(data.get("delta")),
-                )
-                if "saved_delta" in data:
-                    saved_raw = apply_line_edits(
-                        original_text,
-                        deserialize_line_edits(data.get("saved_delta")),
-                    )
-                else:
-                    saved_raw = raw_current
+                saved_raw = raw_current
             current_text = collapse_duplicated_text(
                 raw_current,
                 original_text,
@@ -877,23 +841,16 @@ class DraftStore:
                     revision,
                 ),
             )
-            if legacy:
-                setattr(draft, "_legacy_storage", True)
-                setattr(draft, "_legacy_storage_path", Path(draft_path))
-            if isinstance(raw_sources, dict):
-                # Компактная карта уже есть в файле: не сериализуем
-                # миллион источников заново при первом автосохранении.
-                # Кэш валиден только при точном совпадении числа строк.
-                expected = current_text.count("\n") + 1
-                if (
-                    raw_sources.get("version") == LINE_SOURCE_IDS_VERSION
-                    and len(line_sources) == expected
-                ):
-                    DraftStore._remember_line_sources_payload(
-                        draft,
-                        line_sources,
-                        raw_sources,
-                    )
+            # Компактная карта уже есть в файле: не сериализуем
+            # миллион источников заново при первом автосохранении.
+            # Кэш валиден только при точном совпадении числа строк.
+            expected = current_text.count("\n") + 1
+            if len(line_sources) == expected:
+                DraftStore._remember_line_sources_payload(
+                    draft,
+                    line_sources,
+                    raw_sources,
+                )
             return draft
         except Exception as exc:
             log.warning(

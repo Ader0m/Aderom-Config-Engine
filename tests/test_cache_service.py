@@ -10,7 +10,7 @@ from tests.support import SRC  # noqa: F401
 
 from core.cache.service import CacheService
 from core.resolver.service import ResolverService
-from core.tools.cache import FileCacheSystem, ObjectCache, ResolvedCache
+from core.tools.cache import ObjectCache, ResolvedCache
 
 
 class CacheServiceTest(unittest.TestCase):
@@ -160,11 +160,7 @@ class CacheServiceTest(unittest.TestCase):
             )()
 
             cache = CacheService()
-            service = ResolverService(
-                FileCacheSystem(),
-                ResolvedCache(),
-                cache_service=cache,
-            )
+            service = ResolverService(cache_service=cache)
             key = service.resolved_key(root, forest, cfg)
             service.store_resolved(
                 root,
@@ -181,14 +177,10 @@ class CacheServiceTest(unittest.TestCase):
     def test_disk_cache_is_reused_without_memory_metadata(self):
         with tempfile.TemporaryDirectory() as d:
             cache_dir = Path(d)
-            first = CacheService(
-                resolved_cache=ResolvedCache(cache_dir=cache_dir)
-            )
+            first = CacheService(cache_dir=cache_dir)
             first.set("xml", ("key",), ("value", None))
 
-            second = CacheService(
-                resolved_cache=ResolvedCache(cache_dir=cache_dir)
-            )
+            second = CacheService(cache_dir=cache_dir)
             calls = []
 
             def compute():
@@ -217,9 +209,7 @@ class CacheServiceTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             cache_dir = Path(d)
             path = Path(d) / "system.ltx"
-            first = CacheService(
-                resolved_cache=ResolvedCache(cache_dir=cache_dir)
-            )
+            first = CacheService(cache_dir=cache_dir)
             first.set(
                 "xml",
                 ("key",),
@@ -228,9 +218,7 @@ class CacheServiceTest(unittest.TestCase):
             )
             first.invalidate_deps([path])
 
-            second = CacheService(
-                resolved_cache=ResolvedCache(cache_dir=cache_dir)
-            )
+            second = CacheService(cache_dir=cache_dir)
             calls = []
 
             def compute():
@@ -266,8 +254,7 @@ class CacheServiceTest(unittest.TestCase):
                 },
             )()
 
-            resolved = ResolvedCache(cache_dir=cache_dir)
-            service = ResolverService(FileCacheSystem(), resolved)
+            service = ResolverService(cache_service=CacheService(cache_dir=cache_dir))
             key = service.resolved_key(root, forest, cfg)
             service.store_resolved(
                 root,

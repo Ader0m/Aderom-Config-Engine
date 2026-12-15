@@ -10,9 +10,7 @@ from unittest.mock import patch
 from tests.support import SRC  # noqa: F401
 
 from core.resolver import service as resolver_service_module
-from core.tools.cache import FileCacheSystem
 from core.models import LineSource
-from core.tools.cache import ResolvedCache
 from core.resolver.service import ResolverService
 
 
@@ -68,10 +66,7 @@ class ResolverServiceTest(unittest.TestCase):
         self.path.write_text("[test]\nx=1\n", encoding="utf-8")
         self.forest = FakeForest(self.path)
         self.adapter = FakeAdapter()
-        self.service = ResolverService(
-            cache=FileCacheSystem(),
-            resolved_cache=ResolvedCache(),
-        )
+        self.service = ResolverService()
         self.service._adapter = self.adapter
 
     def tearDown(self):
@@ -94,10 +89,7 @@ class ResolverServiceTest(unittest.TestCase):
 
     def test_inflight_deduplication(self):
         adapter = BlockingAdapter()
-        service = ResolverService(
-            cache=FileCacheSystem(),
-            resolved_cache=ResolvedCache(),
-        )
+        service = ResolverService()
         service._adapter = adapter
         start = threading.Barrier(2)
         results = []
@@ -218,10 +210,7 @@ class ResolverServiceTest(unittest.TestCase):
                 def __init__(self, scan_dir):
                     self.scan_dir = scan_dir
 
-            service = ResolverService(
-                cache=FileCacheSystem(),
-                resolved_cache=ResolvedCache(),
-            )
+            service = ResolverService()
             adapter1 = service.ensure_adapter(Forest(first), first)
             adapter2 = service.ensure_adapter(Forest(second), second)
 

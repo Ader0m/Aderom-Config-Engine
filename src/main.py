@@ -286,8 +286,7 @@ def main():
     # --------------------------------------------------
 
     # Общий кэш: CacheService — единственный владелец памяти, resolved и
-    # зарегистрированных namespace-бэкендов. Отдельные FileCacheSystem и
-    # ResolvedCache в composition root больше не создаются.
+    # зарегистрированных namespace-бэкендов.
     snapshot_service = SnapshotService()
     cache_service = CacheService(
         cache_dir=generated_dir / "cache-v2" / "resolved",

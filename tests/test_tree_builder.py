@@ -8,7 +8,6 @@ from pathlib import Path
 from tests.support import SRC  # noqa: F401
 from tests.helpers import write_text
 
-from core.tools.cache import FileCacheSystem
 from core.tree.builder import TreeBuilder
 
 
@@ -30,7 +29,7 @@ class TreeBuilderTest(unittest.TestCase):
             cfg / "ui" / "menu.xml",
             "<menu/>\n",
         )
-        forest = TreeBuilder(FileCacheSystem()).build(
+        forest = TreeBuilder().build(
             cfg,
             root,
             use_cache=False,
@@ -81,7 +80,7 @@ class TreeBuilderTest(unittest.TestCase):
                 '[system]\n#include "a.ltx"\n',
             )
             write_text(cfg / "a.ltx", "[a]\nx = 1\n")
-            builder = TreeBuilder(FileCacheSystem())
+            builder = TreeBuilder()
 
             first = builder.build(cfg, root, use_cache=True)
             second = builder.build(cfg, root, use_cache=True)

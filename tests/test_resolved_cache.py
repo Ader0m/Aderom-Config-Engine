@@ -6,7 +6,6 @@ from pathlib import Path
 
 from tests.support import SRC  # noqa: F401
 
-from core.tools.cache import FileCacheSystem
 from core.models import LineSource
 from core.tools.cache import (
     ResolvedCache,
@@ -89,7 +88,7 @@ class ResolvedCacheTest(unittest.TestCase):
                 '[system]\n#include "a.ltx"\n',
             )
             include = write_text(cfg / "a.ltx", "[a]\nx = 1\n")
-            forest = TreeBuilder(FileCacheSystem()).build(
+            forest = TreeBuilder().build(
                 cfg,
                 root,
                 use_cache=False,

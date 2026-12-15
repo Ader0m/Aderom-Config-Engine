@@ -100,7 +100,7 @@ def verify_patch_job(payload):
     generated, resolver_script = payload
     if not resolver_script:
         raise ValueError("Не задан Resolver4.py для процессной проверки")
-    adapter = LtxResolverAdapter(resolver_script, cache=None)
+    adapter = LtxResolverAdapter(resolver_script)
     return PatchRoundTripVerifier(adapter=adapter).verify(generated)
 
 

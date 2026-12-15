@@ -51,6 +51,7 @@ baseline — в `docs/baseline/`. Архив не является источн�
 | P1-08 | `OVERLAY-SIGNATURE` выполнен (ADR-58, SDK `0.25.0`) |
 | P1-09 | `CACHE-SERVICE` выполнен (ADR-59, публичный SDK не менялся, `0.25.0`) |
 | Контракт модулей | Удалён избыточный `optional_requires`; необязательная зависимость выражается только capability через `optional_needs` (ADR-64, SDK `0.26.0`) |
+| Legacy-очистка | Удалены legacy-конструкторы `cache`/`resolved_cache`/`FileCacheSystem` и one-time миграции старых проектов и черновиков; поддерживается только текущая схема проекта (ADR-65) |
 | P2-01 | `DRAFT-WRITERS` выполнен: единые писатели черновиков, сериализатор и кэш `line_sources` в `DraftStore`; публичный SDK не менялся (`0.25.0`) |
 | P2-02 | `EDIT-ENGINE` выполнен: единый движок правки строк/полей/секций в `core.patching.ltx.document`, `app.documents` делегирует через порт, карточка без `edit_section_text`/inline-подгонки `line_sources`; публичный SDK не менялся (`0.25.0`) |
 | P2-03 | `PROJECT-LIFECYCLE` выполнен: единый сценарий create/load/delete/close/flush в `ProjectService`, `create` не вызывает внутренний `load`, `save_tabs`/`load_tabs` выполняются в фоновых задачах жизненного цикла, UI получает готовые записи вкладок; публичный SDK не менялся (`0.25.0`) |
@@ -59,11 +60,11 @@ baseline — в `docs/baseline/`. Архив не является источн�
 | P2-06 | `INFRA-HELPERS` выполнен: единые XML/строковые, safe filename, app root/config dir и theme/hint helper-ы, один `write_json_atomic`; helper-ы для `app` доступны через внутренние порты `core.api.*` (ADR-60); публичный SDK `0.25.0` не менялся |
 | P2-08 | `META-HELPERS` выполнен: единый rollback метаданных (`_update_project_metadata`), единый change-map scheduler для text/resolved, asset-предпросмотр через `ProjectAssetRegistry.relative_for_path`, единственный `resolved_key`-резолвер; публичный SDK `0.25.0` не менялся |
 | P2-07 | `OGG-STATE` выполнен: вкладка `.ogg` не хранит `_saved_data/_saved_text`, dirty/сохранённое состояние принадлежит черновику проекта; один parse-payload helper; один revision-aware `PROJECT_SAVED`-обработчик; публичный SDK `0.25.0` не менялся |
-| Дельта черновиков | Формат `line-delta-v1` (ADR-62): база `<key>.<sha>.base` + дельта строк для text/resolved, legacy-миграция с backup, единый `SectionIndex` и `SavedDraft.sections/full`, потоковая запись текста `PatchWriter`; публичный SDK `0.25.0` не менялся |
+| Дельта черновиков | Формат `line-delta-v1` (ADR-62): база `<key>.<sha>.base` + дельта строк для text/resolved, единый `SectionIndex` и `SavedDraft.sections/full`, потоковая запись текста `PatchWriter`; legacy-миграция удалена ADR-65; публичный SDK `0.25.0` не менялся |
 | Проверка | `python -m tools.verify` (pytest, compileall, `git diff --check`, arch-ratchet) |
 | SDK | `0.26.0`; публичный набор — `sdk.__all__` по allowlist |
 | Запись патчей | **экспериментальная**: `PATCH_WRITE_EXPERIMENTAL=True` (ADR-37); откат — `False`; паритет 19023/19024 не подтверждён |
-| Данные проекта | схема `3`; one-time forward migration с backup; карта изменённых строк черновиков; черновики текста/resolved — база + дельта строк `line-delta-v1` (ADR-62) |
+| Данные проекта | схема `3`; поддерживается только текущая схема без миграций; карта изменённых строк черновиков; черновики текста/resolved — база + дельта строк `line-delta-v1` (ADR-62); старые форматы не читаются (ADR-65) |
 | Кэш | `generated/cache-v2/*`; старый кэш не читается и удаляется при старте |
 | Снимок VFS | `WorkspaceSession.snapshot_id`; смена overlay — новая ревизия |
 | Патч и снимок | план предпросмотра и `expected_snapshot_id` записи привязаны к `forest.cache_id` (ADR-22); правки проекта отсекает токен предпросмотра на основе `overlay.revision_token` (`ace-overlay-v2`, ADR-58/61/63; в UI не читается) |
@@ -346,12 +347,9 @@ baseline — в `docs/baseline/`. Архив не является источн�
 
 - 8.3: 19023/19024 не локализовано; нужен игровой дамп.
 - Поколенческая очистка дискового кэша.
-- GAP-6: ручная очистка `.migration_backup_*`.
 - Активного legacy-долга `getattr`/`callable` в
   `docs/architecture/legacy-baseline.json` нет (`counts: {}`); новые
   нарушения не допускаются. UI-доступ к патч-моделям и UI-diff закрыты.
-- Legacy-конструкторы `cache`/`resolved_cache` — test-only; полное
-  удаление отдельным решением.
 - UI-поток: `tests/test_ui_thread_contract.py` печатает тяжёлые вызовы
   вне `ctx.tasks` и замеры больших списков; ориентиры 50/16 мс —
   стремление, отчёт — `generated/ui-thread-budget.txt`.
@@ -426,8 +424,9 @@ baseline — в `docs/baseline/`. Архив не является источн�
 Активных слойных исключений **нет**.
 `UI_CORE_IMPORT_ALLOWLIST` пуст; прямые импорты `core` из `ui` запрещены.
 `ogg_editor.requires base` — намеренная зависимость ADR-35, а не
-исключение. Legacy-конструкторы `cache`/`resolved_cache` используются
-только в standalone/тестах; production работает через `cache_service`.
+исключение. Legacy-конструкторы `cache`/`resolved_cache`/`FileCacheSystem`
+удалены (ADR-65); production, тесты и tools работают через `CacheService`
+и `cache_service`.
 
 Машинный список legacy-долга — `docs/architecture/legacy-baseline.json`
 (сейчас `counts` пуст, активных исключений нет). Baseline может только

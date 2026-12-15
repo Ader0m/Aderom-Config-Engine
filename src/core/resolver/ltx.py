@@ -40,7 +40,7 @@ class LtxResolverAdapter:
     Он только подключает внешний резолвер и нормализует работу с ним.
     """
 
-    def __init__(self, resolver_script=None, cache=None, cache_service=None):
+    def __init__(self, resolver_script=None, cache_service=None):
         if resolver_script is None:
             resolver_script = find_resolver_script()
 
@@ -48,7 +48,6 @@ class LtxResolverAdapter:
             raise FileNotFoundError("Resolver4.py не найден")
 
         self.resolver_script = Path(resolver_script)
-        self.cache = cache
         self._cache_service = cache_service or CacheService()
 
         self._mod = load_resolver_module(self.resolver_script)

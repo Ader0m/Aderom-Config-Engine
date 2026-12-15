@@ -20,7 +20,7 @@ def assemble_resolved_job(payload):
     ) = payload
     from core.resolver.ltx import LtxResolverAdapter
 
-    adapter = LtxResolverAdapter(resolver_script, cache=None)
+    adapter = LtxResolverAdapter(resolver_script)
     return adapter.assemble_resolved(
         str(root_path),
         source_map,

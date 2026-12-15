@@ -63,7 +63,6 @@ def _init_worker(resolver_script, source_map, abs_map):
 
     _WORKER_STATE["adapter"] = LtxResolverAdapter(
         resolver_script,
-        cache=None,
     )
     _WORKER_STATE["source_map"] = source_map
     _WORKER_STATE["abs_map"] = abs_map

@@ -33,7 +33,6 @@ if str(SRC) not in sys.path:
 from core.patching.ltx.document import declared_sections
 from core.resolver.prebuild import PrebuildService
 from core.resolver.service import ResolverService
-from core.tools.cache import FileCacheSystem, ResolvedCache
 from core.tree.builder import TreeBuilder
 
 FORMAT = "ace-load-check-v1"
@@ -210,8 +209,7 @@ def run_check(config_dir, system, workers=4, timeout=120):
     system = Path(system)
     memory = {"start": _process_memory_mb()}
 
-    cache = FileCacheSystem()
-    tree_builder = TreeBuilder(cache=cache)
+    tree_builder = TreeBuilder()
     forest, tree_ms = _timed(
         lambda: tree_builder.build(
             config_dir,
@@ -221,7 +219,7 @@ def run_check(config_dir, system, workers=4, timeout=120):
     )
     _mem_marker(memory, "after_tree")
 
-    resolver = ResolverService(cache, ResolvedCache())
+    resolver = ResolverService()
     resolved, resolve_ms = _timed(
         lambda: resolver.assemble_resolved(
             system,
@@ -233,21 +231,13 @@ def run_check(config_dir, system, workers=4, timeout=120):
     _mem_marker(memory, "after_resolve")
     sections = len(declared_sections(text))
 
-    prebuild_cache = FileCacheSystem()
-    prebuild_resolver = ResolverService(
-        prebuild_cache,
-        ResolvedCache(),
-    )
+    prebuild_resolver = ResolverService()
     prebuild = PrebuildService(prebuild_resolver, workers=workers)
     prebuild.start(forest, config_dir)
     prebuild_result = _wait_prebuild(prebuild, timeout=timeout)
     _mem_marker(memory, "after_prebuild")
 
-    cancel_cache = FileCacheSystem()
-    cancel_resolver = ResolverService(
-        cancel_cache,
-        ResolvedCache(),
-    )
+    cancel_resolver = ResolverService()
     cancel = PrebuildService(cancel_resolver, workers=workers)
     cancel.start(forest, config_dir)
     cancel_result = _wait_prebuild(

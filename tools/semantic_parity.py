@@ -49,7 +49,6 @@ from core.semantic.parity import (
     parse_section_dump,
 )
 from core.semantic.query import SectionQueryService
-from core.tools.cache import FileCacheSystem, ResolvedCache
 from core.tree.builder import TreeBuilder
 
 
@@ -64,17 +63,12 @@ def _default_configs():
 def _build_model(configs, root_path):
     configs = Path(configs)
     root_path = Path(root_path)
-    cache = FileCacheSystem()
-    forest = TreeBuilder(cache=cache).build(
+    forest = TreeBuilder().build(
         configs,
         root_path,
         use_cache=False,
     )
-    service = ResolverService(
-        cache,
-        ResolvedCache(),
-        cache_service=CacheService(resolved_cache=ResolvedCache()),
-    )
+    service = ResolverService(cache_service=CacheService())
     query = SectionQueryService(service)
     return forest, query.root(root_path, forest, configs)
 

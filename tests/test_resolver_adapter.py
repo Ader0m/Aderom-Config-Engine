@@ -55,7 +55,6 @@ class ResolverAdapterTest(unittest.TestCase):
     def _adapter(self):
         adapter = LtxResolverAdapter.__new__(LtxResolverAdapter)
         adapter.resolver_script = Path("Resolver4.py")
-        adapter.cache = None
         adapter._cls = _Resolver
         return adapter
 

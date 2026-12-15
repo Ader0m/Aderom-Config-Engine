@@ -12,7 +12,6 @@ from sdk.contracts import ProjectOverlay
 
 from core.resolver.prebuild import PrebuildService
 from core.resolver.service import ResolverService
-from core.tools.cache import FileCacheSystem, ResolvedCache
 from core.tree.builder import (
     TreeBuilder,
     add_virtual_file,
@@ -65,7 +64,7 @@ class VirtualOverlayTest(unittest.TestCase):
         )
 
     def test_new_file_is_added_to_tree_and_attached_to_dltx_root(self):
-        forest = TreeBuilder(FileCacheSystem()).build(
+        forest = TreeBuilder().build(
             self.cfg,
             self.system,
             use_cache=False,
@@ -88,16 +87,13 @@ class VirtualOverlayTest(unittest.TestCase):
         overlay = ProjectOverlay(
             source_files={self.mod_path: self.mod_text},
         )
-        forest = TreeBuilder(FileCacheSystem()).build(
+        forest = TreeBuilder().build(
             self.cfg,
             self.system,
             use_cache=False,
             overlay=overlay,
         )
-        service = ResolverService(
-            cache=FileCacheSystem(),
-            resolved_cache=ResolvedCache(),
-        )
+        service = ResolverService()
         logs = []
 
         text, _sources = service.assemble_resolved(
@@ -122,16 +118,13 @@ class VirtualOverlayTest(unittest.TestCase):
         overlay = ProjectOverlay(
             source_files={self.mod_path: self.mod_text},
         )
-        forest = TreeBuilder(FileCacheSystem()).build(
+        forest = TreeBuilder().build(
             self.cfg,
             self.system,
             use_cache=False,
             overlay=overlay,
         )
-        service = ResolverService(
-            cache=FileCacheSystem(),
-            resolved_cache=ResolvedCache(),
-        )
+        service = ResolverService()
         logs = []
 
         service.assemble_resolved(
@@ -152,7 +145,7 @@ class VirtualOverlayTest(unittest.TestCase):
         )
 
     def test_new_file_can_be_added_to_existing_tree(self):
-        forest = TreeBuilder(FileCacheSystem()).build(
+        forest = TreeBuilder().build(
             self.cfg,
             self.system,
             use_cache=False,
@@ -185,16 +178,13 @@ class VirtualOverlayTest(unittest.TestCase):
         overlay = ProjectOverlay(
             source_files={self.mod_path: self.mod_text},
         )
-        forest = TreeBuilder(FileCacheSystem()).build(
+        forest = TreeBuilder().build(
             self.cfg,
             self.system,
             use_cache=False,
             overlay=overlay,
         )
-        service = ResolverService(
-            cache=FileCacheSystem(),
-            resolved_cache=ResolvedCache(),
-        )
+        service = ResolverService()
 
         text, _sources = service.assemble_resolved(
             self.system,
@@ -207,7 +197,7 @@ class VirtualOverlayTest(unittest.TestCase):
         self.assertIn("inv_name = st_ace_project_name", text)
 
     def test_tree_cache_key_includes_overlay_content(self):
-        builder = TreeBuilder(FileCacheSystem())
+        builder = TreeBuilder()
         first = builder.build(
             self.cfg,
             self.system,
@@ -243,15 +233,12 @@ class VirtualOverlayTest(unittest.TestCase):
         self.assertIn(self.mod_path, changed.files)
 
     def test_resolved_override_of_leaf_updates_parent_root(self):
-        forest = TreeBuilder(FileCacheSystem()).build(
+        forest = TreeBuilder().build(
             self.cfg,
             self.system,
             use_cache=False,
         )
-        service = ResolverService(
-            cache=FileCacheSystem(),
-            resolved_cache=ResolvedCache(),
-        )
+        service = ResolverService()
         leaf_text, sources = service.assemble_resolved(
             self.item_base,
             forest,
@@ -292,15 +279,12 @@ class VirtualOverlayTest(unittest.TestCase):
         self.assertNotIn("kind = i_med", text_again)
 
     def test_prebuild_stores_resolved_edit_under_matching_key(self):
-        forest = TreeBuilder(FileCacheSystem()).build(
+        forest = TreeBuilder().build(
             self.cfg,
             self.system,
             use_cache=False,
         )
-        service = ResolverService(
-            cache=FileCacheSystem(),
-            resolved_cache=ResolvedCache(),
-        )
+        service = ResolverService()
         leaf_text, sources = service.assemble_resolved(
             self.item_base,
             forest,
@@ -329,16 +313,13 @@ class VirtualOverlayTest(unittest.TestCase):
         first_overlay = ProjectOverlay(
             source_files={self.mod_path: self.mod_text},
         )
-        forest = TreeBuilder(FileCacheSystem()).build(
+        forest = TreeBuilder().build(
             self.cfg,
             self.system,
             use_cache=False,
             overlay=first_overlay,
         )
-        service = ResolverService(
-            cache=FileCacheSystem(),
-            resolved_cache=ResolvedCache(),
-        )
+        service = ResolverService()
         first, _ = service.assemble_resolved(
             self.system,
             forest,

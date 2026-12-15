@@ -12,10 +12,9 @@ from pathlib import Path
 from tests.support import SRC  # noqa: F401
 
 from core.resolver.assembly import AssemblyService
+from core.cache.service import CacheService
 from core.composition import CoreComposition
-from core.tools.cache import FileCacheSystem
-from core.tree.graph import DisabledCache, ReferenceGraphBuilder
-from core.tools.cache import ResolvedCache
+from core.tree.graph import ReferenceGraphBuilder
 from core.resolver.service import ResolverService
 from core.tree.builder import TreeBuilder
 from core.tree.query import TreeQueryService
@@ -388,21 +387,17 @@ class ProjectServiceTest(unittest.TestCase):
             self.assertEqual([project.id for project in projects], [valid.id])
 
     def _services(self, d, cfg, root):
-        cache = FileCacheSystem()
-        forest = TreeBuilder(cache).build(
+        forest = TreeBuilder().build(
             cfg,
             root,
             use_cache=False,
         )
-        resolver = ResolverService(
-            cache,
-            ResolvedCache(cache_dir=Path(d) / "cache"),
-        )
+        resolver = ResolverService(cache_service=CacheService(cache_dir=Path(d) / "cache"))
         resolver.ensure_adapter(forest, cfg)
         services = CoreComposition(
-            tree_builder=TreeBuilder(cache),
+            tree_builder=TreeBuilder(),
             tree_query=TreeQueryService(),
-            graph_builder=ReferenceGraphBuilder(DisabledCache()),
+            graph_builder=ReferenceGraphBuilder(),
             resolver_service=resolver,
             assembly_service=AssemblyService(
                 resolver,
@@ -695,19 +690,18 @@ class ProjectServiceTest(unittest.TestCase):
             root.write_text('[system]\n#include "a.ltx"\n', encoding="cp1251")
             source.write_text("[w]\ncost = 100\n", encoding="cp1251")
 
-            cache = FileCacheSystem()
-            forest = TreeBuilder(cache).build(
+            forest = TreeBuilder().build(
                 cfg,
                 root,
                 use_cache=False,
             )
-            resolver = ResolverService(cache, ResolvedCache())
+            resolver = ResolverService()
             resolver.ensure_adapter(forest, cfg)
 
             services = CoreComposition(
-                tree_builder=TreeBuilder(cache),
+                tree_builder=TreeBuilder(),
                 tree_query=TreeQueryService(),
-                graph_builder=ReferenceGraphBuilder(DisabledCache()),
+                graph_builder=ReferenceGraphBuilder(),
                 resolver_service=resolver,
                 assembly_service=AssemblyService(
                     resolver,
@@ -813,19 +807,18 @@ class ProjectServiceTest(unittest.TestCase):
             root.write_text('[system]\n#include "a.ltx"\n', encoding="cp1251")
             source.write_text("[w]\ncost = 100\n", encoding="cp1251")
 
-            cache = FileCacheSystem()
-            forest = TreeBuilder(cache).build(
+            forest = TreeBuilder().build(
                 cfg,
                 root,
                 use_cache=False,
             )
-            resolver = ResolverService(cache, ResolvedCache())
+            resolver = ResolverService()
             resolver.ensure_adapter(forest, cfg)
 
             services = CoreComposition(
-                tree_builder=TreeBuilder(cache),
+                tree_builder=TreeBuilder(),
                 tree_query=TreeQueryService(),
-                graph_builder=ReferenceGraphBuilder(DisabledCache()),
+                graph_builder=ReferenceGraphBuilder(),
                 resolver_service=resolver,
                 assembly_service=AssemblyService(
                     resolver,
@@ -885,19 +878,18 @@ class ProjectServiceTest(unittest.TestCase):
                 encoding="cp1251",
             )
 
-            cache = FileCacheSystem()
-            forest = TreeBuilder(cache).build(
+            forest = TreeBuilder().build(
                 cfg,
                 root,
                 use_cache=False,
             )
-            resolver = ResolverService(cache, ResolvedCache())
+            resolver = ResolverService()
             resolver.ensure_adapter(forest, cfg)
 
             services = CoreComposition(
-                tree_builder=TreeBuilder(cache),
+                tree_builder=TreeBuilder(),
                 tree_query=TreeQueryService(),
-                graph_builder=ReferenceGraphBuilder(DisabledCache()),
+                graph_builder=ReferenceGraphBuilder(),
                 resolver_service=resolver,
                 assembly_service=AssemblyService(
                     resolver,
@@ -947,19 +939,18 @@ class ProjectServiceTest(unittest.TestCase):
             source_a.write_text("[a]\nx = 1\n", encoding="cp1251")
             source_b.write_text("[b]\ny = 1\n", encoding="cp1251")
 
-            cache = FileCacheSystem()
-            forest = TreeBuilder(cache).build(
+            forest = TreeBuilder().build(
                 cfg,
                 root,
                 use_cache=False,
             )
-            resolver = ResolverService(cache, ResolvedCache())
+            resolver = ResolverService()
             resolver.ensure_adapter(forest, cfg)
 
             services = CoreComposition(
-                tree_builder=TreeBuilder(cache),
+                tree_builder=TreeBuilder(),
                 tree_query=TreeQueryService(),
-                graph_builder=ReferenceGraphBuilder(DisabledCache()),
+                graph_builder=ReferenceGraphBuilder(),
                 resolver_service=resolver,
                 assembly_service=AssemblyService(
                     resolver,
@@ -995,19 +986,18 @@ class ProjectServiceTest(unittest.TestCase):
             root.write_text('[system]\n#include "a.ltx"\n', encoding="cp1251")
             source.write_text("[w]\ncost = 100\n", encoding="cp1251")
 
-            cache = FileCacheSystem()
-            forest = TreeBuilder(cache).build(
+            forest = TreeBuilder().build(
                 cfg,
                 root,
                 use_cache=False,
             )
-            resolver = ResolverService(cache, ResolvedCache())
+            resolver = ResolverService()
             resolver.ensure_adapter(forest, cfg)
 
             services = CoreComposition(
-                tree_builder=TreeBuilder(cache),
+                tree_builder=TreeBuilder(),
                 tree_query=TreeQueryService(),
-                graph_builder=ReferenceGraphBuilder(DisabledCache()),
+                graph_builder=ReferenceGraphBuilder(),
                 resolver_service=resolver,
                 assembly_service=AssemblyService(
                     resolver,
@@ -1056,19 +1046,18 @@ class ProjectServiceTest(unittest.TestCase):
                 encoding="cp1251",
             )
 
-            cache = FileCacheSystem()
-            forest = TreeBuilder(cache).build(
+            forest = TreeBuilder().build(
                 cfg,
                 root,
                 use_cache=False,
             )
-            resolver = ResolverService(cache, ResolvedCache())
+            resolver = ResolverService()
             resolver.ensure_adapter(forest, cfg)
 
             services = CoreComposition(
-                tree_builder=TreeBuilder(cache),
+                tree_builder=TreeBuilder(),
                 tree_query=TreeQueryService(),
-                graph_builder=ReferenceGraphBuilder(DisabledCache()),
+                graph_builder=ReferenceGraphBuilder(),
                 resolver_service=resolver,
                 assembly_service=AssemblyService(
                     resolver,
@@ -1168,19 +1157,18 @@ class ProjectServiceTest(unittest.TestCase):
                 encoding="cp1251",
             )
 
-            cache = FileCacheSystem()
-            forest = TreeBuilder(cache).build(
+            forest = TreeBuilder().build(
                 cfg,
                 root,
                 use_cache=False,
             )
-            resolver = ResolverService(cache, ResolvedCache())
+            resolver = ResolverService()
             resolver.ensure_adapter(forest, cfg)
 
             services = CoreComposition(
-                tree_builder=TreeBuilder(cache),
+                tree_builder=TreeBuilder(),
                 tree_query=TreeQueryService(),
-                graph_builder=ReferenceGraphBuilder(DisabledCache()),
+                graph_builder=ReferenceGraphBuilder(),
                 resolver_service=resolver,
                 assembly_service=AssemblyService(
                     resolver,
@@ -1291,19 +1279,18 @@ class ProjectServiceTest(unittest.TestCase):
             root.write_text('[system]\n#include "a.ltx"\n', encoding="cp1251")
             source.write_text("[w]\ncost = 100\n", encoding="cp1251")
 
-            cache = FileCacheSystem()
-            forest = TreeBuilder(cache).build(
+            forest = TreeBuilder().build(
                 cfg,
                 root,
                 use_cache=False,
             )
-            resolver = ResolverService(cache, ResolvedCache())
+            resolver = ResolverService()
             resolver.ensure_adapter(forest, cfg)
 
             services = CoreComposition(
-                tree_builder=TreeBuilder(cache),
+                tree_builder=TreeBuilder(),
                 tree_query=TreeQueryService(),
-                graph_builder=ReferenceGraphBuilder(DisabledCache()),
+                graph_builder=ReferenceGraphBuilder(),
                 resolver_service=resolver,
                 assembly_service=AssemblyService(
                     resolver,

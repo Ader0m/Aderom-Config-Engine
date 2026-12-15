@@ -22,6 +22,7 @@ from core.api.patches import (
     PatchFile,
     VerificationResult,
 )
+from core.cache.service import CacheService
 from core.composition import CoreComposition
 from core.patching.engines.asset import AssetPatchEngine
 from core.patching.engines.ltx import LtxPatchEngine
@@ -31,9 +32,8 @@ from core.patching.engine import PatchOrchestrator
 from core.patching.writer import PatchWriter
 from core.resolver.assembly import AssemblyService
 from core.resolver.service import ResolverService
-from core.tools.cache import FileCacheSystem, ResolvedCache
 from core.tree.builder import TreeBuilder
-from core.tree.graph import DisabledCache, ReferenceGraphBuilder
+from core.tree.graph import ReferenceGraphBuilder
 from core.tree.query import TreeQueryService
 from core.xml.service import XmlResolveService
 
@@ -47,21 +47,17 @@ class _Change:
 
 
 def _services(d, cfg, root):
-    cache = FileCacheSystem()
-    forest = TreeBuilder(cache).build(
+    forest = TreeBuilder().build(
         cfg,
         root,
         use_cache=False,
     )
-    resolver = ResolverService(
-        cache,
-        ResolvedCache(cache_dir=Path(d) / "cache"),
-    )
+    resolver = ResolverService(cache_service=CacheService(cache_dir=Path(d) / "cache"))
     resolver.ensure_adapter(forest, cfg)
     services = CoreComposition(
-        tree_builder=TreeBuilder(cache),
+        tree_builder=TreeBuilder(),
         tree_query=TreeQueryService(),
-        graph_builder=ReferenceGraphBuilder(DisabledCache()),
+        graph_builder=ReferenceGraphBuilder(),
         resolver_service=resolver,
         assembly_service=AssemblyService(
             resolver,

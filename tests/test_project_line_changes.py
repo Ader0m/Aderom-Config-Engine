@@ -10,7 +10,6 @@ from unittest import mock
 from tests.support import SRC  # noqa: F401
 
 from app.projects import ProjectService
-from app.projects.repository import CHANGE_MAP_MARKER
 from app.projects.change_ranges import expand_change_ranges
 from app.projects.line_changes import (
     changed_line_ranges,
@@ -91,7 +90,7 @@ class ProjectChangeMapPersistenceTest(unittest.TestCase):
             self.assertEqual(restored.change_ranges, ((1, 2),))
             service.close()
 
-    def test_legacy_draft_without_map_is_upgraded_on_load(self):
+    def test_draft_without_map_is_recomputed_in_memory_without_rewrite(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             service = ProjectService(root / "projects")
@@ -112,62 +111,18 @@ class ProjectChangeMapPersistenceTest(unittest.TestCase):
                 json.dumps(data, ensure_ascii=False),
                 encoding="utf-8",
             )
+            before = draft_file.read_bytes()
 
             service.load(project.id)
-            upgraded = json.loads(
-                draft_file.read_text(encoding="utf-8")
-            )
-            self.assertEqual(upgraded["change_map"]["ranges"], [[1, 2]])
-            self.assertTrue(
-                (project.root_dir / CHANGE_MAP_MARKER).is_file()
-            )
+            restored = service.get_draft(source)
+
+            self.assertEqual(restored.change_ranges, ((1, 2),))
+            self.assertEqual(draft_file.read_bytes(), before)
             self.assertEqual(
-                len(list(project.root_dir.glob(".migration_backup_*"))),
-                1,
+                list(project.root_dir.glob(".migration_backup_*")),
+                [],
             )
             service.close()
-
-    def test_marker_prevents_repeated_draft_rewrite(self):
-        with tempfile.TemporaryDirectory() as d:
-            root = Path(d)
-            service = ProjectService(root / "projects")
-            project = service.create("Demo")
-            source = root / "gamedata" / "configs" / "a.ltx"
-            source.parent.mkdir(parents=True)
-            source.write_text("one\ntwo\nthree\n", encoding="cp1251")
-            service.update_draft(source, "one\nchanged\nthree\n")
-            service.autosave()
-            service.close()
-
-            draft_file = next(
-                (project.root_dir / "drafts").glob("*.json")
-            )
-            data = json.loads(draft_file.read_text(encoding="utf-8"))
-            data.pop("change_map", None)
-            draft_file.write_text(
-                json.dumps(data, ensure_ascii=False),
-                encoding="utf-8",
-            )
-            service.load(project.id)
-            service.close()
-
-            data = json.loads(draft_file.read_text(encoding="utf-8"))
-            data.pop("change_map", None)
-            draft_file.write_text(
-                json.dumps(data, ensure_ascii=False),
-                encoding="utf-8",
-            )
-            service.load(project.id)
-            service.close()
-
-            still_without_map = json.loads(
-                draft_file.read_text(encoding="utf-8")
-            )
-            self.assertNotIn("change_map", still_without_map)
-            self.assertEqual(
-                len(list(project.root_dir.glob(".migration_backup_*"))),
-                1,
-            )
 
     def test_reopen_uses_persisted_map_without_recomputing_diff(self):
         with tempfile.TemporaryDirectory() as d:

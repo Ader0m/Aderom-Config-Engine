@@ -15,7 +15,7 @@ from tests.support import SRC  # noqa: F401
 from core.patching.ltx.generator import DltxGenerator
 from core.patching.ltx.verifier import ModelPatchVerifier
 from core.patching.planner import PatchPlanner
-from app.projects import ProjectService
+from app.projects import ProjectError, ProjectService
 
 
 class Forest:
@@ -123,15 +123,10 @@ class OnFileModeTest(unittest.TestCase):
         self.assertIn("d = new", second_text)
         self.assertNotIn("a = new", second_text)
 
-    def test_legacy_in_place_project_loads_as_on_file(self):
+    def test_unknown_save_mode_is_rejected(self):
         projects = ProjectService(Path(self.temp.name) / "legacy")
-        project = projects.create("legacy", save_mode="in_place")
-        self.assertEqual(project.save_mode, "on_file")
-        project_id = project.id
-        projects.close()
-
-        loaded = projects.load(project_id)
-        self.assertEqual(loaded.save_mode, "on_file")
+        with self.assertRaises(ProjectError):
+            projects.create("legacy", save_mode="in_place")
 
 
 if __name__ == "__main__":

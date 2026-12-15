@@ -32,19 +32,11 @@ class ProjectError(Exception):
 
 
 SAVE_MODES = ("root", "on_file", "override")
-_LEGACY_SAVE_MODES = {"in_place": "on_file"}
 
 
 def normalize_save_mode(mode) -> str:
-    """Привести режим проекта к актуальному имени.
-
-    ``in_place`` — старое имя режима, который патчил файл-победитель
-    строки. Для DLTX это неверно, поэтому старые проекты переводятся в
-    ``on_file``: отдельный патч на каждый изменённый файл, но всегда для
-    корня загрузки.
-    """
+    """Привести режим проекта к каноническому имени."""
     value = str(mode or "root").strip().lower().replace("-", "_")
-    value = _LEGACY_SAVE_MODES.get(value, value)
     if value not in SAVE_MODES:
         raise ProjectError(
             "Неизвестный режим формирования патча: %s" % mode

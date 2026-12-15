@@ -197,13 +197,12 @@ class ReferenceGraphBuilder:
     он не запускает резолвер, а сравнивает сырое дерево с сырым.
 
     ``cache_service`` — production-кэш графа (``graph.file`` и
-    ``graph.section``). ``cache`` оставлен для standalone/тестовых
-    сценариев без общего ``CacheService``.
+    ``graph.section``). Без него граф работает без кэширования.
     """
 
-    def __init__(self, cache=None, cache_service=None):
-        self.cache = cache or DisabledCache()
+    def __init__(self, cache_service=None):
         self._cache_service = cache_service
+        self._fallback_cache = DisabledCache()
         if cache_service is not None:
             # Файловый кэш графа — отдельный backend общего CacheService:
             # ключи включают file stamp, поэтому смена файла не требует
@@ -1315,7 +1314,7 @@ class ReferenceGraphBuilder:
                 return ""
             return text
 
-        cached = self.cache.get(("file", str(file_path)))
+        cached = self._fallback_cache.get(("file", str(file_path)))
         if cached is not None:
             return cached
 
@@ -1323,7 +1322,7 @@ class ReferenceGraphBuilder:
         if text is None:
             self._note_read_error(file_path)
             return ""
-        self.cache.set(("file", str(file_path)), text)
+        self._fallback_cache.set(("file", str(file_path)), text)
         return text
 
     @staticmethod

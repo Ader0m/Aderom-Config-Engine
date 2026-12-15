@@ -33,7 +33,6 @@ from core.tools.fs import (
 )
 from core.tools.text import safe_filename_component
 from core.tools.cache import (
-    ResolvedCache,
     file_subtree_signature,
     project_overlay_signature,
     resolver_signature,
@@ -147,30 +146,12 @@ class ResolverService:
 
     def __init__(
         self,
-        cache=None,
-        resolved_cache=None,
         cache_service=None,
         process_executor=None,
     ):
-        """
-        Args:
-            cache: FileCacheSystem — legacy параметр standalone/тестов
-                (резолвер создаёт адаптер с ``use_cache=False``).
-            resolved_cache: ResolvedCache — backend для standalone/тестов;
-                в production backend'ом владеет ``CacheService``.
-            process_executor: ProcessExecutor для CPU-heavy резолва в spawn.
-        """
-        self._cache = cache
+        """Создать сервис с общим ``CacheService``."""
         self._process_executor = process_executor
-        if cache_service is None:
-            if resolved_cache is None:
-                resolved_cache = ResolvedCache()
-            cache_service = CacheService(resolved_cache=resolved_cache)
-            self._legacy_stats_backend = resolved_cache
-        else:
-            self._legacy_stats_backend = None
-        self._resolved_cache = None
-        self._cache_service = cache_service
+        self._cache_service = cache_service or CacheService()
         self._adapter = None
         self._adapter_context = None
         self._adapter_signature = None
@@ -189,8 +170,6 @@ class ResolverService:
         self._cache_service.invalidate_deps(roots)
 
     def cache_stats(self):
-        if self._legacy_stats_backend is not None:
-            return self._legacy_stats_backend.stats()
         stats = self._cache_service.stats()
         result = dict(stats.get("backends", {}).get("resolved", {}))
         result.update(
@@ -241,7 +220,6 @@ class ResolverService:
 
         self._adapter = LtxResolverAdapter(
             script,
-            cache=self._cache,
             cache_service=self._cache_service,
         )
         self._adapter_context = context

@@ -47,8 +47,6 @@ class CacheService:
 
     def __init__(
         self,
-        memory_cache=None,
-        resolved_cache=None,
         format_version=CACHE_FORMAT_VERSION,
         cache_dir=None,
         resolved_max_entries=None,
@@ -57,16 +55,14 @@ class CacheService:
     ):
         self._lock = threading.RLock()
         self._format_version = int(format_version)
-        self._memory = memory_cache or ObjectCache(max_entries=64)
-        if resolved_cache is None:
-            resolved_cache = ResolvedCache(
-                cache_dir=cache_dir,
-                max_entries=resolved_max_entries,
-                max_chars=resolved_max_chars,
-                max_disk_bytes=resolved_max_disk_bytes,
-                format_version=self._format_version,
-            )
-        self._resolved = resolved_cache
+        self._memory = ObjectCache(max_entries=64)
+        self._resolved = ResolvedCache(
+            cache_dir=cache_dir,
+            max_entries=resolved_max_entries,
+            max_chars=resolved_max_chars,
+            max_disk_bytes=resolved_max_disk_bytes,
+            format_version=self._format_version,
+        )
         # Семантическая модель ссылается на объекты Resolver4 и не
         # сериализуется. Держим только несколько корней в памяти.
         self._semantic = ObjectCache(max_entries=4)

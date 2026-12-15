@@ -393,7 +393,7 @@ class ResolvedDraftStorageTest(unittest.TestCase):
             )
             self.assertNotIn("saved_text", payload)
 
-    def test_legacy_source_list_is_read(self):
+    def test_legacy_resolved_draft_is_not_read(self):
         with tempfile.TemporaryDirectory() as d:
             store = DraftStore()
             root = Path(d) / "configs"
@@ -418,21 +418,17 @@ class ResolvedDraftStorageTest(unittest.TestCase):
                             None,
                         ],
                         "revision": 1,
-                        "updated_at": 1.0,
-                        "saved_at": 2.0,
                     },
                     ensure_ascii=False,
                 ),
                 encoding="utf-8",
             )
+            before = target.read_bytes()
 
             loaded = store.read_resolved_drafts(Path(d))
-            self.assertEqual(len(loaded), 1)
-            draft = loaded[0][1]
-            self.assertEqual(draft.current_text, "[a]\nx = 1\n")
-            self.assertEqual(len(draft.line_sources), 2)
-            self.assertEqual(draft.line_sources[0].kind, "key")
-            self.assertIsNone(draft.line_sources[1])
+
+            self.assertEqual(loaded, [])
+            self.assertEqual(target.read_bytes(), before)
 
     def test_corrupted_resolved_draft_is_skipped(self):
         with tempfile.TemporaryDirectory() as d:

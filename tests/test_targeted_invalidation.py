@@ -12,7 +12,6 @@ from sdk.contracts import ProjectOverlay
 
 from core.resolver.service import ResolverService
 from core.services.prebuild import PrebuildServices
-from core.tools.cache import FileCacheSystem, ResolvedCache
 from core.tree.builder import TreeBuilder
 from ui.platform_api import PlatformApi
 
@@ -127,7 +126,7 @@ class WorkspaceRootsTest(unittest.TestCase):
             )
             included.write_text("[test]\nx = 1\n", encoding="cp1251")
 
-            forest = TreeBuilder(cache=FileCacheSystem()).build(
+            forest = TreeBuilder().build(
                 cfg,
                 root,
                 use_cache=False,
@@ -313,12 +312,12 @@ class OverlayScopeTest(unittest.TestCase):
             '[other]\n#include "items\\b.ltx"\n',
             encoding="cp1251",
         )
-        forest = TreeBuilder(FileCacheSystem()).build(
+        forest = TreeBuilder().build(
             cfg,
             system,
             use_cache=False,
         )
-        service = ResolverService(FileCacheSystem(), ResolvedCache())
+        service = ResolverService()
         return cfg, forest, service, system, other, a, b
 
     def test_overlay_for_root_keeps_only_its_subtree(self):

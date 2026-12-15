@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Дельта черновиков: модель, хранение, миграция и область секций."""
+"""Дельта черновиков: модель, хранение и область секций."""
 
 import json
 import random
@@ -130,14 +130,12 @@ class TextDeltaStorageTest(unittest.TestCase):
             loaded = store.read_text_drafts(root)[0]
             self.assertEqual(loaded.current_text, "[a]\nx = 3\n")
 
-    def test_legacy_text_draft_is_migrated_with_backup(self):
+    def test_legacy_text_draft_is_not_read_or_rewritten(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
-            service = ProjectService(root / "projects")
-            project = service.create("LegacyDraft")
             source = root / "configs" / "system.ltx"
-            source.parent.mkdir(parents=True)
-            source.write_text("[a]\nx = 1\n", encoding="utf-8")
+            folder = root / "drafts"
+            folder.mkdir(parents=True)
             legacy = {
                 "path": str(source),
                 "original_text": "[a]\nx = 1\n",
@@ -145,33 +143,15 @@ class TextDeltaStorageTest(unittest.TestCase):
                 "saved_text": "[a]\nx = 2\n",
                 "is_new": False,
                 "revision": 4,
-                "updated_at": 10.0,
-                "saved_at": 9.0,
             }
-            target = service.draft_store.text_target(
-                project.root_dir,
-                source,
-            )
-            target.parent.mkdir(parents=True, exist_ok=True)
+            target = DraftStore().text_target(root, source)
             target.write_text(json.dumps(legacy), encoding="utf-8")
-            service.close()
+            before = target.read_bytes()
 
-            loaded = service.load(project.id)
-            self.assertEqual(service.get_text(source), "[a]\nx = 2\n")
-            payload = json.loads(target.read_text(encoding="utf-8"))
-            self.assertEqual(payload["format"], TEXT_DRAFT_FORMAT)
-            self.assertNotIn("current_text", payload)
-            self.assertNotIn("original_text", payload)
-            self.assertTrue(
-                (target.parent / payload["base_file"]).is_file()
-            )
-            backups = list(
-                loaded.root_dir.glob(".migration_backup_*")
-            )
-            self.assertEqual(len(backups), 1)
-            self.assertTrue(
-                (backups[0] / "drafts" / target.name).is_file()
-            )
+            loaded = DraftStore().read_text_drafts(root)
+
+            self.assertEqual(loaded, [])
+            self.assertEqual(target.read_bytes(), before)
 
 
 class SectionScopeTest(unittest.TestCase):

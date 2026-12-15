@@ -191,12 +191,10 @@ def _timed(fn):
 
 
 def _make_services(
-    cache,
     resolver,
     generated_dir,
     cache_service=None,
     snapshot_service=None,
-    resolved_cache=None,
 ):
     from core.composition import CoreComposition
     from core.resolver.assembly import AssemblyService
@@ -206,10 +204,7 @@ def _make_services(
     from core.xml.service import XmlResolveService
 
     return CoreComposition(
-        tree_builder=TreeBuilder(
-            cache=cache,
-            cache_service=cache_service,
-        ),
+        tree_builder=TreeBuilder(cache_service=cache_service),
         tree_query=TreeQueryService(),
         graph_builder=ReferenceGraphBuilder(
             cache_service=cache_service,
@@ -217,10 +212,7 @@ def _make_services(
         resolver_service=resolver,
         assembly_service=AssemblyService(resolver, generated_dir),
         generated_dir=generated_dir,
-        xml_resolve_service=XmlResolveService(
-            resolved_cache=resolved_cache,
-            cache_service=cache_service,
-        ),
+        xml_resolve_service=XmlResolveService(cache_service=cache_service),
         cache_service=cache_service,
         snapshot_service=snapshot_service,
     )
@@ -242,23 +234,19 @@ def _change_source_text(text):
 def _measure_preview(
     scan,
     forest,
-    cache,
     resolver,
     cache_service=None,
     snapshot_service=None,
-    resolved_cache=None,
 ):
     from app.projects import ProjectService
 
     with tempfile.TemporaryDirectory() as temp:
         temp_dir = Path(temp)
         services = _make_services(
-            cache,
             resolver,
             temp_dir / "generated",
             cache_service=cache_service,
             snapshot_service=snapshot_service,
-            resolved_cache=resolved_cache,
         )
         project = ProjectService(temp_dir / "projects")
         project.create("Baseline", save_mode="root")
@@ -290,16 +278,10 @@ def _measure_disk_cache(scan, forest):
     """Холодное и тёплое открытие resolved-корня через дисковый кэш."""
     from core.cache.service import CacheService
     from core.resolver.service import ResolverService
-    from core.tools.cache import FileCacheSystem, ResolvedCache
 
     with tempfile.TemporaryDirectory() as temp:
-        resolved_cache = ResolvedCache(cache_dir=Path(temp))
-        cache_service = CacheService(resolved_cache=resolved_cache)
-        resolver = ResolverService(
-            FileCacheSystem(),
-            resolved_cache,
-            cache_service=cache_service,
-        )
+        cache_service = CacheService(cache_dir=Path(temp))
+        resolver = ResolverService(cache_service=cache_service)
         resolver.ensure_adapter(forest, scan)
         root = Path(forest.system_root)
         text, cold = _timed(
@@ -343,7 +325,6 @@ def _measure_ui(scan):
     from core.cache.service import CacheService
     from core.resolver.prebuild import PrebuildService
     from core.resolver.service import ResolverService
-    from core.tools.cache import FileCacheSystem, ResolvedCache
     from core.tree.builder import TreeBuilder
     from ui.platform.tasks import TaskService
 
@@ -372,7 +353,6 @@ def _measure_ui(scan):
 
     def build_ui_forest():
         forest = TreeBuilder(
-            cache=FileCacheSystem(),
             cache_service=ui_cache_service,
         ).build(scan, use_cache=False)
         snapshot = ui_snapshot_service.observe_forest(forest)
@@ -395,11 +375,7 @@ def _measure_ui(scan):
 
     # 2) Фоновая предсборка одного корня через PrebuildService.
     forest = build_ui_forest()
-    resolver = ResolverService(
-        FileCacheSystem(),
-        ResolvedCache(),
-        cache_service=ui_cache_service,
-    )
+    resolver = ResolverService(cache_service=ui_cache_service)
     resolver.ensure_adapter(forest, scan)
     prebuild = PrebuildService(resolver, workers=1)
 
@@ -500,18 +476,12 @@ def main(argv=None):
     from app.workspace import SnapshotService
     from core.cache.service import CacheService
     from core.resolver.service import ResolverService
-    from core.tools.cache import FileCacheSystem, ResolvedCache
     from core.tree.builder import TreeBuilder
 
     memory = {"start": _process_memory_mb()}
-    cache = FileCacheSystem()
-    resolved_cache = ResolvedCache()
-    cache_service = CacheService(resolved_cache=resolved_cache)
+    cache_service = CacheService()
     snapshot_service = SnapshotService()
-    tree_builder = TreeBuilder(
-        cache=cache,
-        cache_service=cache_service,
-    )
+    tree_builder = TreeBuilder(cache_service=cache_service)
 
     tree_parts = {}
 
@@ -529,11 +499,7 @@ def main(argv=None):
     forest, tree_ms = _timed(build_tree_production)
     memory["after_tree"] = _process_memory_mb()
 
-    resolver = ResolverService(
-        cache,
-        resolved_cache,
-        cache_service=cache_service,
-    )
+    resolver = ResolverService(cache_service=cache_service)
     resolver.ensure_adapter(forest, scan)
     _sections, resolver_ms = _timed(
         lambda: resolver.run_pass(forest, scan)
@@ -573,11 +539,9 @@ def main(argv=None):
     preview = _measure_preview(
         scan,
         forest,
-        cache,
         resolver,
         cache_service=cache_service,
         snapshot_service=snapshot_service,
-        resolved_cache=resolved_cache,
     )
     memory["after_preview"] = _process_memory_mb()
 

@@ -6,8 +6,7 @@
 - :class:`DiskBackedLRUCache` — общий потокобезопасный LRU-кэш с
   необязательным дисковым слоем ``gzip+pickle``;
 - :class:`ResolvedCache` — кэш результатов резолва (текст + источники);
-- :class:`ObjectCache` — кэш произвольных picklable-объектов;
-- :class:`FileCacheSystem` — простой in-memory кэш для дерева и запросов.
+- :class:`ObjectCache` — кэш произвольных picklable-объектов.
 
 Дисковый формат намеренно сохранён: ключ сериализуется pickle, имя файла —
 SHA1, полезная нагрузка — ``{"key": key, "value": value}`` в gzip. Поэтому
@@ -526,56 +525,3 @@ class ObjectCache(DiskBackedLRUCache):
         stats = super().stats()
         stats["bytes"] = stats.pop("units")
         return stats
-
-
-# ---------------------------------------------------------------- простой кэш
-
-
-class FileCacheSystem:
-    """Центральный in-memory кэш тяжёлых данных.
-
-    В него можно класть дерево, результаты запросов дерева, результаты
-    резолвера, граф связей и превью патчей.
-    """
-
-    def __init__(self, max_entries=64):
-        self._data = OrderedDict()
-        self._snapshot_id = None
-        self._max_entries = max_entries
-
-    def set_snapshot(self, snapshot_id):
-        """Если снимок файловой системы изменился, кэш недействителен."""
-        if snapshot_id != self._snapshot_id:
-            self.clear()
-            self._snapshot_id = snapshot_id
-
-    def get(self, key, default=None):
-        value = self._data.get(key)
-        if value is None:
-            return default
-        self._data.move_to_end(key)
-        return value
-
-    def set(self, key, value):
-        self._data[key] = value
-        self._data.move_to_end(key)
-        if self._max_entries is not None:
-            while len(self._data) > self._max_entries:
-                self._data.popitem(last=False)
-
-    def invalidate(self, prefix=None):
-        """Инвалидация ключей.
-
-        Если ``prefix`` равен None, очищается весь кэш.
-        Если ``prefix`` передан, удаляются ключи, начинающиеся с него.
-        """
-        if prefix is None:
-            self.clear()
-            return
-
-        for key in list(self._data.keys()):
-            if isinstance(key, tuple) and key[:len(prefix)] == prefix:
-                del self._data[key]
-
-    def clear(self):
-        self._data.clear()

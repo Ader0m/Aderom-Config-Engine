@@ -9,7 +9,6 @@ from tests.support import SRC  # noqa: F401
 from tests.helpers import write_text
 
 from app.workspace import SnapshotService, WorkspaceSession
-from core.tools.cache import FileCacheSystem
 from core.tree.builder import (
     TreeBuilder,
     add_virtual_file,
@@ -31,7 +30,7 @@ class WorkspaceTrackingTest(unittest.TestCase):
             new_path = cfg / "items" / "new_item.ltx"
             new_text = "[new_item]\ncost = 1\n"
 
-            forest = TreeBuilder(FileCacheSystem()).build(
+            forest = TreeBuilder().build(
                 cfg,
                 system,
                 use_cache=False,
@@ -79,7 +78,7 @@ class WorkspaceTrackingTest(unittest.TestCase):
             new_path = cfg / "items" / "new_item.ltx"
             new_text = "[new_item]\ncost = 1\n"
 
-            forest = TreeBuilder(FileCacheSystem()).build(
+            forest = TreeBuilder().build(
                 cfg,
                 system,
                 use_cache=False,
@@ -125,7 +124,7 @@ class WorkspaceTrackingTest(unittest.TestCase):
             write_text(cfg / "b.ltx", "[b]\ny = 1\n")
             new_path = cfg / "items" / "new_item.ltx"
 
-            forest = TreeBuilder(FileCacheSystem()).build(
+            forest = TreeBuilder().build(
                 cfg,
                 system,
                 use_cache=False,
@@ -162,7 +161,7 @@ class WorkspaceTrackingTest(unittest.TestCase):
             new_path = cfg / "items" / "new_item.ltx"
             new_text = "[new_item]\ncost = 1\n"
 
-            forest = TreeBuilder(FileCacheSystem()).build(
+            forest = TreeBuilder().build(
                 cfg,
                 system,
                 use_cache=False,
@@ -202,7 +201,7 @@ class WorkspaceTrackingTest(unittest.TestCase):
                 system,
                 overlay_revision="content-revision-5",
             )
-            forest = TreeBuilder(FileCacheSystem()).build(
+            forest = TreeBuilder().build(
                 cfg,
                 system,
                 use_cache=False,
@@ -233,7 +232,7 @@ class WorkspaceTrackingTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             cfg = Path(d) / "gamedata" / "configs"
             system = write_text(cfg / "system.ltx", "[system]\n")
-            forest = TreeBuilder(FileCacheSystem()).build(
+            forest = TreeBuilder().build(
                 cfg,
                 system,
                 use_cache=False,

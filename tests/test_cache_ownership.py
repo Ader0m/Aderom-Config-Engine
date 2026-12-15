@@ -49,7 +49,7 @@ class CacheOwnershipTest(unittest.TestCase):
             cache = CacheService()
             builder = TreeBuilder(cache_service=cache)
 
-            self.assertIsNone(builder.cache)
+            self.assertFalse(hasattr(builder, "cache"))
             builder.build(cfg, root, use_cache=True, snapshot_id="s")
 
             key = builder.cache_key(cfg, root, None, "s")
@@ -59,7 +59,7 @@ class CacheOwnershipTest(unittest.TestCase):
         cache = CacheService()
         service = ResolverService(cache_service=cache)
 
-        self.assertIsNone(service._resolved_cache)
+        self.assertFalse(hasattr(service, "_resolved_cache"))
         service.invalidate_cache()
         key = ("resolved", "root.ltx", "snapshot-1")
         service.store_resolved(
@@ -165,7 +165,7 @@ class CacheOwnershipTest(unittest.TestCase):
         service = XmlResolveService(cache_service=cache)
         key = ("xml", "config", "main.xml", "overlay", "scripts", True)
 
-        self.assertIsNone(service._resolved_cache)
+        self.assertFalse(hasattr(service, "_resolved_cache"))
         service.store_output_by_key(key, "value")
         self.assertTrue(service.has_resolved_by_key(key))
         service.clear()

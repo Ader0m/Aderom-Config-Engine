@@ -120,24 +120,6 @@ class ProjectSettingPersistenceTest(unittest.TestCase):
                 "merge",
             )
 
-    def test_old_project_without_module_settings_loads(self):
-        with tempfile.TemporaryDirectory() as d:
-            service = ProjectService(Path(d) / "projects")
-            project = service.create("old", save_mode="root")
-            meta_path = project.root_dir / "project.json"
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            meta.pop("module_settings", None)
-            meta_path.write_text(
-                json.dumps(meta, ensure_ascii=False),
-                encoding="utf-8",
-            )
-            project_id = project.id
-            service.close()
-
-            loaded = service.load(project_id)
-            self.assertEqual(loaded.module_settings, {})
-
-
 class _Platform:
     def __init__(self):
         self.settings = {}

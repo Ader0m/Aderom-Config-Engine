@@ -25,7 +25,6 @@ from core.patching import targets as patch_targets
 from core.resolver import service as resolver_service_module
 from core.resolver.service import ResolverService
 from core.tools import vfs
-from core.tools.cache import ResolvedCache
 from core.tools.paths import path_key
 from core.tree.builder import TreeBuilder
 from core.xml.resolver import XML_CACHE_VERSION, XmlResolver

@@ -10,10 +10,7 @@ from tests.support import SRC  # noqa: F401
 
 from app.json_io import write_json_atomic
 from app.projects import PROJECT_SCHEMA_VERSION, Project, ProjectError
-from app.projects.repository import (
-    LEGACY_SCHEMA_VERSION,
-    ProjectRepository,
-)
+from app.projects.repository import ProjectRepository
 
 
 def _project(root_dir: Path) -> Project:
@@ -96,26 +93,22 @@ class ProjectRepositoryReadTest(unittest.TestCase):
             with self.assertRaises(ProjectError):
                 ProjectRepository().read_meta(root)
 
-    def test_schema_version_defaults_to_legacy(self):
-        self.assertEqual(
-            ProjectRepository.schema_version({}),
-            LEGACY_SCHEMA_VERSION,
-        )
+    def test_schema_version_is_strict(self):
         self.assertEqual(
             ProjectRepository.schema_version(
                 {"schema_version": str(PROJECT_SCHEMA_VERSION)}
             ),
             PROJECT_SCHEMA_VERSION,
         )
-        self.assertEqual(
-            ProjectRepository.schema_version({"schema_version": "bad"}),
-            LEGACY_SCHEMA_VERSION,
-        )
+        for meta in ({}, {"schema_version": "bad"}):
+            with self.assertRaises(ProjectError):
+                ProjectRepository.schema_version(meta)
 
 
 class ProjectRepositoryValidationTest(unittest.TestCase):
     def _meta(self, **overrides):
         meta = {
+            "schema_version": PROJECT_SCHEMA_VERSION,
             "id": "demo",
             "name": "Demo",
             "save_mode": "root",
@@ -159,8 +152,25 @@ class ProjectRepositoryValidationTest(unittest.TestCase):
                 ProjectRepository.validate_meta(self._meta(**{field: "  "}))
 
 
-class ProjectRepositoryMigrationGuardTest(unittest.TestCase):
-    def test_current_schema_is_not_migrated(self):
+class ProjectRepositorySchemaTest(unittest.TestCase):
+    def _write_schema(self, root, version):
+        root.mkdir()
+        target = root / "project.json"
+        target.write_text(
+            json.dumps(
+                {
+                    "schema_version": version,
+                    "id": "demo",
+                    "name": "Demo",
+                    "save_mode": "root",
+                    "xml_patch_mode": "xml",
+                }
+            ),
+            encoding="utf-8",
+        )
+        return target
+
+    def test_current_schema_is_accepted(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d) / "demo"
             repository = ProjectRepository()
@@ -170,28 +180,11 @@ class ProjectRepositoryMigrationGuardTest(unittest.TestCase):
             result = repository.ensure_current(root, meta)
 
             self.assertIs(result, meta)
-            self.assertEqual(
-                list(root.glob(".migration_backup_*")),
-                [],
-            )
 
     def test_newer_schema_is_rejected_without_changes(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d) / "demo"
-            root.mkdir()
-            target = root / "project.json"
-            target.write_text(
-                json.dumps(
-                    {
-                        "schema_version": PROJECT_SCHEMA_VERSION + 1,
-                        "id": "demo",
-                        "name": "Demo",
-                        "save_mode": "root",
-                        "xml_patch_mode": "xml",
-                    }
-                ),
-                encoding="utf-8",
-            )
+            target = self._write_schema(root, PROJECT_SCHEMA_VERSION + 1)
             before = target.read_bytes()
 
             with self.assertRaises(ProjectError) as ctx:
@@ -202,10 +195,21 @@ class ProjectRepositoryMigrationGuardTest(unittest.TestCase):
 
             self.assertIn("более новой версией", str(ctx.exception))
             self.assertEqual(target.read_bytes(), before)
-            self.assertEqual(
-                list(root.glob(".migration_backup_*")),
-                [],
-            )
+
+    def test_older_schema_is_rejected_without_changes(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "demo"
+            target = self._write_schema(root, PROJECT_SCHEMA_VERSION - 1)
+            before = target.read_bytes()
+
+            with self.assertRaises(ProjectError) as ctx:
+                ProjectRepository().ensure_current(
+                    root,
+                    ProjectRepository().read_meta(root),
+                )
+
+            self.assertIn("устаревшей версией", str(ctx.exception))
+            self.assertEqual(target.read_bytes(), before)
 
 
 if __name__ == "__main__":

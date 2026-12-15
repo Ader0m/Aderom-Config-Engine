@@ -18,7 +18,6 @@ from pathlib import Path
 
 from core.cache.service import CacheService
 from core.resolver.base import miss_reason
-from core.tools.cache import ResolvedCache
 from core.tools.paths import path_key
 from core.tools.fs import canonical_config_dir
 from core.xml.overlay import xml_overlay_scope
@@ -35,19 +34,10 @@ class XmlResolveService:
 
     def __init__(
         self,
-        resolved_cache=None,
         scripts_dir=None,
         cache_service=None,
     ):
-        if cache_service is None:
-            if resolved_cache is None:
-                resolved_cache = ResolvedCache()
-            cache_service = CacheService(resolved_cache=resolved_cache)
-            self._legacy_stats_backend = resolved_cache
-        else:
-            self._legacy_stats_backend = None
-        self._resolved_cache = None
-        self._cache_service = cache_service
+        self._cache_service = cache_service or CacheService()
         self._scripts_dir = scripts_dir
         self._lock = threading.RLock()
         self._resolvers = {}
@@ -84,8 +74,6 @@ class XmlResolveService:
 
     # -------------------------------------------------- кэш
     def cache_stats(self):
-        if self._legacy_stats_backend is not None:
-            return self._legacy_stats_backend.stats()
         stats = self._cache_service.stats()
         result = dict(stats.get("backends", {}).get("resolved", {}))
         result.update(stats.get("namespaces", {}).get("xml", {}))

@@ -6,7 +6,7 @@ from pathlib import Path
 
 from tests.support import SRC  # noqa: F401
 
-from core.tools.cache import ResolvedCache
+from core.cache.service import CacheService
 from core.xml.service import XmlResolveService
 from sdk.contracts import ProjectOverlay
 
@@ -41,10 +41,7 @@ class XmlResolveServiceTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_cache_hit_uses_same_result(self):
-        service = XmlResolveService(
-            resolved_cache=ResolvedCache(),
-            scripts_dir=self.scripts,
-        )
+        service = XmlResolveService(scripts_dir=self.scripts)
 
         first = service.resolve_output(self.main, self.cfg)
         second = service.resolve_output(self.main, self.cfg)
@@ -55,10 +52,7 @@ class XmlResolveServiceTest(unittest.TestCase):
         self.assertEqual(service.cache_stats()["hits"], 1)
 
     def test_config_dir_forms_share_cache(self):
-        service = XmlResolveService(
-            resolved_cache=ResolvedCache(),
-            scripts_dir=self.scripts,
-        )
+        service = XmlResolveService(scripts_dir=self.scripts)
         game_root = self.cfg.parent.parent
 
         first = service.resolve_output(self.main, self.cfg)
@@ -68,10 +62,7 @@ class XmlResolveServiceTest(unittest.TestCase):
         self.assertEqual(service.cache_stats()["misses"], 1)
 
     def test_project_overlay_is_used_for_xml_resolve(self):
-        service = XmlResolveService(
-            resolved_cache=ResolvedCache(),
-            scripts_dir=self.scripts,
-        )
+        service = XmlResolveService(scripts_dir=self.scripts)
         include = self.cfg / "ui" / "parts" / "a.xml"
         overlay = ProjectOverlay(
             source_files={
@@ -98,10 +89,7 @@ class XmlResolveServiceTest(unittest.TestCase):
         self.assertEqual(service.cache_stats()["misses"], 2)
 
     def test_include_edit_invalidates_cache(self):
-        service = XmlResolveService(
-            resolved_cache=ResolvedCache(),
-            scripts_dir=self.scripts,
-        )
+        service = XmlResolveService(scripts_dir=self.scripts)
         first = service.resolve_output(self.main, self.cfg)
         self.assertIn("<a x=\"1\"/>", first.text)
 
@@ -118,10 +106,7 @@ class XmlResolveServiceTest(unittest.TestCase):
         self.assertEqual(service.cache_stats()["misses"], 2)
 
     def test_script_edit_requires_refresh_to_invalidate(self):
-        service = XmlResolveService(
-            resolved_cache=ResolvedCache(),
-            scripts_dir=self.scripts,
-        )
+        service = XmlResolveService(scripts_dir=self.scripts)
         service.resolve_output(self.main, self.cfg)
         self.assertEqual(service.cache_stats()["misses"], 1)
 
@@ -145,17 +130,15 @@ class XmlResolveServiceTest(unittest.TestCase):
 
     def test_disk_cache_survives_new_service(self):
         with tempfile.TemporaryDirectory() as cache_dir:
-            cache = ResolvedCache(cache_dir=Path(cache_dir))
             first = XmlResolveService(
-                resolved_cache=cache,
                 scripts_dir=self.scripts,
+                cache_service=CacheService(cache_dir=Path(cache_dir)),
             )
             first.resolve_output(self.main, self.cfg)
 
-            second_cache = ResolvedCache(cache_dir=Path(cache_dir))
             second = XmlResolveService(
-                resolved_cache=second_cache,
                 scripts_dir=self.scripts,
+                cache_service=CacheService(cache_dir=Path(cache_dir)),
             )
             result = second.resolve_output(self.main, self.cfg)
 

@@ -557,29 +557,6 @@ class RestoreProjectTabsTest(unittest.TestCase):
             self.assertIsNotNone(snapshot)
             self.assertEqual(snapshot.owner, second_id)
 
-    def test_default_tab_restores_with_legacy_ui_owner(self):
-        with tempfile.TemporaryDirectory() as d:
-            source = Path(d) / "a.ltx"
-            source.write_text("[a]\nx = 1\n", encoding="windows-1251")
-
-            api, window, _project = self._api(d)
-            api.project.save_tabs(
-                [
-                    {
-                        "tab_id": "ui.editor",
-                        "title": "a.ltx",
-                        "kind": "editor",
-                        "owner": "ui",
-                        "source_path": str(source),
-                        "active": True,
-                    }
-                ]
-            )
-
-            api._restore_editor_tabs(self._load_saved_tabs(api))
-
-            self.assertIsNotNone(window.editor.get_tab("ui.editor"))
-
     def test_platform_api_checks_tab_owner(self):
         with tempfile.TemporaryDirectory() as d:
             api, window, _project = self._api(d)

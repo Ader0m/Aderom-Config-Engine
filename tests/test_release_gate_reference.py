@@ -24,9 +24,8 @@ from core.patching.xml.verifier import (
 )
 from core.resolver.assembly import AssemblyService
 from core.resolver.service import ResolverService
-from core.tools.cache import FileCacheSystem, ResolvedCache
 from core.tree.builder import TreeBuilder
-from core.tree.graph import DisabledCache, ReferenceGraphBuilder
+from core.tree.graph import ReferenceGraphBuilder
 from core.tree.query import TreeQueryService
 from core.xml.service import XmlResolveService
 
@@ -52,18 +51,17 @@ def _file_hashes(root):
 
 
 def _services(config_dir, generated_dir):
-    cache = FileCacheSystem()
-    forest = TreeBuilder(cache=cache).build(
+    forest = TreeBuilder().build(
         config_dir,
         config_dir / "system.ltx",
         use_cache=False,
     )
-    resolver = ResolverService(cache, ResolvedCache())
+    resolver = ResolverService()
     resolver.ensure_adapter(forest, config_dir)
     services = CoreComposition(
-        tree_builder=TreeBuilder(cache),
+        tree_builder=TreeBuilder(),
         tree_query=TreeQueryService(),
-        graph_builder=ReferenceGraphBuilder(DisabledCache()),
+        graph_builder=ReferenceGraphBuilder(),
         resolver_service=resolver,
         assembly_service=AssemblyService(resolver, generated_dir),
         generated_dir=generated_dir,
@@ -251,16 +249,12 @@ class ReleaseGateReferenceTest(unittest.TestCase):
                         encoding="cp1251",
                     )
 
-            applied_cache = FileCacheSystem()
-            applied_forest = TreeBuilder(cache=applied_cache).build(
+            applied_forest = TreeBuilder().build(
                 applied_configs,
                 applied_configs / "system.ltx",
                 use_cache=False,
             )
-            applied_resolver = ResolverService(
-                applied_cache,
-                ResolvedCache(),
-            )
+            applied_resolver = ResolverService()
             text, _sources = applied_resolver.assemble_resolved(
                 applied_configs / "system.ltx",
                 applied_forest,

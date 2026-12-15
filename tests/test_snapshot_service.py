@@ -13,7 +13,6 @@ from app.workspace import SnapshotService, WorkspaceSession
 from core.cache.service import CacheService
 from core.resolver.service import ResolverService
 from core.services.tree import TreeServices
-from core.tools.cache import FileCacheSystem, ResolvedCache
 from core.tree.builder import TreeBuilder
 from sdk.contracts import ProjectOverlay
 from sdk.contracts.events import Events
@@ -200,10 +199,9 @@ class CoreBuildSnapshotTest(unittest.TestCase):
                 encoding="cp1251",
             )
 
-            cache = FileCacheSystem()
             cache_service = CacheService()
             tree = TreeServices(
-                TreeBuilder(cache=cache, cache_service=cache_service),
+                TreeBuilder(cache_service=cache_service),
                 None,
                 snapshot_service=SnapshotService(),
                 cache_service=cache_service,
@@ -232,10 +230,7 @@ class ResolverSnapshotKeyTest(unittest.TestCase):
             root = cfg / "system.ltx"
             root.write_text("[system]\nx = 1\n", encoding="cp1251")
 
-            service = ResolverService(
-                FileCacheSystem(),
-                ResolvedCache(),
-            )
+            service = ResolverService()
             first = service.resolved_key(
                 root,
                 SimpleNamespace(cache_id="snapshot-a"),
