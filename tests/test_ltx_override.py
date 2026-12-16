@@ -184,6 +184,123 @@ class LtxOverrideTest(unittest.TestCase):
         )
         self.assertEqual(len(result.plan.changes), 1)
 
+    def test_inherited_child_header_source_resolves_declaring_file(self):
+        parent = self.config / "parent.ltx"
+        child = self.config / "child.ltx"
+        parent.write_bytes(b"[parent]\ncost = 50\n")
+        child.write_bytes(b"[child]:parent\nname = c\n")
+        forest = Forest(self.config, [parent, child])
+        baseline = (
+            "[parent]\n"
+            "cost = 50\n"
+            "[child]\n"
+            "cost = 50\n"
+            "name = c\n"
+        )
+        edited = baseline.replace("cost = 50", "cost = 999", 1)
+        parent_header = LineSource(
+            kind="file",
+            display="GAME\\parent.ltx",
+            path=parent,
+            line=0,
+        )
+        parent_cost = LineSource(
+            kind="file",
+            display="GAME\\parent.ltx",
+            path=parent,
+            line=2,
+        )
+        child_name = LineSource(
+            kind="file",
+            display="GAME\\child.ltx",
+            path=child,
+            line=2,
+        )
+        # Заголовок resolved-секции [child] ссылается на файл-предок,
+        # который секцию [child] не объявляет (так делает проекция
+        # резолвера, выбирая файл первого item).
+        line_sources = (
+            parent_header,
+            parent_cost,
+            parent_header,
+            parent_cost,
+            child_name,
+            None,
+        )
+
+        result = self.service.plan(
+            parent,
+            baseline,
+            edited,
+            line_sources=line_sources,
+            forest=forest,
+            options=PatchOptions(),
+            resolved=True,
+        )
+
+        self.assertFalse(result.plan.has_errors, result.plan.issues)
+        documents = {
+            patch.relative_path: parse_ltx_document(patch.text)
+            for patch in result.generated.files
+        }
+        parent_doc = documents[
+            Path("gamedata") / "configs" / "parent.ltx"
+        ]
+        child_doc = documents[
+            Path("gamedata") / "configs" / "child.ltx"
+        ]
+        self.assertEqual(parent_doc.values("parent").get("cost"), "999")
+        self.assertEqual(child_doc.values("child").get("cost"), "50")
+
+    def test_inherited_child_missing_in_winner_reports_issue(self):
+        parent = self.config / "parent.ltx"
+        parent.write_bytes(b"[parent]\ncost = 50\n")
+        forest = Forest(self.config, [parent])
+        baseline = (
+            "[parent]\n"
+            "cost = 50\n"
+            "[unknown]\n"
+            "cost = 50\n"
+            "name = c\n"
+        )
+        edited = baseline.replace("cost = 50", "cost = 999", 1)
+        parent_header = LineSource(
+            kind="file",
+            display="GAME\\parent.ltx",
+            path=parent,
+            line=0,
+        )
+        parent_cost = LineSource(
+            kind="file",
+            display="GAME\\parent.ltx",
+            path=parent,
+            line=2,
+        )
+        line_sources = (
+            parent_header,
+            parent_cost,
+            parent_header,
+            parent_cost,
+            parent_cost,
+            None,
+        )
+
+        result = self.service.plan(
+            parent,
+            baseline,
+            edited,
+            line_sources=line_sources,
+            forest=forest,
+            options=PatchOptions(),
+            resolved=True,
+        )
+
+        self.assertTrue(result.plan.has_errors)
+        self.assertIn(
+            "ltx_override_inherited_preserve_failed",
+            [issue.code for issue in result.plan.issues],
+        )
+
     def test_resolved_child_edit_leaves_parent_unchanged(self):
         self.source.write_bytes(
             b"[decoder]\n"

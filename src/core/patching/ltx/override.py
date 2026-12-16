@@ -63,6 +63,7 @@ from core.patching.targets import (
     resolve_patch_target,
 )
 from core.tools.fs import strip_comments
+from core.tools.paths import path_key
 
 
 class LtxOverrideError(Exception):
@@ -126,6 +127,7 @@ class LtxOverrideService:
             )
 
         warnings: List[PatchIssue] = []
+        issues: List[PatchIssue] = []
         changes: List[DocumentChange] = []
         replacements: Dict[Path, Dict[int, str]] = {}
         section_inserts: Dict[Path, Dict[str, List[str]]] = {}
@@ -161,17 +163,16 @@ class LtxOverrideService:
                 "\r\n", "\n"
             ).replace("\r", "\n").split("\n")
 
-            resolved_context = None
+            sources = list(line_sources or ())
+            sections, keys, section_lines, _key_lines = line_context(
+                old_lines
+            )
+            resolved_context = (sections, keys, section_lines)
             if len(old_lines) == len(new_lines):
                 # Для system.ltx в миллион строк полный SequenceMatcher
                 # недопустимо дорог. При равном числе строк это просто
                 # построчная замена.
                 resolved_changes = []
-                sources = list(line_sources or ())
-                sections, keys, section_lines, _key_lines = line_context(
-                    old_lines
-                )
-                resolved_context = (sections, keys, section_lines)
                 for index, (old_line, new_line) in enumerate(
                     zip(old_lines, new_lines)
                 ):
@@ -222,7 +223,7 @@ class LtxOverrideService:
                 baseline_text,
                 line_sources,
                 value_changes,
-                lines=old_lines if resolved_context is not None else None,
+                lines=old_lines,
                 context=resolved_context,
             ):
                 ident = line_source_identity(copy.source)
@@ -231,6 +232,68 @@ class LtxOverrideService:
                     [],
                 ).append(copy)
             preserved_keys = set()
+            section_winner_cache = {}
+
+            def section_winner_for(
+                section_name,
+                header_source,
+                header_line_number,
+            ):
+                """Найти файл, объявляющий секцию-наследник.
+
+                Заголовок resolved-секции может ссылаться на файл-предок
+                (первый item секции), а не на файл, где секция реально
+                объявлена. Поэтому при отсутствии секции в файле заголовка
+                ищем среди источников строк этой секции файл, который её
+                содержит.
+                """
+                key = str(section_name or "").strip().lower()
+                if key in section_winner_cache:
+                    return section_winner_cache[key]
+                candidates = []
+                if header_source is not None:
+                    candidates.append(header_source)
+                if header_line_number > 0:
+                    start = int(header_line_number) - 1
+                    index = start
+                    while index < len(old_lines):
+                        if index > start:
+                            current = (
+                                sections[index]
+                                if index < len(sections)
+                                else None
+                            )
+                            if str(current or "").strip().lower() != key:
+                                break
+                        if index < len(sources) and sources[index] is not None:
+                            candidates.append(sources[index])
+                        index += 1
+                tried = set()
+                for candidate_source in candidates:
+                    candidate = resolve_source_path(
+                        candidate_source,
+                        source_path,
+                        forest=forest,
+                        config_dir=config_dir,
+                    )
+                    if candidate is None:
+                        continue
+                    candidate = Path(candidate)
+                    candidate_key = path_key(candidate)
+                    if candidate_key in tried:
+                        continue
+                    tried.add(candidate_key)
+                    candidate_document = document_for(candidate)
+                    if (
+                        candidate_document is not None
+                        and candidate_document.section(section_name)
+                        is not None
+                    ):
+                        result = (candidate, candidate_source)
+                        section_winner_cache[key] = result
+                        return result
+                section_winner_cache[key] = (None, None)
+                return (None, None)
 
             for change in resolved_changes:
                 if change.kind != "value":
@@ -440,17 +503,11 @@ class LtxOverrideService:
                             if copy_key in preserved_keys:
                                 continue
                             preserved_keys.add(copy_key)
-                            copy_source = (
-                                copy.header_source or change.source
+                            copy_winner, copy_source = section_winner_for(
+                                copy_section,
+                                copy.header_source,
+                                copy.header_line_number,
                             )
-                            copy_winner = None
-                            if copy.header_source is not None:
-                                copy_winner = resolve_source_path(
-                                    copy.header_source,
-                                    source_path,
-                                    forest=forest,
-                                    config_dir=config_dir,
-                                )
                             if (
                                 copy_winner is None
                                 and document is not None
@@ -458,8 +515,9 @@ class LtxOverrideService:
                                 is not None
                             ):
                                 copy_winner = winner
+                                copy_source = change.source
+                            copy_document = None
                             if copy_winner is not None:
-                                copy_winner = Path(copy_winner)
                                 copy_document = document_for(copy_winner)
                                 if (
                                     copy_document is None
@@ -467,6 +525,7 @@ class LtxOverrideService:
                                     is None
                                 ):
                                     copy_winner = None
+                                    copy_document = None
                             if copy_winner is None:
                                 issues.append(
                                     PatchIssue(
@@ -502,7 +561,7 @@ class LtxOverrideService:
                             )
                             source_by_winner.setdefault(
                                 copy_winner,
-                                copy_source,
+                                copy_source or change.source,
                             )
                     else:
                         section_inserts.setdefault(
@@ -600,7 +659,7 @@ class LtxOverrideService:
 
         files: List[PatchFile] = []
         checks: List[VerificationCheck] = []
-        issues: List[PatchIssue] = list(warnings)
+        issues = list(warnings) + issues
         delta_file: Optional[PatchFile] = None
         delta_target: Optional[PatchTarget] = None
 

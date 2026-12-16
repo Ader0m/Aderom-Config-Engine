@@ -283,6 +283,7 @@ class InheritedValueCopy:
     old_line: str
     source: object = None
     header_source: object = None
+    header_line_number: int = 0
     line_number: int = 0
 
 
@@ -398,6 +399,7 @@ def inherited_value_copies(
     source_ident_cache = {}
     result: List[InheritedValueCopy] = []
     current_header_source = None
+    current_header_line = 0
     for index, old_line in enumerate(lines):
         source = sources[index] if index < len(sources) else None
         if (
@@ -406,6 +408,7 @@ def inherited_value_copies(
             and section_lines[index]
         ):
             current_header_source = source
+            current_header_line = index + 1
         if (index + 1) in changed_lines:
             continue
         if index >= len(sections) or index >= len(keys):
@@ -434,6 +437,7 @@ def inherited_value_copies(
                 old_line=old_line,
                 source=source,
                 header_source=current_header_source,
+                header_line_number=current_header_line,
                 line_number=index + 1,
             )
         )
