@@ -144,6 +144,35 @@ class ProcessExecutorTest(unittest.TestCase):
 
         self.assertEqual(sorted(result), [2, 4, 6, 8])
 
+    def test_process_pool_results_do_not_use_connection_recv(self):
+        if not can_spawn_processes():
+            self.skipTest("spawn недоступен в этом окружении")
+        from multiprocessing.connection import Connection
+
+        executor = ProcessExecutor(workers=2)
+        self.addCleanup(executor.shutdown)
+        original_recv = Connection.recv
+
+        def fail_recv(_connection):
+            raise AssertionError(
+                "чтение результата пула должно идти через SimpleQueue.get"
+            )
+
+        Connection.recv = fail_recv
+        try:
+            result = executor.map(
+                _double,
+                [1, 2, 3, 4],
+                chunksize=1,
+            )
+        finally:
+            Connection.recv = original_recv
+
+        self.assertEqual(sorted(result), [2, 4, 6, 8])
+        pool = executor._pool
+        self.assertIsNotNone(pool)
+        self.assertEqual(pool._quick_get, pool._outqueue.get)
+
     def test_process_map_releases_shared_budget(self):
         if not can_spawn_processes():
             self.skipTest("spawn недоступен в этом окружении")

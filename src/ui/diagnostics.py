@@ -226,9 +226,16 @@ class DiagnosticsLog(QTextEdit):
             )
             selection = QTextEdit.ExtraSelection()
             selection.cursor = cursor
-            selection.format.setForeground(
+            # Не вызывать ``selection.format.set...``: в PyQt5 обращение к
+            # свойству создаёт QTextCharFormat со ссылкой обратно на
+            # ExtraSelection, то есть цикл из PyQt-обёрток. Сборка такого
+            # цикла в фоновом потоке (GC во время фоновых задач) роняет
+            # процесс. Отдельный формат и присваивание цикла не создают.
+            fmt = QTextCharFormat()
+            fmt.setForeground(
                 self._blend(self._amber, self._base, ratio)
             )
+            selection.format = fmt
             selections.append(selection)
             remaining.append(item)
 

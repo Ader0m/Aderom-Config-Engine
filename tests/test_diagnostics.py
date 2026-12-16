@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import gc
 import unittest
 
 from tests.support import SRC  # noqa: F401
@@ -83,6 +84,31 @@ class DiagnosticsTest(unittest.TestCase):
 
         self.assertLessEqual(len(log._highlights), 3)
         self.assertEqual(log.document().blockCount(), 10)
+
+    def test_highlight_selection_does_not_leave_qt_reference_cycle(self):
+        log = DiagnosticsLog()
+        log.append_message("hello")
+        log._timer.stop()
+        gc.collect()
+        gc.garbage.clear()
+        old_debug = gc.get_debug()
+        gc.set_debug(gc.DEBUG_SAVEALL)
+        try:
+            log._refresh_highlights()
+            gc.collect()
+            qt_garbage = [
+                obj
+                for obj in gc.garbage
+                if type(obj).__name__ in (
+                    "ExtraSelection",
+                    "QTextCharFormat",
+                )
+                and type(obj).__module__.startswith("PyQt5")
+            ]
+        finally:
+            gc.set_debug(old_debug)
+            gc.garbage.clear()
+        self.assertEqual(qt_garbage, [])
 
     def test_status_updates_same_block(self):
         log = DiagnosticsLog()

@@ -3,8 +3,10 @@
 
 Чистые правила модуля ``item_browser``:
 
-- оружие определяется по ``kind = w_*`` (кроме ``w_ammo``) и не
-  отключённому ``show_ammo``;
+- оружие определяется по ``kind = w_*`` (кроме ``w_ammo``, ``w_misc``
+  и ``w_base``) и не отключённому ``show_ammo``; ``w_misc`` — это
+  навесное оборудование (прицелы, глушители, подствольники), у него
+  нет патронов;
 - патрон — предмет с ``kind = w_ammo`` (или классом боеприпаса);
   фиктивные патроны (``fake_ammo``) не предлагаются для добавления;
 - список доступных оружию патронов — поле ``ammo_class`` секции оружия
@@ -20,6 +22,7 @@ AMMO_CLASS_KEY = "ammo_class"
 _FALSE_VALUES = frozenset(("false", "off", "0", "no"))
 _TRUE_VALUES = frozenset(("true", "on", "1", "yes"))
 _AMMO_CLASS_NAMES = frozenset(("AMMO", "AMMO_S"))
+_NON_WEAPON_KINDS = frozenset(("w_ammo", "w_misc", "w_base"))
 
 
 def _field(entry, key):
@@ -45,7 +48,7 @@ def is_weapon_entry(entry) -> bool:
     if entry is None:
         return False
     kind = _field(entry, "kind").lower()
-    if not kind.startswith("w_") or kind == "w_ammo":
+    if not kind.startswith("w_") or kind in _NON_WEAPON_KINDS:
         return False
     if not _bool_field(entry, "show_ammo", default=True):
         return False

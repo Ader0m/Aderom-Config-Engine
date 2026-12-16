@@ -106,6 +106,15 @@ def _catalog():
                     ItemField("ammo_class", "ammo_knife", 32),
                 ),
             ),
+            ItemEntry(
+                section="acog",
+                fields=(
+                    ItemField("kind", "w_misc", 33),
+                    ItemField("class", "WP_SCOPE", 34),
+                    ItemField("repair_type", "scope", 35),
+                    ItemField("inv_name_short", "st_addon_scope_acog", 36),
+                ),
+            ),
         ),
     )
 
@@ -115,6 +124,10 @@ class WeaponAmmoRulesTest(unittest.TestCase):
         self.assertTrue(is_weapon_entry(_weapon()))
         self.assertFalse(is_weapon_entry(_ammo("ammo_5.45x39_fmj")))
         self.assertFalse(is_weapon_entry(_normal_item()))
+        scope = next(
+            entry for entry in _catalog().items if entry.section == "acog"
+        )
+        self.assertFalse(is_weapon_entry(scope))
         self.assertFalse(
             is_weapon_entry(
                 ItemEntry(
@@ -468,6 +481,7 @@ class FeatureWeaponAmmoTest(unittest.TestCase):
         self.assertTrue(self.feature._has_weapon_ammo("wpn_abakan"))
         self.assertFalse(self.feature._has_weapon_ammo("medkit"))
         self.assertFalse(self.feature._has_weapon_ammo("wpn_knife"))
+        self.assertFalse(self.feature._has_weapon_ammo("acog"))
         self.assertFalse(
             self.feature._has_weapon_ammo("ammo_5.45x39_fmj")
         )
@@ -608,6 +622,12 @@ class FeatureWeaponAmmoTest(unittest.TestCase):
         )
         _spec, medkit_card = self.ctx.ui.tabs[-1]
         self.assertTrue(medkit_card.ammo_btn.isHidden())
+        self.feature.open_card(
+            self.feature._tab_id,
+            "acog",
+        )
+        _spec, scope_card = self.ctx.ui.tabs[-1]
+        self.assertTrue(scope_card.ammo_btn.isHidden())
 
 
 if __name__ == "__main__":

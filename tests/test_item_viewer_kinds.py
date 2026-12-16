@@ -126,6 +126,57 @@ class ItemKindFilterTest(unittest.TestCase):
         ]
         self.assertEqual(sections, ["a", "b"])
 
+    def test_empty_search_submit_cancels_search_and_keeps_kind_filter(self):
+        self.window.kind_list.clearSelection()
+        self.window.kind_list.item(0).setSelected(True)  # i_food: a, b
+        self.window.filter_edit.setText("no_such_item")
+        self.window._filter_timer.stop()
+        self.window._apply_filter_now()
+        _app.processEvents()
+        self.assertEqual(self.window.proxy.rowCount(), 0)
+
+        # Пустая строка поиска отменяет поиск и показывает все предметы
+        # выбранного kind.
+        self.window.filter_edit.clear()
+        self.window.filter_edit.returnPressed.emit()
+        _app.processEvents()
+        self.assertEqual(self.window.proxy._needle, "")
+        sections = [
+            self.window._entry_from_index(
+                self.window.proxy.index(i, 0)
+            ).section
+            for i in range(self.window.proxy.rowCount())
+        ]
+        self.assertEqual(sections, ["a", "b"])
+
+    def test_whitespace_search_submit_clears_field_and_keeps_kind_filter(self):
+        self.window.kind_list.clearSelection()
+        self.window.kind_list.item(2).setSelected(True)  # w_rifle: d
+        self.window.filter_edit.setText("   ")
+        self.window.filter_edit.returnPressed.emit()
+        _app.processEvents()
+        self.assertEqual(self.window.filter_edit.text(), "")
+        self.assertEqual(self.window.proxy._needle, "")
+        sections = [
+            self.window._entry_from_index(
+                self.window.proxy.index(i, 0)
+            ).section
+            for i in range(self.window.proxy.rowCount())
+        ]
+        self.assertEqual(sections, ["d"])
+
+    def test_empty_search_submit_restores_all_items_in_table_view(self):
+        self.window.table_view_btn.click()
+        self.window.filter_edit.setText("no_such_item")
+        self.window._filter_timer.stop()
+        self.window._apply_filter_now()
+        _app.processEvents()
+        self.assertEqual(self.window.table_model.rowCount(), 0)
+        self.window.filter_edit.clear()
+        self.window.filter_edit.returnPressed.emit()
+        _app.processEvents()
+        self.assertEqual(self.window.table_model.rowCount(), 5)
+
     def test_selection_uses_catalog_entry_without_sync_request(self):
         calls = []
         window = ItemViewerWindow(

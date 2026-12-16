@@ -425,15 +425,31 @@ class ItemFilterProxy(QSortFilterProxyModel):
         self.invalidateFilter()
 
     def filterAcceptsRow(self, row, parent):
-        if not self._needle and self._kinds is None:
-            return True
+        # Пустая строка поиска — отмена текстового поиска: остаётся только
+        # фильтр по выбранным kind.
+        if not self._needle:
+            if self._kinds is None:
+                return True
+            model = self.sourceModel()
+            if model is None:
+                return False
+            if isinstance(model, ItemListModel):
+                item = model.row_at(row)
+                return item is not None and item.kind in self._kinds
+            index = model.index(row, 0, parent)
+            if not index.isValid():
+                return False
+            kind = str(index.data(KIND_ROLE) or "")
+            return kind in self._kinds
 
         model = self.sourceModel()
+        if model is None:
+            return False
         if isinstance(model, ItemListModel):
             item = model.row_at(row)
             if item is None:
                 return False
-            if self._needle and self._needle not in item.search_text:
+            if self._needle not in item.search_text:
                 return False
             if self._kinds is not None and item.kind not in self._kinds:
                 return False
@@ -443,10 +459,9 @@ class ItemFilterProxy(QSortFilterProxyModel):
         if not index.isValid():
             return False
 
-        if self._needle:
-            haystack = str(index.data(SEARCH_ROLE) or "").lower()
-            if self._needle not in haystack:
-                return False
+        haystack = str(index.data(SEARCH_ROLE) or "").lower()
+        if self._needle not in haystack:
+            return False
 
         if self._kinds is not None:
             kind = str(index.data(KIND_ROLE) or "")
@@ -7122,6 +7137,7 @@ class ItemViewerWindow(QDialog):
         )
         self.filter_edit.setClearButtonEnabled(True)
         self.filter_edit.textChanged.connect(self._schedule_filter)
+        self.filter_edit.returnPressed.connect(self._submit_filter)
         filter_row.addWidget(self.filter_edit, 1)
         layout.addLayout(filter_row)
 
@@ -8306,6 +8322,16 @@ class ItemViewerWindow(QDialog):
     def _schedule_filter(self, _text):
         """Не фильтровать на каждый символ: один проход после паузы."""
         self._filter_timer.start()
+
+    def _submit_filter(self):
+        """Применить поиск сразу; пустая строка отменяет текстовый поиск."""
+        self._filter_timer.stop()
+        text = self.filter_edit.text()
+        if text and not text.strip():
+            self.filter_edit.blockSignals(True)
+            self.filter_edit.clear()
+            self.filter_edit.blockSignals(False)
+        self._apply_filter_now()
 
     def _selected_kinds(self):
         """Выбранные kind или None, если выбраны все."""

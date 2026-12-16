@@ -14,7 +14,11 @@ import multiprocessing as mp
 import queue
 import threading
 
-from core.api.parallel import can_spawn_processes, default_workers
+from core.api.parallel import (
+    can_spawn_processes,
+    create_process_pool,
+    default_workers,
+)
 
 log = logging.getLogger(__name__)
 
@@ -257,7 +261,10 @@ class ProcessExecutor:
             self._close_pool_locked()
         try:
             context = mp.get_context("spawn")
-            self._pool = context.Pool(processes=pool_size)
+            self._pool = create_process_pool(
+                context,
+                processes=pool_size,
+            )
             self._pool_size = pool_size
         except Exception:
             log.exception(

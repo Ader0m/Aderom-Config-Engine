@@ -23,7 +23,7 @@ import threading
 import time
 from pathlib import Path
 
-from core.tools.parallel import default_workers
+from core.tools.parallel import create_process_pool, default_workers
 from core.tools.paths import path_key
 
 logger = logging.getLogger(__name__)
@@ -706,7 +706,8 @@ class PrebuildService:
 
             ctx = mp.get_context("spawn")
             try:
-                pool = ctx.Pool(
+                pool = create_process_pool(
+                    ctx,
                     processes=budget_granted,
                     initializer=initializer,
                     initargs=initargs,

@@ -13,6 +13,25 @@ import os
 import sys
 import threading
 
+from multiprocessing.pool import Pool as _MpPool
+
+
+class _SafeResultPool(_MpPool):
+    """Пул процессов с безопасным чтением результатов.
+
+    CPython 3.10 в ``Connection.recv()`` распаковывает сообщение через
+    ``buf.getbuffer()``. Сборка мусора во время ``pickle.loads`` может
+    очистить временный ``memoryview`` с экспортированным буфером и
+    аварийно завершить процесс (gh-77894). ``SimpleQueue.get()`` читает
+    через ``recv_bytes()`` и распаковывает обычные ``bytes``.
+    """
+
+    def _setup_queues(self):
+        self._inqueue = self._ctx.SimpleQueue()
+        self._outqueue = self._ctx.SimpleQueue()
+        self._quick_put = self._inqueue._writer.send
+        self._quick_get = self._outqueue.get
+
 
 class ProcessBudget:
     """Общий лимит одновременно занятых процессных слотов.
@@ -67,6 +86,22 @@ class ProcessBudget:
         with self._condition:
             self._used = max(0, self._used - count)
             self._condition.notify_all()
+
+
+def create_process_pool(
+    context,
+    *,
+    processes,
+    initializer=None,
+    initargs=(),
+):
+    """Единый вход создания spawn-пулов для приложения и prebuild."""
+    return _SafeResultPool(
+        processes=processes,
+        initializer=initializer,
+        initargs=tuple(initargs or ()),
+        context=context,
+    )
 
 
 def default_workers(env_var, max_workers=None) -> int:
