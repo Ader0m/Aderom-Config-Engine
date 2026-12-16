@@ -627,6 +627,41 @@ class FeatureScopeWindowTest(unittest.TestCase):
             self.feature._on_tab_requested("base.resolved:system.ltx#item:")
         )
 
+    def test_scope_card_edits_variant_section_fields(self):
+        edits = []
+        self.feature._apply_field = lambda tab_id, section, key, value: (
+            edits.append((tab_id, section, key, value)) or True
+        )
+        self.assertTrue(
+            self.feature._open_weapon_scopes(
+                self.feature._tab_id,
+                "wpn_saiga12s_isg",
+            )
+        )
+        window = self.ctx.ui.windows[-1][1]
+        _app.processEvents()
+        table = window.card.fields_table
+        row = next(
+            index
+            for index in range(table.rowCount())
+            if table.item(index, 0).text() == "inv_weight"
+        )
+        item = table.item(row, 1)
+        self.assertTrue(bool(item.flags() & Qt.ItemIsEditable))
+        item.setText("3.500")
+        self.assertEqual(
+            edits,
+            [
+                (
+                    self.feature._tab_id,
+                    "wpn_saiga12s_isg_0kp2",
+                    "inv_weight",
+                    "3.500",
+                )
+            ],
+        )
+        window.close()
+
     def test_scope_refresh_recomputes_fields_after_variant_edit(self):
         self.feature._open_weapon_scopes(
             self.feature._tab_id,

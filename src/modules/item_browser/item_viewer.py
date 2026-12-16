@@ -869,6 +869,7 @@ class ItemListModel(QAbstractListModel):
         old_search = row.search_text
         old_kind = row.kind
         old_icon_path = row.entry.icon_path
+        old_fields = tuple(row.entry.fields or ())
         row.entry = entry
         row.label = _item_label(entry)
         row.tooltip = _entry_tooltip(entry)
@@ -889,6 +890,8 @@ class ItemListModel(QAbstractListModel):
             roles.append(KIND_ROLE)
         if entry.icon_path != old_icon_path:
             roles.append(Qt.DecorationRole)
+        if old_fields != tuple(entry.fields or ()):
+            roles.extend((Qt.DisplayRole, Qt.EditRole))
         if roles:
             model_index = self.index(row_index, 0)
             self.dataChanged.emit(model_index, model_index, roles)
@@ -953,6 +956,8 @@ class ItemTableModel(QAbstractTableModel):
         self._auto_empty_order = True
         self._multi_select_mode = False
         self._selected_sections = set()
+        self._on_field_edit = None
+        self._can_edit_fields = None
         proxy.modelReset.connect(self._on_source_changed)
         proxy.layoutChanged.connect(self._on_source_changed)
         proxy.rowsInserted.connect(self._on_source_changed)
@@ -984,6 +989,24 @@ class ItemTableModel(QAbstractTableModel):
 
     def selected_sections(self):
         return tuple(sorted(self._selected_sections))
+
+    def set_field_edit_handler(self, on_field_edit=None, can_edit=None):
+        """Подключить единый обработчик правки поля и право на правку."""
+        self._on_field_edit = (
+            on_field_edit if callable(on_field_edit) else None
+        )
+        self._can_edit_fields = can_edit if callable(can_edit) else None
+
+    def _field_edit_allowed(self):
+        if self._on_field_edit is None:
+            return False
+        callback = self._can_edit_fields
+        if not callable(callback):
+            return True
+        try:
+            return bool(callback())
+        except Exception:
+            return False
 
     def _notify_section_column_changed(self):
         rows = self.rowCount()
@@ -1395,12 +1418,16 @@ class ItemTableModel(QAbstractTableModel):
 
     def flags(self, index):
         flags = super().flags(index)
-        if (
-            index.isValid()
-            and self._multi_select_mode
-            and index.column() == 0
-        ):
+        if not index.isValid():
+            return flags
+        if self._multi_select_mode and index.column() == 0:
             flags |= Qt.ItemIsUserCheckable
+        if (
+            index.column() > 0
+            and not self._multi_select_mode
+            and self._field_edit_allowed()
+        ):
+            flags |= Qt.ItemIsEditable
         return flags
 
     def setData(self, index, value, role=Qt.EditRole):
@@ -1420,7 +1447,41 @@ class ItemTableModel(QAbstractTableModel):
             )
             self.checkToggled.emit(entry.section, bool(checked))
             return True
-        return False
+        if role != Qt.EditRole:
+            return False
+        if (
+            not index.isValid()
+            or index.column() <= 0
+            or self._multi_select_mode
+            or not self._field_edit_allowed()
+        ):
+            return False
+        entry = self.entry_at(index.row())
+        key = self.column_key_at(index.column())
+        if entry is None or not key:
+            return False
+        canonical_key = self._labels.get(key, key)
+        text = str(value if value is not None else "").strip()
+        if "\n" in text or "\r" in text:
+            return False
+        current = entry.field(canonical_key)
+        current_text = "" if current is None else str(current)
+        if text == current_text:
+            return False
+        try:
+            return bool(
+                self._on_field_edit(
+                    entry.section,
+                    canonical_key,
+                    text,
+                )
+            )
+        except Exception:
+            log.exception(
+                "Не удалось запустить правку поля [%s] в таблице"
+                % canonical_key
+            )
+            return False
 
     def data(self, index, role=Qt.DisplayRole):
         if not index.isValid():
@@ -1454,7 +1515,7 @@ class ItemTableModel(QAbstractTableModel):
                     else Qt.Unchecked
                 )
             return None
-        if role in (Qt.DisplayRole, Qt.ToolTipRole):
+        if role in (Qt.DisplayRole, Qt.EditRole, Qt.ToolTipRole):
             entry = self._proxy.data(source_index, ENTRY_ROLE)
             if entry is None:
                 return None
@@ -2362,65 +2423,12 @@ class ItemViewerFeature(TaskRunnerMixin):
 
         if self._window is None:
             self._window = ItemViewerWindow(
-                theme_color=self.ctx.ui.theme_color,
-                color_defs=self._color_definitions,
-                attach_hints=self._attach_hints,
                 on_refresh=self.refresh,
                 on_closed=self._on_window_closed,
-                can_edit=self._can_edit,
-                on_replace_line=lambda line, text: self._replace_line(
-                    self._tab_id,
-                    line,
-                    text,
-                ),
-                on_delete_line=lambda line: self._delete_line(
-                    self._tab_id,
-                    line,
-                ),
-                on_insert_line=lambda line, text: self._insert_line(
-                    self._tab_id,
-                    line,
-                    text,
-                ),
-                on_field_edit=lambda section, key, value: self._apply_field(
-                    self._tab_id,
-                    section,
-                    key,
-                    value,
-                ),
-                on_field_rename=lambda section, old_key, new_key, value: (
-                    self._rename_field(
-                        self._tab_id,
-                        section,
-                        old_key,
-                        new_key,
-                        value,
-                    )
-                ),
-                on_text_edit=lambda section, field, value: (
-                    self._apply_item_text(
-                        self._tab_id,
-                        section,
-                        field,
-                        value,
-                    )
-                ),
-                on_go_to_line=lambda line: self._go_to_line(
-                    self._tab_id,
-                    line,
-                ),
-                on_save=self._save_now,
                 on_create_item=self._create_item,
                 on_open_card=lambda section: self.open_card(
                     self._tab_id,
                     section,
-                ),
-                on_open_text_source=self._open_text_source,
-                on_undo=lambda: self.ctx.documents.undo_resolved_document(
-                    self._tab_id
-                ),
-                on_redo=lambda: self.ctx.documents.redo_resolved_document(
-                    self._tab_id
                 ),
                 document_title=self._title,
                 defer_field_refresh=True,
@@ -2448,6 +2456,7 @@ class ItemViewerFeature(TaskRunnerMixin):
                     self._update_multi_selection_kinds
                 ),
                 on_start_multi_edit=self._open_multi_edit_dialog,
+                **self._card_edit_callbacks(None),
             )
             self._window.set_columns_layout(
                 self._current_columns_layout()
@@ -2532,15 +2541,12 @@ class ItemViewerFeature(TaskRunnerMixin):
         )
 
     def _scope_window_callbacks(self, tab_id):
+        callbacks = self._card_edit_callbacks(tab_id)
         return {
             "get_image": self._scope_image_for,
-            "can_edit": lambda: self._can_edit_tab(tab_id),
-            "on_field_edit": lambda section, key, value: self._apply_field(
-                tab_id,
-                section,
-                key,
-                value,
-            ),
+            "can_edit": callbacks["can_edit"],
+            "on_field_edit": callbacks["on_field_edit"],
+            "card_edit_callbacks": callbacks,
             "on_refresh": self.refresh,
         }
 
@@ -2701,9 +2707,11 @@ class ItemViewerFeature(TaskRunnerMixin):
         )
 
     def _ammo_window_callbacks(self, tab_id, base_section):
+        callbacks = self._card_edit_callbacks(tab_id)
         return {
             "get_image": self._ammo_image_for,
-            "can_edit": lambda: self._can_edit_tab(tab_id),
+            "can_edit": callbacks["can_edit"],
+            "card_edit_callbacks": callbacks,
             "on_add_ammo": lambda section: self._change_weapon_ammo(
                 tab_id,
                 base_section,
@@ -4163,56 +4171,6 @@ class ItemViewerFeature(TaskRunnerMixin):
         card = ItemCardView(
             get_entry=current_entry,
             get_image=self._image,
-            can_edit=lambda: self._can_edit_tab(tab_id),
-            on_replace_line=lambda line, text: self._replace_line(
-                tab_id,
-                line,
-                text,
-            ),
-            on_delete_line=lambda line: self._delete_line(
-                tab_id,
-                line,
-            ),
-            on_insert_line=lambda line, text: self._insert_line(
-                tab_id,
-                line,
-                text,
-            ),
-            on_field_edit=lambda section, key, value: self._apply_field(
-                tab_id,
-                section,
-                key,
-                value,
-            ),
-            on_field_rename=lambda section, old_key, new_key, value: (
-                self._rename_field(
-                    tab_id,
-                    section,
-                    old_key,
-                    new_key,
-                    value,
-                )
-            ),
-            on_text_edit=lambda section, field, value: (
-                self._apply_item_text(
-                    tab_id,
-                    section,
-                    field,
-                    value,
-                )
-            ),
-            on_go_to_line=lambda line: self._go_to_line(tab_id, line),
-            on_save=self._save_now,
-            on_undo=lambda: self.ctx.documents.undo_resolved_document(tab_id),
-            on_redo=lambda: self.ctx.documents.redo_resolved_document(tab_id),
-            on_open_document=lambda: self._go_to_section(
-                tab_id,
-                section,
-            ),
-            on_open_text_source=self._open_text_source,
-            theme_color=self.ctx.ui.theme_color,
-            color_defs=self._color_definitions,
-            attach_hints=self._attach_hints,
             section=section,
             document_title=self._document_title(tab_id),
             preview=False,
@@ -4222,6 +4180,10 @@ class ItemViewerFeature(TaskRunnerMixin):
                 value,
             ),
             sync_fetch=not background,
+            on_open_document=lambda: self._go_to_section(
+                tab_id,
+                section,
+            ),
             has_scopes=self._has_weapon_scopes,
             on_open_scopes=lambda value: self._open_weapon_scopes(
                 tab_id,
@@ -4232,6 +4194,7 @@ class ItemViewerFeature(TaskRunnerMixin):
                 tab_id,
                 value,
             ),
+            **self._card_edit_callbacks(tab_id),
         )
         self._cards[card_tab_id] = (tab_id, section, card)
         self.ctx.ui.open_tab(
@@ -4276,6 +4239,79 @@ class ItemViewerFeature(TaskRunnerMixin):
             str(tab_id) == self._tab_id
             and self._root_path is not None
         )
+
+    def _edit_tab_id(self, tab_id=None):
+        """Актуальный идентификатор resolved-документа для правки."""
+        if tab_id is None:
+            return str(self._tab_id or "")
+        return str(tab_id or "")
+
+    def _card_edit_callbacks(self, tab_id=None):
+        """Единый набор edit-колбэков карточки для всех поверхностей.
+
+        Поверхность задаёт только свой контекст отображения; запись
+        всегда идёт через один и тот же вход фичи в ``ctx.documents``.
+        Для главного окна ``tab_id=None`` — документ берётся текущий.
+        """
+        return {
+            "can_edit": lambda: self._can_edit_tab(
+                self._edit_tab_id(tab_id)
+            ),
+            "on_replace_line": lambda line, text: self._replace_line(
+                self._edit_tab_id(tab_id),
+                line,
+                text,
+            ),
+            "on_delete_line": lambda line: self._delete_line(
+                self._edit_tab_id(tab_id),
+                line,
+            ),
+            "on_insert_line": lambda line, text: self._insert_line(
+                self._edit_tab_id(tab_id),
+                line,
+                text,
+            ),
+            "on_field_edit": lambda section, key, value: self._apply_field(
+                self._edit_tab_id(tab_id),
+                section,
+                key,
+                value,
+            ),
+            "on_field_rename": (
+                lambda section, old_key, new_key, value: (
+                    self._rename_field(
+                        self._edit_tab_id(tab_id),
+                        section,
+                        old_key,
+                        new_key,
+                        value,
+                    )
+                )
+            ),
+            "on_text_edit": lambda section, field, value: (
+                self._apply_item_text(
+                    self._edit_tab_id(tab_id),
+                    section,
+                    field,
+                    value,
+                )
+            ),
+            "on_go_to_line": lambda line: self._go_to_line(
+                self._edit_tab_id(tab_id),
+                line,
+            ),
+            "on_save": self._save_now,
+            "on_undo": lambda: self.ctx.documents.undo_resolved_document(
+                self._edit_tab_id(tab_id)
+            ),
+            "on_redo": lambda: self.ctx.documents.redo_resolved_document(
+                self._edit_tab_id(tab_id)
+            ),
+            "on_open_text_source": self._open_text_source,
+            "theme_color": self.ctx.ui.theme_color,
+            "color_defs": self._color_definitions,
+            "attach_hints": self._attach_hints,
+        }
 
     # -------------------------------------------------- правка
     def _same_path(self, left, right):
@@ -4492,79 +4528,93 @@ class ItemViewerFeature(TaskRunnerMixin):
                 return int(field.line_number or 0)
         return 0
 
-    def _apply_field(self, tab_id, section, key, value):
-        """Поставить правку поля в общую очередь SDK, не блокируя UI.
+    @staticmethod
+    def _entry_field_line(entry, key):
+        """Номер строки поля в уже показанной проекции предмета."""
+        if entry is None:
+            return 0
+        wanted = str(key or "").lower()
+        for field in tuple(getattr(entry, "fields", ()) or ()):
+            if str(field.key).lower() == wanted:
+                return int(getattr(field, "line_number", 0) or 0)
+        return 0
+
+    def _field_line(self, tab_id, section, key):
+        """Номер строки поля по уже показанной проекции предмета."""
+        entry = self._known_entry(tab_id, section)
+        if entry is None:
+            entry = self._entry_by_section.get(str(section or "").lower())
+        return self._entry_field_line(entry, key)
+
+    def _queue_field_change(
+        self,
+        tab_id,
+        section,
+        key,
+        value,
+        *,
+        old_key=None,
+    ):
+        """Поставить одиночную правку/переименование поля в очередь SDK.
 
         Если строка поля уже известна из карточки, правится ровно одна
-        строка resolved-документа. Полный разбор ``system.ltx`` (и
-        передача его карты источников через ProcessExecutor) нужен
-        только при неизвестном адресе поля.
+        строка resolved-документа. При неизвестном адресе используется
+        правка по секции и ключу — без полного разбора в UI-потоке.
         """
-        line_number = self._field_line(tab_id, section, key)
+        lookup_key = key if old_key is None else old_key
+        line_number = self._field_line(tab_id, section, lookup_key)
         if line_number > 0:
-            return self._queue_field_edit(
-                {
-                    "kind": "line",
-                    "line_number": line_number,
-                    "tab_id": str(tab_id or ""),
-                    "section": str(section or ""),
-                    "key": str(key or ""),
-                    "value": str(value),
-                }
-            )
-        return self._queue_field_edit(
-            {
+            job = {
+                "kind": "line",
+                "line_number": line_number,
+                "tab_id": str(tab_id or ""),
+                "section": str(section or ""),
+                "key": str(key or ""),
+                "value": str(value),
+            }
+        elif old_key is None:
+            job = {
                 "kind": "field",
                 "tab_id": str(tab_id or ""),
                 "section": str(section or ""),
                 "key": str(key or ""),
                 "value": str(value),
             }
-        )
-
-    def _rename_field(self, tab_id, section, old_key, new_key, value):
-        """Поставить переименование поля в общую очередь SDK."""
-        line_number = self._field_line(tab_id, section, old_key)
-        if line_number > 0:
-            return self._queue_field_edit(
-                {
-                    "kind": "line",
-                    "line_number": line_number,
-                    "tab_id": str(tab_id or ""),
-                    "section": str(section or ""),
-                    "key": str(new_key or ""),
-                    "value": str(value),
-                }
-            )
-        return self._queue_field_edit(
-            {
+        else:
+            job = {
                 "kind": "rename",
                 "tab_id": str(tab_id or ""),
                 "section": str(section or ""),
                 "key": str(old_key or ""),
-                "new_key": str(new_key or ""),
+                "new_key": str(key or ""),
                 "value": str(value),
             }
+        return self._queue_field_edit(job)
+
+    def _apply_field(self, tab_id, section, key, value):
+        """Поставить правку поля в общую очередь SDK, не блокируя UI."""
+        return self._queue_field_change(tab_id, section, key, value)
+
+    def _rename_field(self, tab_id, section, old_key, new_key, value):
+        """Поставить переименование поля в общую очередь SDK."""
+        return self._queue_field_change(
+            tab_id,
+            section,
+            new_key,
+            value,
+            old_key=old_key,
         )
 
-    def _queue_field_edit(self, job):
-        """Передать правку поля платформенной очереди ``ctx.documents``.
+    def _start_field_edit_request(self, job, done):
+        """Запустить один запрос правки поля через платформенный API.
 
-        Модуль не держит собственной очереди и не сериализует правки:
-        порядок и single-flight обеспечивает платформа.
+        Возвращает ``(started, error)``. Вызывающий код сам решает,
+        нужно ли завершить job/сообщить об ошибке: колбэк ``done`` может
+        сработать синхронно (в тестовых/локальных адаптерах).
         """
-        if self._disposed:
-            return False
-
         tab_id = job.get("tab_id", "")
         section = job.get("section", "")
         key = job.get("key", "")
-        if not tab_id or not section or not key:
-            return False
-
-        def done(ok, error=None):
-            self._finish_field_job(job, bool(ok), error)
-
         try:
             if job.get("kind") == "line":
                 new_line = "%s = %s" % (
@@ -4601,13 +4651,35 @@ class ItemViewerFeature(TaskRunnerMixin):
                 "Предметы: не удалось запустить фоновую правку [%s]: %s"
                 % (section, exc)
             )
-            self._finish_field_job(job, False, str(exc))
+            return False, str(exc)
+        if not started:
+            return False, "правка не поставлена в очередь"
+        return True, None
+
+    def _queue_field_edit(self, job):
+        """Передать правку поля платформенной очереди ``ctx.documents``.
+
+        Модуль не держит собственной очереди и не сериализует правки:
+        порядок и single-flight обеспечивает платформа.
+        """
+        if self._disposed:
             return False
+
+        tab_id = job.get("tab_id", "")
+        section = job.get("section", "")
+        key = job.get("key", "")
+        if not tab_id or not section or not key:
+            return False
+
+        def done(ok, error=None):
+            self._finish_field_job(job, bool(ok), error)
+
+        started, error = self._start_field_edit_request(job, done)
         if not started and not job.get("finished"):
             self._finish_field_job(
                 job,
                 False,
-                "правка не поставлена в очередь",
+                error,
             )
         return bool(started)
 
@@ -5096,58 +5168,22 @@ class ItemViewerFeature(TaskRunnerMixin):
 
             # Если строка поля уже известна из карточки, правим её
             # точечно: не строим LTX-индекс на весь system.ltx.
-            line_number = 0
-            entry = job.get("entry")
-            if entry is not None:
-                wanted = str(key).lower()
-                for field in entry.fields:
-                    if field.key.lower() == wanted:
-                        line_number = int(field.line_number or 0)
-                        break
-
-            if line_number > 0:
-                new_line = "%s = %s" % (key, value)
-                try:
-                    started = (
-                        self.ctx.documents.apply_resolved_line_edit_async(
-                            job["tab_id"],
-                            "replace",
-                            line_number,
-                            new_line,
-                            section=job.get("section", ""),
-                            on_done=done,
-                        )
-                    )
-                except Exception as exc:
-                    self.ctx.ui.log(
-                        "Предметы: строка %s не поставлена в очередь: %s"
-                        % (line_number, exc)
-                    )
-                    started = False
-                if started or state["called"]:
-                    return
-                fail("строка не поставлена в очередь")
-                return
-
-            try:
-                started = (
-                    self.ctx.documents.apply_resolved_field_edit_async(
-                        job["tab_id"],
-                        job["section"],
-                        key,
-                        value,
-                        on_done=done,
-                    )
-                )
-            except Exception as exc:
-                self.ctx.ui.log(
-                    "Предметы: поле %s не поставлено в очередь: %s"
-                    % (key, exc)
-                )
-                started = False
+            line_number = self._entry_field_line(job.get("entry"), key)
+            field_job = {
+                "kind": "line" if line_number > 0 else "field",
+                "line_number": line_number,
+                "tab_id": job["tab_id"],
+                "section": job.get("section", ""),
+                "key": key,
+                "value": value,
+            }
+            started, error = self._start_field_edit_request(
+                field_job,
+                done,
+            )
             if started or state["called"]:
                 return
-            fail("поле не поставлено в очередь")
+            fail(error or "правка не поставлена в очередь")
 
         process(0)
 
@@ -7128,6 +7164,10 @@ class ItemViewerWindow(QDialog):
         self.proxy = ItemFilterProxy(self)
         self.proxy.setSourceModel(self.model)
         self.table_model = ItemTableModel(self.proxy, self)
+        self.table_model.set_field_edit_handler(
+            self._request_table_field_edit,
+            self._table_field_edit_allowed,
+        )
         self.table_model.checkToggled.connect(
             self._on_table_check_toggled
         )
@@ -7239,7 +7279,10 @@ class ItemViewerWindow(QDialog):
         self.table_view.setSelectionMode(
             QAbstractItemView.SingleSelection
         )
-        self.table_view.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table_view.setEditTriggers(
+            QAbstractItemView.DoubleClicked
+            | QAbstractItemView.EditKeyPressed
+        )
         self.table_view.setAlternatingRowColors(True)
         self.table_view.setWordWrap(False)
         self.table_view.verticalHeader().setVisible(False)
@@ -7612,6 +7655,30 @@ class ItemViewerWindow(QDialog):
             self.list_view.setCurrentIndex(gallery_index)
         finally:
             self._updating = was_updating
+
+    def _table_field_edit_allowed(self):
+        if self._column_order_mode:
+            return False
+        if not callable(self._on_field_edit):
+            return False
+        callback = self._can_edit
+        try:
+            return bool(callback()) if callable(callback) else False
+        except Exception:
+            return False
+
+    def _request_table_field_edit(self, section, key, value):
+        callback = self._on_field_edit
+        if not callable(callback):
+            return False
+        try:
+            return bool(callback(section, key, value))
+        except Exception:
+            log.exception(
+                "Не удалось запросить правку поля [%s] из таблицы"
+                % key
+            )
+            return False
 
     # -------------------------------------------------- мультиредактирование
     def _selected_entry_sections(self):
@@ -8442,6 +8509,7 @@ class WeaponScopesWindow(QDialog):
         on_field_edit=None,
         on_refresh=None,
         on_closed=None,
+        card_edit_callbacks=None,
         parent=None,
     ):
         super().__init__(parent)
@@ -8459,6 +8527,7 @@ class WeaponScopesWindow(QDialog):
         self._get_image = get_image
         self._can_edit = can_edit or (lambda: False)
         self._on_field_edit = on_field_edit
+        self._card_edit_callbacks = dict(card_edit_callbacks or {})
         self._on_refresh = on_refresh
         self._on_closed = on_closed
         self._base_entry = None
@@ -8521,11 +8590,17 @@ class WeaponScopesWindow(QDialog):
         )
         splitter.addWidget(self.list_view)
 
+        card_callbacks = {
+            "can_edit": self._can_edit,
+        }
+        if self._on_field_edit is not None:
+            card_callbacks["on_field_edit"] = self._on_scope_field_edit
+        card_callbacks.update(self._card_edit_callbacks)
+        for key in ("theme_color", "color_defs", "attach_hints"):
+            card_callbacks.pop(key, None)
         self.card = ItemCardView(
             get_entry=self._live_entry,
             get_image=self._card_image,
-            can_edit=self._can_edit,
-            on_field_edit=self._on_scope_field_edit,
             theme_color=self._theme_color,
             color_defs=self._color_defs,
             attach_hints=self._attach_hints,
@@ -8534,6 +8609,7 @@ class WeaponScopesWindow(QDialog):
             meta_formatter=self._scope_meta,
             edit_keys=False,
             allow_missing_edit=True,
+            **card_callbacks,
         )
         splitter.addWidget(self.card)
         splitter.setStretchFactor(0, 1)
@@ -8770,6 +8846,7 @@ class WeaponAmmoWindow(QDialog):
         on_remove_ammo=None,
         on_refresh=None,
         on_closed=None,
+        card_edit_callbacks=None,
         parent=None,
     ):
         super().__init__(parent)
@@ -8788,6 +8865,7 @@ class WeaponAmmoWindow(QDialog):
         self._can_edit = can_edit or (lambda: False)
         self._on_add_ammo = on_add_ammo
         self._on_remove_ammo = on_remove_ammo
+        self._card_edit_callbacks = dict(card_edit_callbacks or {})
         self._on_refresh = on_refresh
         self._on_closed = on_closed
         self._base_entry = None
@@ -8862,17 +8940,22 @@ class WeaponAmmoWindow(QDialog):
         )
         splitter.addWidget(self.list_view)
 
+        card_callbacks = {
+            "can_edit": self._can_edit,
+        }
+        card_callbacks.update(self._card_edit_callbacks)
+        for key in ("theme_color", "color_defs", "attach_hints"):
+            card_callbacks.pop(key, None)
         self.card = ItemCardView(
             get_entry=self._live_entry,
             get_image=self._card_image,
-            can_edit=lambda: False,
             theme_color=self._theme_color,
             color_defs=self._color_defs,
             attach_hints=self._attach_hints,
             preview=True,
             defer_field_refresh=True,
             meta_formatter=self._ammo_meta,
-            edit_keys=False,
+            **card_callbacks,
         )
         splitter.addWidget(self.card)
         splitter.setStretchFactor(0, 1)

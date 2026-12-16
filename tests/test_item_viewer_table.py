@@ -9,7 +9,7 @@ from tests.support import SRC  # noqa: F401
 from PyQt5.QtCore import QPoint, Qt
 from PyQt5.QtGui import QContextMenuEvent, QPalette
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtWidgets import QAbstractItemView, QApplication
 from tests.qt_support import qapp
 from sdk.features.items import ItemCatalog, ItemEntry, ItemField
 from modules.item_browser.item_viewer import (
@@ -173,6 +173,109 @@ class ItemViewerTableTest(unittest.TestCase):
         self.assertIn("Zeta", headers)
         self.assertIn("alpha", headers)
         self.assertNotIn("inv_name_short", headers)
+
+    def test_table_cell_edit_uses_field_edit_callback(self):
+        calls = []
+        window = ItemViewerWindow(
+            can_edit=lambda: True,
+            on_field_edit=lambda section, key, value: (
+                calls.append((section, key, value)) or True
+            ),
+        )
+        self.addCleanup(window.close)
+        window.set_catalog(_catalog(), {})
+        window.table_view_btn.click()
+        _app.processEvents()
+        model = window.table_model
+        self.assertTrue(
+            window.table_view.editTriggers()
+            & QAbstractItemView.DoubleClicked
+        )
+        rows = {
+            model.data(model.index(row, 0)): row
+            for row in range(model.rowCount())
+        }
+        self.assertFalse(
+            bool(
+                model.flags(model.index(rows["food_a"], 0))
+                & Qt.ItemIsEditable
+            )
+        )
+        cost = model.index(rows["food_a"], model.column_index_of("cost"))
+        self.assertTrue(bool(model.flags(cost) & Qt.ItemIsEditable))
+        self.assertTrue(model.setData(cost, "42", Qt.EditRole))
+        self.assertEqual(calls, [("food_a", "cost", "42")])
+        # Модель не подменяет источник истины до обновления проекции.
+        self.assertEqual(model.data(cost), "10")
+        self.assertFalse(model.setData(cost, "10", Qt.EditRole))
+        self.assertFalse(model.setData(cost, "4\n2", Qt.EditRole))
+        self.assertEqual(len(calls), 1)
+
+        # Пустая ячейка существующей колонки добавляет поле секции.
+        zeta = model.index(
+            rows["food_b"],
+            model.column_index_of("Zeta"),
+        )
+        self.assertTrue(model.setData(zeta, "z2", Qt.EditRole))
+        self.assertEqual(calls[-1], ("food_b", "Zeta", "z2"))
+
+    def test_table_cell_is_readonly_without_callback_or_in_multi_select(self):
+        window = ItemViewerWindow(can_edit=lambda: True)
+        self.addCleanup(window.close)
+        window.set_catalog(_catalog(), {})
+        window.table_view_btn.click()
+        _app.processEvents()
+        model = window.table_model
+        cost = model.index(0, model.column_index_of("cost"))
+        self.assertFalse(bool(model.flags(cost) & Qt.ItemIsEditable))
+        self.assertFalse(model.setData(cost, "42", Qt.EditRole))
+
+        calls = []
+        window2 = ItemViewerWindow(
+            can_edit=lambda: True,
+            on_field_edit=lambda section, key, value: (
+                calls.append((section, key, value)) or True
+            ),
+        )
+        self.addCleanup(window2.close)
+        window2.set_catalog(_catalog(), {})
+        window2.multi_edit_btn.click()
+        _app.processEvents()
+        model2 = window2.table_model
+        cost2 = model2.index(0, model2.column_index_of("cost"))
+        self.assertFalse(bool(model2.flags(cost2) & Qt.ItemIsEditable))
+        self.assertFalse(model2.setData(cost2, "42", Qt.EditRole))
+        self.assertEqual(calls, [])
+
+    def test_update_section_notifies_table_about_field_changes(self):
+        window = ItemViewerWindow(can_edit=lambda: True)
+        self.addCleanup(window.close)
+        window.set_catalog(_catalog(), {})
+        window.table_view_btn.click()
+        _app.processEvents()
+        changed = []
+        window.model.dataChanged.connect(lambda *args: changed.append(True))
+        updated = _item(
+            "food_a",
+            "i_food",
+            (
+                ItemField("cost", "777"),
+                ItemField("Zeta", "z"),
+            ),
+        )
+        window.update_section("food_a", updated)
+        _app.processEvents()
+        self.assertTrue(changed)
+        model = window.table_model
+        row = next(
+            row
+            for row in range(model.rowCount())
+            if model.data(model.index(row, 0)) == "food_a"
+        )
+        self.assertEqual(
+            model.data(model.index(row, model.column_index_of("cost"))),
+            "777",
+        )
 
     def test_table_selection_updates_current_card_entry(self):
         self.window.table_view_btn.click()

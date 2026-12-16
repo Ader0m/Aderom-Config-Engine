@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 from tests.support import SRC  # noqa: F401
 
+from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QImage
 from tests.qt_support import qapp
 from sdk.features.items import (
@@ -61,6 +62,7 @@ def _ammo(section, name="", fake=False):
         ItemField("kind", "w_ammo", 20),
         ItemField("class", "AMMO_S", 21),
         ItemField("inv_name", name or section, 22),
+        ItemField("cost", "10", 24),
     ]
     if fake:
         fields.append(ItemField("fake_ammo", "true", 23))
@@ -539,6 +541,42 @@ class FeatureWeaponAmmoTest(unittest.TestCase):
                 "ammo_class",
                 "ammo_5.45x39_fmj, ammo_7.62x39_ap",
             ),
+        )
+        window.close()
+
+    def test_ammo_card_edits_ammo_section_fields(self):
+        edits = []
+        self.feature._apply_field = lambda tab_id, section, key, value: (
+            edits.append((tab_id, section, key, value)) or True
+        )
+        self.assertTrue(
+            self.feature._open_weapon_ammo(
+                self.feature._tab_id,
+                "wpn_abakan",
+            )
+        )
+        window = self.ctx.ui.windows[-1][1]
+        self.assertTrue(window.select_section("ammo_5.45x39_fmj"))
+        _app.processEvents()
+        table = window.card.fields_table
+        row = next(
+            index
+            for index in range(table.rowCount())
+            if table.item(index, 0).text() == "cost"
+        )
+        item = table.item(row, 1)
+        self.assertTrue(bool(item.flags() & Qt.ItemIsEditable))
+        item.setText("25")
+        self.assertEqual(
+            edits,
+            [
+                (
+                    self.feature._tab_id,
+                    "ammo_5.45x39_fmj",
+                    "cost",
+                    "25",
+                )
+            ],
         )
         window.close()
 
