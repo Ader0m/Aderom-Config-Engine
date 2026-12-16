@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import difflib
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Iterable, List, Optional, Sequence, Tuple
 
 from core.patching.ltx.diff import (
@@ -26,7 +27,7 @@ from core.patching.ltx.document import (
     parse_section_header,
     parse_value,
 )
-from core.tools.fs import strip_comments
+from core.tools.fs import read_text_safe, strip_comments
 
 
 def _line_source_label(source) -> str:
@@ -271,6 +272,172 @@ def analyze_resolved_changes(
             )
 
     return ResolvedEditAnalysis(changes=tuple(changes))
+
+
+@dataclass(frozen=True)
+class InheritedValueCopy:
+    """Неизменённая секция, унаследовавшая значение из изменённой строки."""
+
+    section: str
+    key: str
+    old_line: str
+    source: object = None
+    header_source: object = None
+    line_number: int = 0
+
+
+def line_source_identity(source):
+    """Стабильная идентичность физической строки-источника."""
+    if source is None:
+        return None
+    if isinstance(source, dict):
+        getter = source.get
+    else:
+        def getter(name, default=None):
+            return getattr(source, name, default)
+
+    path = getter("path", None)
+    try:
+        line = int(getter("line", 0) or 0)
+    except (TypeError, ValueError):
+        line = 0
+    return (
+        str(getter("kind", "") or ""),
+        str(path) if path is not None else "",
+        str(getter("display", "") or ""),
+        line,
+        bool(getter("open_raw", False)),
+    )
+
+
+def source_line_section(source) -> Optional[str]:
+    """Секция физического файла, которой принадлежит строка источника."""
+    ident = line_source_identity(source)
+    if ident is None:
+        return None
+    _kind, path_text, _display, line, _open_raw = ident
+    if not path_text or line <= 0:
+        return None
+    path = Path(path_text)
+    try:
+        if not path.is_file():
+            return None
+        text = read_text_safe(path)
+    except OSError:
+        return None
+    lines = (
+        str(text or "")
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .split("\n")
+    )
+    start = min(line, len(lines)) - 1
+    for index in range(start, -1, -1):
+        clean = strip_comments(lines[index]).strip()
+        if not clean:
+            continue
+        header = parse_section_header(clean)
+        if header is not None:
+            return header[1]
+    return None
+
+
+def inherited_value_copies(
+    baseline_text: str,
+    line_sources: Iterable,
+    changes: Iterable,
+    *,
+    lines: Optional[Sequence[str]] = None,
+    context=None,
+) -> Tuple[InheritedValueCopy, ...]:
+    """Найти неизменённые секции с тем же физическим источником строки.
+
+    Resolved-текст уже содержит унаследованные значения плоским списком:
+    у секции-наследника тот же ``LineSource``, что и у строки-объявления.
+    Изменение такой физической строки затронет все секции с тем же
+    ключом и источником, поэтому planner обязан явно сохранить их
+    прежние значения локальным переопределением.
+    """
+    value_changes = [
+        change for change in (changes or ())
+        if getattr(change, "kind", None) == "value"
+        and getattr(change, "section", None)
+        and getattr(change, "key", None)
+    ]
+    if not value_changes:
+        return ()
+
+    targets = set()
+    changed_lines = set()
+    for change in value_changes:
+        try:
+            changed_lines.add(int(change.line_number))
+        except (TypeError, ValueError):
+            pass
+        ident = line_source_identity(change.source)
+        if ident is None:
+            continue
+        targets.add((ident, str(change.key).lower()))
+    if not targets:
+        return ()
+
+    if lines is None:
+        lines = (
+            str(baseline_text or "")
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+            .split("\n")
+        )
+    if context is not None:
+        sections, keys, section_lines = context
+    else:
+        sections, keys, section_lines, _key_lines = line_context(lines)
+
+    sources = list(line_sources or ())
+    target_keys = {key_lower for _ident, key_lower in targets}
+    source_ident_cache = {}
+    result: List[InheritedValueCopy] = []
+    current_header_source = None
+    for index, old_line in enumerate(lines):
+        source = sources[index] if index < len(sources) else None
+        if (
+            section_lines is not None
+            and index < len(section_lines)
+            and section_lines[index]
+        ):
+            current_header_source = source
+        if (index + 1) in changed_lines:
+            continue
+        if index >= len(sections) or index >= len(keys):
+            continue
+        section = sections[index]
+        key = keys[index]
+        if not section or not key:
+            continue
+        key_lower = str(key).lower()
+        if key_lower not in target_keys:
+            continue
+        source_id = id(source)
+        if source_id in source_ident_cache:
+            ident = source_ident_cache[source_id]
+        else:
+            ident = line_source_identity(source)
+            source_ident_cache[source_id] = ident
+        if ident is None:
+            continue
+        if (ident, key_lower) not in targets:
+            continue
+        result.append(
+            InheritedValueCopy(
+                section=section,
+                key=key,
+                old_line=old_line,
+                source=source,
+                header_source=current_header_source,
+                line_number=index + 1,
+            )
+        )
+    return tuple(result)
 
 
 @dataclass(frozen=True)

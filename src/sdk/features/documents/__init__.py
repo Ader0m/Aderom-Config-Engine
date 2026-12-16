@@ -33,6 +33,8 @@ from .models import (
     LineSource,
     ResolvedDocumentChange,
     ResolvedDraftInfo,
+    ResolvedEditsHandle,
+    ResolvedFieldEdit,
     ResolvedLineEdit,
     XmlResolveResult,
 )
@@ -46,6 +48,8 @@ __all__ = [
     "LineSource",
     "ResolvedDocumentChange",
     "ResolvedDraftInfo",
+    "ResolvedEditsHandle",
+    "ResolvedFieldEdit",
     "ResolvedLineEdit",
     "XmlResolveResult",
     "EngineTextRun",

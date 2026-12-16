@@ -10,6 +10,24 @@ from __future__ import annotations
 VFS_DEPENDENCY_KEYS = ("vfs.rebuild", "vfs.prebuild")
 
 
+def extract_sections_job(payload):
+    """Top-level process worker: найти блоки нескольких секций за один раз.
+
+    Полный resolved-текст передаётся в дочерний процесс один раз на весь
+    пакет обновления, а не по разу на каждую секцию.
+    """
+    from sdk.features.documents import section_block
+
+    text, sections = payload
+    result = []
+    for section in tuple(sections or ()):
+        found = section_block(text, section)
+        if found is None:
+            continue
+        result.append((str(section), found[0], int(found[1] or 0)))
+    return result
+
+
 class TaskRunnerMixin:
     """Единый ``_run_task`` и helper зависимостей VFS для модуля."""
 

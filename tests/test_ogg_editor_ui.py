@@ -279,7 +279,7 @@ class OggEditorUiTest(unittest.TestCase):
     def test_module_manifest_and_extension_filter(self):
         manifest = read_module_manifest(SRC / "modules" / "ogg_editor")
         self.assertEqual(manifest.id, "ogg_editor")
-        self.assertEqual(manifest.sdk_min, "0.26.0")
+        self.assertEqual(manifest.sdk_min, "0.27.0")
         self.assertEqual(
             tuple(item.id for item in manifest.requires),
             ("base",),

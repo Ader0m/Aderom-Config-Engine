@@ -10,9 +10,12 @@ import time
 from pathlib import Path
 
 from app.documents import (
+    BatchFieldEditIntent,
     ResolvedDocumentSession,
     FieldEditIntent,
     LineEditIntent,
+    PreparedBatchTarget,
+    PreparedFieldBatch,
     PreparedFieldEdit,
     PreparedLineEdit,
     RedoIntent,
@@ -22,7 +25,10 @@ from app.documents import (
     UndoIntent,
     FIELD_EDIT_PROCESS_MIN_CHARS,
     apply_line_edit as apply_document_line_edit,
+    apply_line_operations_to_sources,
+    prepare_field_batch_target_job,
     prepare_field_edit,
+    prepare_field_edits_batch,
     prepare_field_edit_target_job,
     prepare_line_edit,
     prepare_line_edit_target_job,
@@ -37,7 +43,26 @@ from sdk.features.documents import (
 from sdk.contracts.events import Events, PLATFORM_OWNER
 
 from ..platform.task_runner import TaskRunnerMixin
-from ..platform.tasks import finished_task_elapsed
+from ..platform.tasks import current_task, finished_task_elapsed
+
+
+BATCH_PROGRESS_EVENT = "platform.documents.batch_progress"
+
+
+class _ResolvedBatchHandle:
+    """Handle отмены пакетной правки resolved-документа (SDK Protocol)."""
+
+    def __init__(self, job):
+        self._job = job
+
+    def cancel(self):
+        self._job["cancelled"] = True
+        task = self._job.get("task_handle")
+        if task is not None and task is not True and task is not False:
+            try:
+                task.cancel()
+            except Exception:
+                pass
 
 
 class ResolvedDocumentMixin(TaskRunnerMixin):
@@ -704,11 +729,56 @@ class ResolvedDocumentMixin(TaskRunnerMixin):
             owner=owner,
         )
 
+    def apply_resolved_edits_async(
+        self,
+        tab_id,
+        edits,
+        *,
+        on_done=None,
+        on_progress=None,
+        owner=None,
+    ):
+        """Атомарно применить пакет правок полей resolved-документа."""
+        tab_id = str(tab_id or "")
+        if not tab_id:
+            return None
+        try:
+            normalized = tuple(
+                (
+                    str(edit.section or "").strip(),
+                    str(edit.key or "").strip(),
+                    str(edit.action or "set").lower(),
+                    str(edit.value or ""),
+                )
+                for edit in tuple(edits or ())
+            )
+        except Exception as exc:
+            self.log("Документ: некорректный пакет правок: %s" % exc)
+            return None
+        if not normalized:
+            return None
+        job = {
+            "kind": "batch",
+            "edits": normalized,
+            "cancelled": False,
+            "task_handle": None,
+            "on_progress": on_progress,
+            "progress_subscription": None,
+        }
+        handle = _ResolvedBatchHandle(job)
+        if not self._enqueue_resolved_edit(
+            tab_id,
+            job,
+            on_done,
+            owner=owner,
+        ):
+            return None
+        return handle
+
     def _enqueue_resolved_edit(self, tab_id, job, on_done=None, owner=None):
         tab_id = str(tab_id or "")
         if not tab_id:
             return False
-        job = dict(job)
         job["attempts"] = 0
         job["on_done"] = on_done
         job["owner"] = owner
@@ -753,6 +823,18 @@ class ResolvedDocumentMixin(TaskRunnerMixin):
         sources = tuple(document.line_sources)
         revision = document.revision
         parsed = document.parsed_document()
+
+        if job.get("kind") == "batch":
+            self._start_resolved_batch_job(
+                tab_id,
+                job,
+                document,
+                text,
+                sources,
+                revision,
+                parsed,
+            )
+            return
 
         if job.get("kind") == "line":
             action = job.get("action", "")
@@ -904,6 +986,217 @@ class ResolvedDocumentMixin(TaskRunnerMixin):
             ),
         )
 
+    def _start_resolved_batch_job(
+        self,
+        tab_id,
+        job,
+        document,
+        text,
+        sources,
+        revision,
+        parsed,
+    ):
+        if job.get("cancelled"):
+            self._finish_resolved_edit(tab_id, job, False, "Отменено")
+            return
+        edits = tuple(job.get("edits") or ())
+        if not edits:
+            self._finish_resolved_edit(
+                tab_id,
+                job,
+                False,
+                "Пакет правок пуст",
+            )
+            return
+        on_progress = job.get("on_progress")
+        token = object()
+        if callable(on_progress):
+            def _on_progress_event(payload):
+                try:
+                    event_token, done, total, message = payload
+                except (TypeError, ValueError):
+                    return
+                if event_token is not token:
+                    return
+                try:
+                    on_progress(
+                        int(done),
+                        int(total),
+                        str(message or ""),
+                    )
+                except Exception:
+                    pass
+
+            try:
+                job["progress_subscription"] = self.events.subscribe(
+                    BATCH_PROGRESS_EVENT,
+                    _on_progress_event,
+                )
+            except Exception:
+                job["progress_subscription"] = None
+
+        def report_progress(done, total, message):
+            if not callable(on_progress):
+                return
+            try:
+                self.events.publish(
+                    BATCH_PROGRESS_EVENT,
+                    (
+                        token,
+                        int(done),
+                        int(total),
+                        str(message or ""),
+                    ),
+                )
+            except Exception:
+                pass
+
+        def should_stop():
+            if job.get("cancelled"):
+                return True
+            handle = current_task()
+            return bool(handle is not None and handle.is_cancelled)
+
+        def work(_log):
+            executor = getattr(self, "process_executor", None)
+            if (
+                executor is not None
+                and len(text) >= FIELD_EDIT_PROCESS_MIN_CHARS
+            ):
+                report_progress(0, len(edits), "Планирование пакета правок")
+                if should_stop():
+                    raise RuntimeError("Операция отменена")
+                target = executor.map(
+                    prepare_field_batch_target_job,
+                    [(text, edits)],
+                    chunksize=1,
+                    label="Пакетная правка документа",
+                    should_stop=should_stop,
+                )[0]
+                line_count = text.count("\n") + 1
+                new_sources = apply_line_operations_to_sources(
+                    sources,
+                    target.line_ops,
+                    line_count,
+                )
+                report_progress(
+                    len(edits),
+                    len(edits),
+                    "Пакет правок подготовлен",
+                )
+                return PreparedFieldBatch(
+                    new_text=target.new_text,
+                    new_sources=new_sources,
+                    line_ops=target.line_ops,
+                    sections=target.sections,
+                )
+            return prepare_field_edits_batch(
+                text,
+                sources,
+                edits,
+                parsed=parsed,
+                progress=report_progress,
+                should_stop=should_stop,
+            )
+
+        def done(prepared, error):
+            self._on_resolved_batch_prepared(
+                tab_id,
+                job,
+                document,
+                revision,
+                prepared,
+                error,
+            )
+
+        operation_key = "platform.documents.batch:%s" % tab_id
+        title = "Пакетная правка: %s" % (
+            document.title or tab_id
+        )
+        handle = self._run_task(
+            work,
+            done,
+            operation_key=operation_key,
+            title=title,
+            owner=PLATFORM_OWNER,
+            on_error=lambda exc: self._finish_resolved_edit(
+                tab_id,
+                job,
+                False,
+                str(exc),
+            ),
+        )
+        job["task_handle"] = handle
+        if handle is False:
+            self._finish_resolved_edit(
+                tab_id,
+                job,
+                False,
+                "Не удалось запустить пакетную правку",
+            )
+
+    def _on_resolved_batch_prepared(
+        self,
+        tab_id,
+        job,
+        document,
+        revision,
+        prepared,
+        error,
+    ):
+        if job.get("cancelled"):
+            self._finish_resolved_edit(tab_id, job, False, "Отменено")
+            return
+        if error is not None:
+            self._finish_resolved_edit(tab_id, job, False, str(error))
+            return
+        if not isinstance(prepared, (PreparedFieldBatch, PreparedBatchTarget)):
+            self._finish_resolved_edit(
+                tab_id,
+                job,
+                False,
+                "Пакетная правка не подготовлена",
+            )
+            return
+        self._flush_resolved_view(tab_id)
+        current = self._resolved_documents.get(tab_id)
+        if current is None or not self.project.is_active:
+            self._finish_resolved_edit(
+                tab_id,
+                job,
+                False,
+                "Проект или документ изменён",
+            )
+            return
+        if current is not document or document.revision != revision:
+            job["attempts"] = int(job.get("attempts", 0)) + 1
+            if job["attempts"] <= 5:
+                self._start_resolved_edit_job(tab_id, job)
+                return
+            self._finish_resolved_edit(
+                tab_id,
+                job,
+                False,
+                "Документ изменился во время фоновой правки",
+            )
+            return
+        try:
+            ok = document.apply(BatchFieldEditIntent(prepared))
+        except Exception as exc:
+            self._finish_resolved_edit(tab_id, job, False, str(exc))
+            return
+        if ok and self.window is not None:
+            self.window.editor.set_tab_dirty(
+                document.tab_id,
+                document.is_dirty,
+            )
+        self._finish_resolved_edit(
+            tab_id,
+            job,
+            bool(ok),
+            None if ok else "Не удалось применить пакет правок",
+        )
+
     def _apply_resolved_edit_sync(self, document, job):
         tab_id = document.tab_id
         if job.get("kind") == "line":
@@ -994,7 +1287,18 @@ class ResolvedDocumentMixin(TaskRunnerMixin):
 
     def _finish_resolved_edit(self, tab_id, job, ok, error):
         self._resolved_edit_active.discard(tab_id)
+        subscription = job.pop("progress_subscription", None)
+        if subscription is not None:
+            try:
+                subscription.unsubscribe()
+            except Exception:
+                pass
         callback = job.get("on_done")
+        job["on_done"] = None
+        job["task_handle"] = None
+        job["on_progress"] = None
+        job["progress_subscription"] = None
+        job["edits"] = ()
         if callable(callback):
             try:
                 callback(bool(ok), None if ok else error)
@@ -1003,6 +1307,7 @@ class ResolvedDocumentMixin(TaskRunnerMixin):
                     self.log("Resolved: ошибка обработчика фоновой правки")
                 except Exception:
                     pass
+        job["cancelled"] = True
         QTimer.singleShot(
             0,
             lambda: self._pump_resolved_edit_queue(tab_id),

@@ -24,7 +24,6 @@ from dataclasses import replace
 from pathlib import Path
 
 from sdk import (
-    DEFAULT_SEARCH_DELAY_MS,
     HintTargetInfo,
     LANGUAGE_LOCALIZATION_TEXT,
     LANGUAGE_PLAIN,
@@ -47,8 +46,14 @@ from sdk.features.documents import (
 )
 from sdk.contracts.events import Events
 
+from .multi_edit import ItemMultiEditDialog, ItemMultiEditSet
+from .tasks import extract_sections_job
+
 from PyQt5.QtCore import (
     QAbstractListModel,
+    QAbstractTableModel,
+    QEvent,
+    QItemSelectionModel,
     QMimeData,
     QModelIndex,
     QPersistentModelIndex,
@@ -78,12 +83,14 @@ from PyQt5.QtGui import (
 from PyQt5.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QCompleter,
     QDialog,
     QDialogButtonBox,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QInputDialog,
@@ -98,6 +105,8 @@ from PyQt5.QtWidgets import (
     QPushButton,
     QShortcut,
     QSplitter,
+    QStackedWidget,
+    QTableView,
     QTableWidget,
     QTableWidgetItem,
     QToolButton,
@@ -108,10 +117,19 @@ from PyQt5.QtWidgets import (
 WINDOW_KEY = "item_browser.item_viewer"
 WEAPON_SCOPES_WINDOW_KEY = "item_browser.weapon_scopes"
 WEAPON_AMMO_WINDOW_KEY = "item_browser.weapon_ammo"
+MULTI_EDIT_WINDOW_KEY = "item_browser.multi_edit"
+ITEM_BROWSER_COLUMNS_SETTING_KEY = "item_browser.columns_position"
+GLOBAL_COLUMNS_LAYOUT_STATE_KEY = "item_browser.item_viewer.columns"
+PROJECT_COLUMNS_LAYOUT_STATE_PREFIX = "item_browser.item_viewer.columns:"
 
 GRID_SIZE = 50
 GALLERY_ICON_SIZE = 100
 PLACEHOLDER_SIZE = 50
+ITEM_FILTER_DELAY_MS = 200
+# Больше этого числа секций в одном событии сохранения — признак
+# крупной дельты (fallback line-delta на большой файл): точечное
+# обновление тысяч секций не запускаем, помечаем каталог устаревшим.
+MAX_SECTION_REFRESH = 64
 
 # Силуэт прицела из четвёртого изображения: чёрные пиксели превращены
 # в альфа-маску 64×64, цвет задаёт тема приложения.
@@ -209,6 +227,67 @@ def _ammo_icon_mask():
 def _ammo_icon(color=None):
     """Иконка трёх патронов: альфа-маска, окрашенная цветом темы."""
     return _tinted_mask_icon(_ammo_icon_mask(), color)
+
+
+def _configure_floating_window(widget):
+    """Добавить стандартные кнопки свернуть/развернуть вместо «?»."""
+    flags = widget.windowFlags()
+    flags |= (
+        Qt.WindowMinimizeButtonHint
+        | Qt.WindowMaximizeButtonHint
+    )
+    flags &= ~Qt.WindowContextHelpButtonHint
+    widget.setWindowFlags(flags)
+
+
+def _pin_icon(color=None):
+    """Иконка канцелярской кнопки для закрепления столбца."""
+    pixmap = QPixmap(24, 24)
+    pixmap.fill(Qt.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.Antialiasing, True)
+    tint = QColor(color) if color else QColor(0, 0, 0)
+    painter.translate(12, 12)
+    painter.rotate(40)
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(tint)
+    painter.drawRoundedRect(-6, -10, 12, 4, 1, 1)
+    painter.drawPolygon(
+        [
+            QPoint(-4, -6),
+            QPoint(4, -6),
+            QPoint(2, 3),
+            QPoint(-2, 3),
+        ]
+    )
+    painter.setPen(QPen(tint, 2))
+    painter.drawLine(0, 3, 0, 11)
+    painter.end()
+    return QIcon(pixmap)
+
+
+def _view_mode_icon(mode, color=None):
+    """Иконки переключателя вида: сетка значков или таблица."""
+    pixmap = QPixmap(32, 32)
+    pixmap.fill(Qt.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.Antialiasing, True)
+    tint = QColor(color) if color else QColor(0, 0, 0)
+    painter.setPen(QPen(tint, 2))
+    painter.setBrush(Qt.NoBrush)
+    if str(mode) == "table":
+        painter.drawRect(3, 4, 26, 24)
+        painter.drawLine(3, 12, 29, 12)
+        painter.drawLine(3, 20, 29, 20)
+        painter.drawLine(11, 4, 11, 28)
+        painter.drawLine(20, 4, 20, 28)
+    else:
+        for x, y in ((3, 3), (18, 3), (3, 18), (18, 18)):
+            painter.drawRect(x, y, 11, 11)
+            painter.drawPoint(x + 4, y + 4)
+    painter.end()
+    return QIcon(pixmap)
+
 
 ENTRY_ROLE = Qt.UserRole + 1
 SEARCH_ROLE = Qt.UserRole + 2
@@ -705,6 +784,11 @@ def build_ammo_rows(
     return rows
 
 
+_TABLE_EXCLUDED_FIELDS = frozenset(
+    ("inv_name", "inv_name_short", "description")
+)
+
+
 class ItemListModel(QAbstractListModel):
     """Лёгкая модель каталога: O(1) на применение готовых строк.
 
@@ -843,6 +927,608 @@ class ItemListModel(QAbstractListModel):
         for row in self._rows:
             row.icon = None
 
+
+class ItemTableModel(QAbstractTableModel):
+    """Табличная проекция отфильтрованного каталога.
+
+    Строки и значения берутся из общего ``ItemFilterProxy``, поэтому
+    фильтр по тексту/kind и правки карточки сразу видны в таблице.
+    Первая колонка — «Имя секции» (индекс 0, закреплена всегда),
+    затем идут закреплённые столбцы (их индексы не зависят от фильтра
+    и ``kind``), затем незакреплённые. Порядок колонок и закрепление
+    сохраняются в модели и переживают фильтрацию/пересборку таблицы.
+    """
+
+    SECTION_KEY = ""
+    checkToggled = pyqtSignal(str, bool)
+
+    def __init__(self, proxy, parent=None):
+        super().__init__(parent)
+        self._proxy = proxy
+        self._order = [self.SECTION_KEY]
+        self._pinned = {self.SECTION_KEY}
+        self._labels = {self.SECTION_KEY: "Имя секции"}
+        self._columns = None
+        self._nonempty_keys = set()
+        self._auto_empty_order = True
+        self._multi_select_mode = False
+        self._selected_sections = set()
+        proxy.modelReset.connect(self._on_source_changed)
+        proxy.layoutChanged.connect(self._on_source_changed)
+        proxy.rowsInserted.connect(self._on_source_changed)
+        proxy.rowsRemoved.connect(self._on_source_changed)
+        proxy.dataChanged.connect(self._on_source_changed)
+
+    def set_multi_select_mode(self, enabled):
+        enabled = bool(enabled)
+        if enabled == self._multi_select_mode:
+            return
+        self._multi_select_mode = enabled
+        if not enabled:
+            self._selected_sections = set()
+        self._notify_section_column_changed()
+
+    def multi_select_mode(self):
+        return bool(self._multi_select_mode)
+
+    def set_selected_sections(self, sections):
+        wanted = {
+            str(section or "").strip().lower()
+            for section in (sections or ())
+            if str(section or "").strip()
+        }
+        if wanted == self._selected_sections:
+            return
+        self._selected_sections = wanted
+        self._notify_section_column_changed()
+
+    def selected_sections(self):
+        return tuple(sorted(self._selected_sections))
+
+    def _notify_section_column_changed(self):
+        rows = self.rowCount()
+        if rows <= 0:
+            return
+        self.dataChanged.emit(
+            self.index(0, 0),
+            self.index(rows - 1, 0),
+        )
+
+    def _on_source_changed(self, *_args):
+        self.beginResetModel()
+        self._columns = None
+        self.endResetModel()
+
+    @staticmethod
+    def _normalize_key(key):
+        return str(key or "").strip().lower()
+
+    def _normalize_order_invariant(self):
+        pinned = [
+            key
+            for key in self._order
+            if key != self.SECTION_KEY and key in self._pinned
+        ]
+        unpinned = [
+            key
+            for key in self._order
+            if key != self.SECTION_KEY and key not in self._pinned
+        ]
+        for key in sorted(self._pinned):
+            if (
+                key
+                and key != self.SECTION_KEY
+                and key not in pinned
+                and key not in unpinned
+            ):
+                pinned.append(key)
+        self._order = [self.SECTION_KEY] + pinned + unpinned
+
+    def _pinned_fields(self):
+        return [
+            key
+            for key in self._order
+            if key != self.SECTION_KEY and key in self._pinned
+        ]
+
+    def _ensure_columns(self):
+        if self._columns is not None:
+            return self._columns
+        found = {}
+        nonempty = set()
+        for row in range(self._proxy.rowCount()):
+            index = self._proxy.index(row, 0)
+            entry = self._proxy.data(index, ENTRY_ROLE)
+            if entry is None:
+                continue
+            for field in tuple(getattr(entry, "fields", ()) or ()):
+                key = str(getattr(field, "key", "") or "").strip()
+                lower = key.lower()
+                if not lower or lower in _TABLE_EXCLUDED_FIELDS:
+                    continue
+                if lower not in found:
+                    found[lower] = key
+                value = getattr(field, "value", None)
+                if str(value if value is not None else "").strip():
+                    nonempty.add(lower)
+        self._labels.update(found)
+        for key in sorted(found):
+            if key not in self._order:
+                self._order.append(key)
+        if not self._order or self._order[0] != self.SECTION_KEY:
+            self._order = [self.SECTION_KEY] + [
+                key for key in self._order if key != self.SECTION_KEY
+            ]
+        self._pinned.add(self.SECTION_KEY)
+        self._normalize_order_invariant()
+        present = set(found)
+        pinned_fields = self._pinned_fields()
+        unpinned_present = [
+            key
+            for key in self._order
+            if key != self.SECTION_KEY
+            and key not in self._pinned
+            and key in present
+        ]
+        self._nonempty_keys = nonempty
+        if self._auto_empty_order:
+            arranged = [
+                key
+                for key in unpinned_present
+                if key in nonempty
+            ] + [
+                key
+                for key in unpinned_present
+                if key not in nonempty
+            ]
+            if arranged != unpinned_present:
+                visible_set = set(unpinned_present)
+                slots = [
+                    index
+                    for index, key in enumerate(self._order)
+                    if key in visible_set
+                ]
+                for index, key in zip(slots, arranged):
+                    self._order[index] = key
+            unpinned_display = arranged
+        else:
+            unpinned_display = [
+                key
+                for key in self._order
+                if key != self.SECTION_KEY
+                and key not in self._pinned
+                and key in present
+            ]
+        self._columns = (
+            [self.SECTION_KEY] + pinned_fields + unpinned_display
+        )
+        return self._columns
+
+    def is_empty_column(self, key):
+        if key == self.SECTION_KEY:
+            return False
+        self._ensure_columns()
+        return self._normalize_key(key) not in self._nonempty_keys
+
+    def reset_auto_empty_order(self):
+        """Снова включить авто-расположение пустых при смене фильтра."""
+        self._auto_empty_order = True
+
+    def table_columns(self):
+        return tuple(
+            key
+            for key in self._ensure_columns()
+            if key != self.SECTION_KEY
+        )
+
+    def export_layout(self):
+        self._ensure_columns()
+        order = [
+            key for key in self._order if key != self.SECTION_KEY
+        ]
+        pinned = [
+            key
+            for key in self._order
+            if key != self.SECTION_KEY and key in self._pinned
+        ]
+        return {
+            "order": order,
+            "pinned": pinned,
+            "auto_empty": bool(self._auto_empty_order),
+        }
+
+    def load_layout(self, layout):
+        data = layout if isinstance(layout, dict) else {}
+        order = []
+        seen = set()
+        raw_order = data.get("order")
+        if isinstance(raw_order, (list, tuple)):
+            for raw in raw_order:
+                key = self._normalize_key(raw)
+                if not key or key in seen:
+                    continue
+                seen.add(key)
+                order.append(key)
+        pinned = set()
+        raw_pinned = data.get("pinned")
+        if isinstance(raw_pinned, (list, tuple)):
+            for raw in raw_pinned:
+                key = self._normalize_key(raw)
+                if key and key in seen:
+                    pinned.add(key)
+        pinned_in_order = [
+            key for key in order if key in pinned
+        ]
+        unpinned_in_order = [
+            key for key in order if key not in pinned
+        ]
+        self.beginResetModel()
+        self._order = (
+            [self.SECTION_KEY]
+            + pinned_in_order
+            + unpinned_in_order
+        )
+        self._pinned = {self.SECTION_KEY} | set(pinned_in_order)
+        self._columns = None
+        self._auto_empty_order = bool(data.get("auto_empty", True))
+        self.endResetModel()
+
+    def column_key_at(self, column):
+        columns = self._ensure_columns()
+        if column < 0 or column >= len(columns):
+            return None
+        return columns[column]
+
+    def column_index_of(self, key):
+        wanted = self._normalize_key(key)
+        columns = self._ensure_columns()
+        if key == self.SECTION_KEY:
+            wanted = self.SECTION_KEY
+        try:
+            return columns.index(wanted)
+        except ValueError:
+            return -1
+
+    def column_label(self, key):
+        if key == self.SECTION_KEY:
+            return "Имя секции"
+        return self._labels.get(key, key)
+
+    def is_pinned(self, key):
+        if key == self.SECTION_KEY:
+            return True
+        return self._normalize_key(key) in self._pinned
+
+    def set_pinned(self, key, pinned):
+        if key == self.SECTION_KEY:
+            self._pinned.add(self.SECTION_KEY)
+            return False
+        wanted = self._normalize_key(key)
+        if not wanted:
+            return False
+        self._ensure_columns()
+        currently = wanted in self._pinned
+        if bool(pinned) == currently:
+            return False
+        if pinned:
+            pinned_others = [
+                item
+                for item in self._order
+                if item != wanted
+                and item != self.SECTION_KEY
+                and item in self._pinned
+            ]
+            unpinned_others = [
+                item
+                for item in self._order
+                if item != wanted
+                and item != self.SECTION_KEY
+                and item not in self._pinned
+            ]
+            new_order = (
+                [self.SECTION_KEY]
+                + pinned_others
+                + [wanted]
+                + unpinned_others
+            )
+            new_pinned = set(self._pinned)
+            new_pinned.add(wanted)
+            new_auto = self._auto_empty_order
+        else:
+            remaining_pinned = set(self._pinned)
+            remaining_pinned.discard(wanted)
+            pinned_others = [
+                item
+                for item in self._order
+                if item != self.SECTION_KEY
+                and item != wanted
+                and item in remaining_pinned
+            ]
+            unpinned_others = [
+                item
+                for item in self._order
+                if item != self.SECTION_KEY
+                and item != wanted
+                and item not in self._pinned
+            ]
+            new_order = (
+                [self.SECTION_KEY]
+                + pinned_others
+                + [wanted]
+                + unpinned_others
+            )
+            new_pinned = remaining_pinned
+            new_auto = self._auto_empty_order
+            if wanted not in self._nonempty_keys:
+                new_auto = False
+        self.layoutAboutToBeChanged.emit()
+        self._order = new_order
+        self._pinned = new_pinned
+        self._auto_empty_order = new_auto
+        self._columns = None
+        self._ensure_columns()
+        self.layoutChanged.emit()
+        return True
+
+    def can_move_column_left(self, key):
+        wanted = self._normalize_key(key)
+        if not wanted:
+            return False
+        columns = self._ensure_columns()
+        try:
+            index = columns.index(wanted)
+        except ValueError:
+            return False
+        if index <= 1:
+            return False
+        neighbour = columns[index - 1]
+        if self.is_pinned(wanted):
+            return self.is_pinned(neighbour)
+        return not self.is_pinned(neighbour)
+
+    def can_move_column_right(self, key):
+        wanted = self._normalize_key(key)
+        if not wanted:
+            return False
+        columns = self._ensure_columns()
+        try:
+            index = columns.index(wanted)
+        except ValueError:
+            return False
+        if index >= len(columns) - 1:
+            return False
+        neighbour = columns[index + 1]
+        if self.is_pinned(wanted):
+            return self.is_pinned(neighbour)
+        return not self.is_pinned(neighbour)
+
+    def _swap_in_order(self, first, second):
+        try:
+            first_index = self._order.index(first)
+            second_index = self._order.index(second)
+        except ValueError:
+            return
+        self._order[first_index], self._order[second_index] = (
+            self._order[second_index],
+            self._order[first_index],
+        )
+
+    def _move_column_partners(self, key, direction):
+        wanted = self._normalize_key(key)
+        if not wanted:
+            return []
+        columns = list(self._ensure_columns())
+        try:
+            index = columns.index(wanted)
+        except ValueError:
+            return []
+        target_pinned = self.is_pinned(wanted)
+        partners = []
+        while True:
+            next_index = index + direction
+            if next_index <= 0 or next_index >= len(columns):
+                break
+            neighbour = columns[next_index]
+            if self.is_pinned(neighbour) != target_pinned:
+                break
+            partners.append(neighbour)
+            index = next_index
+        return partners
+
+    def _apply_column_moves(self, key, partners):
+        if not partners:
+            return False
+        self._ensure_columns()
+        self.layoutAboutToBeChanged.emit()
+        self._auto_empty_order = False
+        for partner in partners:
+            self._swap_in_order(key, partner)
+        self._columns = None
+        self._ensure_columns()
+        self.layoutChanged.emit()
+        return True
+
+    def move_column_left(self, key):
+        partners = self._move_column_partners(key, -1)
+        return self._apply_column_moves(key, partners[:1])
+
+    def move_column_right(self, key):
+        partners = self._move_column_partners(key, 1)
+        return self._apply_column_moves(key, partners[:1])
+
+    def move_column_to_left_edge(self, key):
+        partners = self._move_column_partners(key, -1)
+        return self._apply_column_moves(key, partners)
+
+    def move_column_to_right_edge(self, key):
+        partners = self._move_column_partners(key, 1)
+        return self._apply_column_moves(key, partners)
+
+    def rowCount(self, parent=QModelIndex()):
+        if parent.isValid():
+            return 0
+        return self._proxy.rowCount()
+
+    def columnCount(self, parent=QModelIndex()):
+        if parent.isValid():
+            return 0
+        return len(self._ensure_columns())
+
+    def headerData(
+        self,
+        section,
+        orientation,
+        role=Qt.DisplayRole,
+    ):
+        if role != Qt.DisplayRole or orientation != Qt.Horizontal:
+            return None
+        key = self.column_key_at(int(section))
+        if key is None:
+            return None
+        return self.column_label(key)
+
+    def entry_at(self, row):
+        if row < 0 or row >= self.rowCount():
+            return None
+        index = self._proxy.index(row, 0)
+        return self._proxy.data(index, ENTRY_ROLE)
+
+    def flags(self, index):
+        flags = super().flags(index)
+        if (
+            index.isValid()
+            and self._multi_select_mode
+            and index.column() == 0
+        ):
+            flags |= Qt.ItemIsUserCheckable
+        return flags
+
+    def setData(self, index, value, role=Qt.EditRole):
+        if (
+            role == Qt.CheckStateRole
+            and self._multi_select_mode
+            and index.isValid()
+            and index.column() == 0
+        ):
+            entry = self.entry_at(index.row())
+            if entry is None:
+                return False
+            checked = value in (
+                Qt.Checked,
+                True,
+                1,
+            )
+            self.checkToggled.emit(entry.section, bool(checked))
+            return True
+        return False
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid():
+            return None
+        row = index.row()
+        if row < 0 or row >= self._proxy.rowCount():
+            return None
+        source_index = self._proxy.index(row, 0)
+        column = index.column()
+        if role in (ENTRY_ROLE, SEARCH_ROLE, KIND_ROLE):
+            return self._proxy.data(source_index, role)
+        key = self.column_key_at(column)
+        if key is None:
+            return None
+        if key == self.SECTION_KEY:
+            entry = self._proxy.data(source_index, ENTRY_ROLE)
+            if role == Qt.DisplayRole:
+                return str(entry.section or "") if entry is not None else None
+            if role == Qt.ToolTipRole:
+                return self._proxy.data(source_index, Qt.ToolTipRole)
+            if (
+                role == Qt.CheckStateRole
+                and self._multi_select_mode
+            ):
+                if entry is None:
+                    return None
+                return (
+                    Qt.Checked
+                    if str(entry.section or "").lower()
+                    in self._selected_sections
+                    else Qt.Unchecked
+                )
+            return None
+        if role in (Qt.DisplayRole, Qt.ToolTipRole):
+            entry = self._proxy.data(source_index, ENTRY_ROLE)
+            if entry is None:
+                return None
+            value = entry.field(self._labels.get(key, key))
+            return "" if value is None else str(value)
+        return None
+
+
+COLUMN_ORDER_LONG_PRESS_MS = 500
+
+
+class ColumnOrderHeader(QHeaderView):
+    """Заголовок таблицы: долгий ЛКМ и ПКМ-меню для правки колонок."""
+
+    columnLongPressed = pyqtSignal(int)
+    editPositionRequested = pyqtSignal(int, QPoint)
+
+    def __init__(self, orientation=Qt.Horizontal, parent=None):
+        super().__init__(orientation, parent)
+        self._press_section = -1
+        self._press_pos = QPoint()
+        self._long_press_timer = QTimer(self)
+        self._long_press_timer.setSingleShot(True)
+        self._long_press_timer.setInterval(COLUMN_ORDER_LONG_PRESS_MS)
+        self._long_press_timer.timeout.connect(self._emit_long_press)
+
+    def _emit_long_press(self):
+        if self._press_section >= 0:
+            self.columnLongPressed.emit(self._press_section)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            section = self.logicalIndexAt(event.pos())
+            if section >= 0:
+                self._press_section = section
+                self._press_pos = event.pos()
+                self._long_press_timer.start()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._press_section >= 0:
+            distance = (
+                event.pos() - self._press_pos
+            ).manhattanLength()
+            if distance > QApplication.startDragDistance():
+                self._long_press_timer.stop()
+                self._press_section = -1
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        self._long_press_timer.stop()
+        self._press_section = -1
+        super().mouseReleaseEvent(event)
+
+    def viewportEvent(self, event):
+        if event.type() == QEvent.ContextMenu:
+            section = self.logicalIndexAt(event.pos())
+            if section >= 0:
+                self.editPositionRequested.emit(
+                    section,
+                    event.globalPos(),
+                )
+            event.accept()
+            return True
+        return super().viewportEvent(event)
+
+    def contextMenuEvent(self, event):
+        section = self.logicalIndexAt(event.pos())
+        if section >= 0:
+            self.editPositionRequested.emit(
+                section,
+                event.globalPos(),
+            )
+        event.accept()
 
 def _image_from_region(region) -> QImage | None:
     """Превратить SDK-регион RGBA в самостоятельный QImage."""
@@ -1078,6 +1764,13 @@ class ItemViewerFeature(TaskRunnerMixin):
         self._own_text_paths = {}
         self._disposed = False
 
+        # Набор мультиредактирования принадлежит фиче и привязан к
+        # активному проекту/resolved-документу, а не к виджетам окна.
+        self._edit_set = ItemMultiEditSet()
+        self._multi_edit_dialog = None
+        self._multi_edit_handle = None
+        self._multi_edit_sections = ()
+
         # Пересборки карточки: single-flight обеспечивает TaskService по
         # operation_key; локальных in-flight-токенов и поколений нет.
 
@@ -1111,6 +1804,10 @@ class ItemViewerFeature(TaskRunnerMixin):
             Events.PROJECT_CHANGED,
             self._on_project_changed,
             priority=-100,
+        )
+        self._project_settings_sub = events.subscribe(
+            Events.PROJECT_SETTINGS_CHANGED,
+            self._on_project_settings_changed,
         )
         self._project_saved_sub = events.subscribe(
             Events.PROJECT_SAVED,
@@ -1467,6 +2164,7 @@ class ItemViewerFeature(TaskRunnerMixin):
         self._disposed = True
         self._show_on_done = False
         self._own_text_paths.clear()
+        self._reset_multi_edit_state()
 
         if self._window is not None:
             self.ctx.ui.close_module_window(self.WINDOW_KEY)
@@ -1489,6 +2187,7 @@ class ItemViewerFeature(TaskRunnerMixin):
         self._scope_field_keys = ()
         self._variant_to_base.clear()
         self._variant_to_scope.clear()
+        self._edit_set.clear()
 
         for tab_id in list(self._card_retains):
             card_tab_id = tab_id
@@ -1508,6 +2207,7 @@ class ItemViewerFeature(TaskRunnerMixin):
             getattr(self, "_card_req_sub", None),
             getattr(self, "_tab_req_sub", None),
             getattr(self, "_project_sub", None),
+            getattr(self, "_project_settings_sub", None),
             getattr(self, "_project_saved_sub", None),
             getattr(self, "_tree_sub", None),
         ):
@@ -1641,6 +2341,7 @@ class ItemViewerFeature(TaskRunnerMixin):
         self._images = images or {}
         self._colors = colors or {}
         self._install_catalog_index(catalog)
+        self._edit_set.prune(self._entry_by_section.keys())
         previous_tab = self._tab_id
         self._apply_context(context)
         self._ensure_root_document(context, previous_tab)
@@ -1738,6 +2439,18 @@ class ItemViewerFeature(TaskRunnerMixin):
                     self._tab_id,
                     section,
                 ),
+                on_columns_layout_changed=self._on_columns_layout_changed,
+                get_edit_sections=self._selected_edit_sections,
+                set_edit_sections=self._set_selected_edit_sections,
+                on_selection_mode_enter=self._enter_multi_selection_mode,
+                on_selection_mode_exit=self._exit_multi_selection_mode,
+                on_selection_mode_kinds_changed=(
+                    self._update_multi_selection_kinds
+                ),
+                on_start_multi_edit=self._open_multi_edit_dialog,
+            )
+            self._window.set_columns_layout(
+                self._current_columns_layout()
             )
 
         self._window.set_catalog(catalog, images, rows)
@@ -2118,8 +2831,333 @@ class ItemViewerFeature(TaskRunnerMixin):
     # -------------------------------------------------- редактирование
     def _apply_context(self, context):
         self._root_path = context.get("root_path")
+        previous_tab = self._tab_id
         self._tab_id = str(context.get("tab_id") or "")
         self._title = str(context.get("title") or "")
+        changed = self._edit_set.bind(self._project_id, self._tab_id)
+        if (
+            changed
+            and previous_tab
+            and self._window is not None
+        ):
+            try:
+                self._window.exit_multi_select_mode()
+            except Exception:
+                pass
+
+    # -------------------------------------------------- мультиредактирование
+    def _selected_edit_sections(self):
+        return self._edit_set.sections()
+
+    def _set_selected_edit_sections(self, sections):
+        target = {}
+        for section in tuple(sections or ()):
+            section = str(section or "").strip()
+            if not section:
+                continue
+            lower = section.lower()
+            entry = self._entry_by_section.get(lower)
+            if entry is None:
+                continue
+            kind = str(entry.field("kind") or "").strip()
+            if not self._edit_set.allows_kind(kind):
+                continue
+            target[lower] = entry.section
+        for current in list(self._edit_set.sections()):
+            if current.lower() not in target:
+                self._edit_set.discard(current)
+        for lower in sorted(target):
+            self._edit_set.add(target[lower])
+
+    def _enter_multi_selection_mode(self, locked_kinds):
+        if self._disposed:
+            return False
+        if not self.ctx.ui.is_project_active():
+            self.ctx.ui.show_error(
+                "Создайте проект, чтобы использовать мультиредактирование."
+            )
+            return False
+        if not self._can_edit_tab(self._tab_id):
+            self.ctx.ui.show_error(
+                "Документ предметов ещё не готов для редактирования."
+            )
+            return False
+        self._edit_set.bind(self._project_id, self._tab_id)
+        if locked_kinds is None:
+            self._edit_set.lock_kinds(None)
+        else:
+            merged = set(locked_kinds)
+            for section in self._edit_set.sections():
+                entry = self._entry_by_section.get(section.lower())
+                if entry is not None:
+                    merged.add(str(entry.field("kind") or "").strip())
+            self._edit_set.lock_kinds(merged)
+        return True
+
+    def _update_multi_selection_kinds(self, locked_kinds):
+        # Выбор не очищаем: расширяем допустимый набор видов, чтобы
+        # ранее отмеченные предметы других kind остались в EditSet.
+        if locked_kinds is None:
+            self._edit_set.lock_kinds(None)
+            return
+        current = self._edit_set.locked_kinds
+        if current is None and self._edit_set.kinds_locked:
+            return
+        merged = set(locked_kinds)
+        if current:
+            merged.update(current)
+        self._edit_set.lock_kinds(merged)
+
+    def _exit_multi_selection_mode(self):
+        self._edit_set.unlock_kinds()
+
+    def _reset_multi_edit_state(self):
+        self._edit_set.clear()
+        handle = self._multi_edit_handle
+        self._multi_edit_handle = None
+        if handle is not None:
+            try:
+                handle.cancel()
+            except Exception:
+                pass
+        dialog = self._multi_edit_dialog
+        self._multi_edit_dialog = None
+        if dialog is not None:
+            try:
+                dialog.finished.disconnect(
+                    self._on_multi_edit_dialog_finished
+                )
+            except Exception:
+                pass
+            try:
+                dialog.detach_callbacks()
+            except Exception:
+                pass
+            try:
+                dialog.reject()
+            except Exception:
+                pass
+            try:
+                self.ctx.ui.close_module_window(MULTI_EDIT_WINDOW_KEY)
+            except Exception:
+                pass
+            try:
+                dialog.deleteLater()
+            except Exception:
+                pass
+        window = self._window
+        if window is not None:
+            try:
+                window.exit_multi_select_mode()
+            except Exception:
+                pass
+            try:
+                window.refresh_multi_selection_ui()
+            except Exception:
+                pass
+
+    def _open_multi_edit_dialog(self):
+        if self._multi_edit_dialog is not None:
+            return False
+        if not self._can_edit_tab(self._tab_id):
+            self.ctx.ui.show_error(
+                "Создайте проект, чтобы изменять предметы."
+            )
+            return False
+        entries = [
+            self._entry_by_section[section.lower()]
+            for section in self._edit_set.sections()
+            if section.lower() in self._entry_by_section
+        ]
+        if not entries:
+            self.ctx.ui.show_error(
+                "Выберите предметы для мультиредактирования."
+            )
+            return False
+        dialog = ItemMultiEditDialog(
+            entries=entries,
+            theme_color=self.ctx.ui.theme_color,
+            on_apply=self._apply_current_multi_edit_dialog,
+            on_cancel_apply=self._cancel_multi_edit_dialog,
+            parent=self._window,
+        )
+        dialog.setWindowModality(Qt.WindowModal)
+        dialog.finished.connect(self._on_multi_edit_dialog_finished)
+        self._multi_edit_dialog = dialog
+        opened = self.ctx.ui.open_window(
+            WindowSpec(
+                key=MULTI_EDIT_WINDOW_KEY,
+                title="Мультиредактирование предметов",
+                kind="floating",
+                state_key=MULTI_EDIT_WINDOW_KEY,
+            ),
+            dialog,
+        )
+        if not opened:
+            self._multi_edit_dialog = None
+            try:
+                dialog.deleteLater()
+            except Exception:
+                pass
+            return False
+        return True
+
+    def _on_multi_edit_dialog_finished(self, _result=0):
+        dialog = self._multi_edit_dialog
+        if dialog is None:
+            return
+        self._multi_edit_dialog = None
+        try:
+            dialog.detach_callbacks()
+        except Exception:
+            pass
+        try:
+            self.ctx.ui.close_module_window(MULTI_EDIT_WINDOW_KEY)
+        except Exception:
+            pass
+        try:
+            dialog.deleteLater()
+        except Exception:
+            pass
+
+    def _apply_current_multi_edit_dialog(self, edits):
+        dialog = self._multi_edit_dialog
+        if dialog is None:
+            return False
+        return self._apply_multi_edit_dialog(dialog, edits)
+
+    def _apply_multi_edit_dialog(self, dialog, edits):
+        if self._disposed or self._multi_edit_dialog is not dialog:
+            return False
+        if self._multi_edit_handle is not None:
+            dialog.set_error("Пакетная правка уже выполняется.")
+            return False
+        if not self._can_edit_tab(self._tab_id):
+            dialog.set_error(
+                "Создайте проект, чтобы изменять предметы."
+            )
+            return False
+        edits = tuple(edits or ())
+        if not edits:
+            dialog.set_error("Нет изменений для применения.")
+            return False
+        sections = tuple(
+            sorted(
+                {
+                    str(edit.section)
+                    for edit in edits
+                    if str(getattr(edit, "section", "") or "")
+                },
+                key=str.lower,
+            )
+        )
+        self._multi_edit_sections = sections
+        state = {"done": False}
+
+        def on_progress(done, total, message):
+            if self._multi_edit_dialog is dialog:
+                dialog.set_progress(done, total, message)
+
+        def on_done(ok, error):
+            state["done"] = True
+            self._on_multi_edit_done(dialog, bool(ok), error)
+
+        dialog.set_busy(True, "Применение изменений…")
+        try:
+            handle = self.ctx.documents.apply_resolved_edits_async(
+                self._tab_id,
+                edits,
+                on_done=on_done,
+                on_progress=on_progress,
+            )
+        except Exception as exc:
+            if not state["done"] and self._multi_edit_dialog is dialog:
+                dialog.finish_apply(
+                    False,
+                    "Не удалось запустить пакетную правку: %s" % exc,
+                )
+            return False
+        if handle is None:
+            if not state["done"] and self._multi_edit_dialog is dialog:
+                dialog.finish_apply(
+                    False,
+                    "Не удалось поставить пакетную правку в очередь.",
+                )
+            return False
+        if not state["done"]:
+            self._multi_edit_handle = handle
+            self.ctx.ui.set_status("Мультиредактирование: применение…")
+        return True
+
+    def _cancel_multi_edit_dialog(self):
+        handle = self._multi_edit_handle
+        if handle is None:
+            return
+        try:
+            handle.cancel()
+        except Exception:
+            log.exception("Не удалось отменить пакетную правку")
+
+    def _on_multi_edit_done(self, dialog, ok, error):
+        self._multi_edit_handle = None
+        if self._disposed or self._multi_edit_dialog is not dialog:
+            return
+        if ok:
+            dialog.finish_apply(True)
+            dialog.accept()
+            self.ctx.ui.set_status(
+                "Мультиредактирование: изменения применены",
+                5000,
+            )
+            self.ctx.ui.log(
+                "Предметы: мультиредактирование применено (секций: %d)"
+                % len(self._multi_edit_sections)
+            )
+            self._refresh_sections_after_multi_edit(
+                self._multi_edit_sections
+            )
+            return
+        message = str(error or "Пакетная правка не выполнена")
+        if "отмен" in message.lower():
+            dialog.finish_apply(False, "Операция отменена.")
+            self.ctx.ui.set_status(
+                "Мультиредактирование отменено",
+                4000,
+            )
+            self.ctx.ui.log("Предметы: мультиредактирование отменено")
+            return
+        dialog.finish_apply(False, message)
+        self.ctx.ui.set_status(
+            "Мультиредактирование: изменения не применены",
+            5000,
+        )
+        self.ctx.ui.log(
+            "Предметы: мультиредактирование не выполнено: %s" % message
+        )
+
+    def _refresh_sections_after_multi_edit(self, sections):
+        if self._disposed or not sections or not self._tab_id:
+            return
+        lowered = {
+            str(section or "").strip().lower()
+            for section in sections
+            if str(section or "").strip()
+        }
+        if not lowered:
+            return
+        self._pending_sections.update(lowered)
+        for card_tab_id, record in list(self._cards.items()):
+            root_tab, card_section, _card = record
+            if (
+                root_tab == self._tab_id
+                and str(card_section).lower() in lowered
+            ):
+                self._pending_cards.add(card_tab_id)
+        if self._pending_sections or self._pending_cards:
+            if self._refresh_timer is not None:
+                self._refresh_timer.start()
+            else:
+                self._flush_refresh()
 
     @staticmethod
     def _saved_event_invalidates_catalog(event):
@@ -2175,6 +3213,13 @@ class ItemViewerFeature(TaskRunnerMixin):
             self._pending_full = True
             self.ctx.ui.log(
                 "Предметы: сохранение требует полной пересборки"
+            )
+        elif sections and len(sections) > MAX_SECTION_REFRESH:
+            self._mark_catalog_stale("system.ltx")
+            self.ctx.ui.log(
+                "Предметы: сохранение затронуло %d секций — "
+                "каталог будет пересобран целиком"
+                % len(sections)
             )
         elif sections:
             self._pending_sections.update(sections)
@@ -2266,6 +3311,131 @@ class ItemViewerFeature(TaskRunnerMixin):
             title="Цвета предметов",
         )
 
+    # -------------------------------------------------- положение столбцов
+    def _load_ui_state(self, state_key):
+        try:
+            state_value = self.ctx.ui.load_state(str(state_key))
+        except Exception:
+            return {}
+        return dict(state_value) if isinstance(state_value, dict) else {}
+
+    def _save_ui_state(self, state_key, state):
+        try:
+            return bool(
+                self.ctx.ui.save_state(str(state_key), dict(state))
+            )
+        except Exception:
+            return False
+
+    @staticmethod
+    def _normalize_columns_layout(layout):
+        data = layout if isinstance(layout, dict) else {}
+        order = []
+        seen = set()
+        raw_order = data.get("order")
+        if isinstance(raw_order, (list, tuple)):
+            for raw in raw_order:
+                key = str(raw or "").strip().lower()
+                if not key or key in seen:
+                    continue
+                seen.add(key)
+                order.append(key)
+        pinned = []
+        pinned_seen = set()
+        raw_pinned = data.get("pinned")
+        if isinstance(raw_pinned, (list, tuple)):
+            for raw in raw_pinned:
+                key = str(raw or "").strip().lower()
+                if not key or key not in seen or key in pinned_seen:
+                    continue
+                pinned_seen.add(key)
+                pinned.append(key)
+        normalized = {"order": order, "pinned": pinned}
+        if "auto_empty" in data:
+            normalized["auto_empty"] = bool(data.get("auto_empty"))
+        return normalized
+
+    @staticmethod
+    def _project_columns_state_key(project_id):
+        return "%s%s" % (
+            PROJECT_COLUMNS_LAYOUT_STATE_PREFIX,
+            str(project_id or ""),
+        )
+
+    def _global_columns_layout(self):
+        return self._normalize_columns_layout(
+            self._load_ui_state(GLOBAL_COLUMNS_LAYOUT_STATE_KEY)
+        )
+
+    def _project_columns_setting(self):
+        try:
+            setting_value = self.ctx.projects.project_setting(
+                ITEM_BROWSER_COLUMNS_SETTING_KEY
+            )
+        except Exception:
+            setting_value = "current"
+        setting_value = str(setting_value or "current").strip().lower()
+        if setting_value not in ("current", "default"):
+            return "current"
+        return setting_value
+
+    def _current_columns_layout(self):
+        project_id = str(self._project_id or "")
+        if not project_id:
+            return self._global_columns_layout()
+        state_key = self._project_columns_state_key(project_id)
+        raw = self._load_ui_state(state_key)
+        if "order" in raw or "pinned" in raw:
+            return self._normalize_columns_layout(raw)
+        if self._project_columns_setting() == "default":
+            layout = {"order": [], "pinned": []}
+        else:
+            layout = self._global_columns_layout()
+        self._save_ui_state(state_key, layout)
+        return layout
+
+    def _on_columns_layout_changed(self, layout):
+        normalized = self._normalize_columns_layout(layout)
+        self._save_ui_state(
+            GLOBAL_COLUMNS_LAYOUT_STATE_KEY,
+            normalized,
+        )
+        if self._project_id:
+            self._save_ui_state(
+                self._project_columns_state_key(self._project_id),
+                normalized,
+            )
+
+    def _on_project_settings_changed(self, payload):
+        if not isinstance(payload, dict):
+            return
+        if ITEM_BROWSER_COLUMNS_SETTING_KEY not in payload:
+            return
+
+        def apply_setting_layout():
+            if self._disposed or not self._project_id:
+                return
+            if self._project_columns_setting() == "default":
+                layout = {"order": [], "pinned": []}
+            else:
+                layout = self._global_columns_layout()
+            self._save_ui_state(
+                self._project_columns_state_key(self._project_id),
+                layout,
+            )
+            if self._window is not None:
+                try:
+                    self._window.set_columns_layout(layout)
+                except Exception:
+                    log.exception(
+                        "Не удалось применить положение столбцов"
+                    )
+
+        if QApplication.instance() is not None:
+            QTimer.singleShot(0, apply_setting_layout)
+        else:
+            apply_setting_layout()
+
     def _on_project_changed(self, project):
         """Перерезолвить корневой документ каталога для нового проекта.
 
@@ -2279,6 +3449,15 @@ class ItemViewerFeature(TaskRunnerMixin):
         self._project_id = str(
             getattr(project, "project_id", "") or ""
         )
+        self._reset_multi_edit_state()
+        columns_layout = self._current_columns_layout()
+        if self._window is not None:
+            try:
+                self._window.set_columns_layout(columns_layout)
+            except Exception:
+                log.exception(
+                    "Не удалось применить положение столбцов проекта"
+                )
         self._mark_catalog_stale("смена проекта")
         # Удержания относились к освобождённым документам.
         self._retained.clear()
@@ -2608,6 +3787,105 @@ class ItemViewerFeature(TaskRunnerMixin):
         )
         return launched is not False
 
+    def _request_sections_refresh(self, tab_id, sections):
+        """Обновить несколько секций каталога без дубля тяжёлого IPC."""
+        tab_id = str(tab_id or "")
+        sections = tuple(
+            sorted(
+                {
+                    str(section or "").strip()
+                    for section in (sections or ())
+                    if str(section or "").strip()
+                },
+                key=str.lower,
+            )
+        )
+        if not tab_id or not sections or self._disposed:
+            return
+        if len(sections) == 1:
+            self._request_entry_refresh(tab_id, sections[0])
+            return
+        snapshot = self.ctx.documents.resolved_draft(tab_id)
+        if snapshot is None or snapshot.text is None:
+            for section in sections:
+                self._request_entry_refresh(tab_id, section)
+            return
+        text = snapshot.text
+        overlay = self._project_overlay()
+        project_id = self._project_id
+        forest = self.session.forest if self.session else None
+
+        def finish(blocks, error):
+            if self._disposed or project_id != self._project_id:
+                return
+            if error is not None:
+                self.ctx.ui.log(
+                    "Предметы: не удалось обновить секции: %s" % error
+                )
+                for section in sections:
+                    self._request_entry_refresh(tab_id, section)
+                return
+            blocks = tuple(blocks or ())
+
+            def work(_log):
+                entries = []
+                for section, block_text, offset in blocks:
+                    entry = self.ctx.items.build_item_entry_from_block(
+                        forest,
+                        block_text,
+                        section,
+                        offset,
+                        overlay=overlay,
+                    )
+                    entries.append((section, entry))
+                return tuple(entries)
+
+            def apply_done(entries, build_error):
+                if self._disposed or project_id != self._project_id:
+                    return
+                if build_error is not None:
+                    self.ctx.ui.log(
+                        "Предметы: не удалось пересобрать секции: %s"
+                        % build_error
+                    )
+                    return
+                found = {
+                    str(section).lower()
+                    for section, _entry in (entries or ())
+                }
+                for section, entry in entries or ():
+                    self._apply_entry_refresh(tab_id, section, entry)
+                for section in sections:
+                    if section.lower() not in found:
+                        self._apply_entry_refresh(tab_id, section, None)
+
+            self._run_task(
+                work,
+                apply_done,
+                operation_key="items.entries:%s:%s"
+                % (tab_id, ",".join(sections)),
+                title="Обновление предметов: %d секций" % len(sections),
+                on_error=lambda exc: self.ctx.ui.log(
+                    "Предметы: фоновая пересборка секций недоступна: %s"
+                    % exc
+                ),
+            )
+
+        launched = self._run_process(
+            extract_sections_job,
+            (text, sections),
+            on_done=finish,
+            operation_key="items.sections:%s:%s"
+            % (tab_id, ",".join(sections)),
+            title="Секции предметов: %d" % len(sections),
+            on_error=lambda exc: self.ctx.ui.log(
+                "Предметы: процессный поиск секций недоступен: %s" % exc
+            ),
+        )
+        if launched is False:
+            for section in sections:
+                self._request_entry_refresh(tab_id, section)
+
     def _apply_entry_refresh(self, tab_id, section, entry):
         if self._disposed:
             return
@@ -2684,6 +3962,8 @@ class ItemViewerFeature(TaskRunnerMixin):
             if full:
                 self._pending_full = True
                 self._mark_catalog_stale("system.ltx")
+            elif sections and len(sections) > MAX_SECTION_REFRESH:
+                self._mark_catalog_stale("system.ltx")
             elif sections:
                 # Правка одной секции обновляется точечно через
                 # _request_entry_refresh/_apply_entry_refresh; полный
@@ -2737,11 +4017,14 @@ class ItemViewerFeature(TaskRunnerMixin):
             and self._tab_id
         ):
             if not full:
-                for section in sections:
-                    requested.add((self._tab_id, section.lower()))
-                    self._request_entry_refresh(
+                if sections:
+                    for section in sections:
+                        requested.add(
+                            (self._tab_id, section.lower())
+                        )
+                    self._request_sections_refresh(
                         self._tab_id,
-                        section,
+                        tuple(sorted(sections)),
                     )
 
         for card_tab_id in cards:
@@ -5663,6 +6946,13 @@ class ItemViewerWindow(QDialog):
         on_open_scopes=None,
         has_ammo=None,
         on_open_ammo=None,
+        on_columns_layout_changed=None,
+        get_edit_sections=None,
+        set_edit_sections=None,
+        on_selection_mode_enter=None,
+        on_selection_mode_exit=None,
+        on_selection_mode_kinds_changed=None,
+        on_start_multi_edit=None,
         parent=None,
     ):
         super().__init__(parent)
@@ -5698,6 +6988,15 @@ class ItemViewerWindow(QDialog):
         self._on_open_scopes = on_open_scopes
         self._has_ammo = has_ammo
         self._on_open_ammo = on_open_ammo
+        self._on_columns_layout_changed = on_columns_layout_changed
+        self._get_edit_sections = get_edit_sections
+        self._set_edit_sections_cb = set_edit_sections
+        self._on_selection_mode_enter = on_selection_mode_enter
+        self._on_selection_mode_exit = on_selection_mode_exit
+        self._on_selection_mode_kinds_changed = (
+            on_selection_mode_kinds_changed
+        )
+        self._on_start_multi_edit = on_start_multi_edit
 
         self._catalog = None
         self._variant_to_base = {}
@@ -5706,10 +7005,22 @@ class ItemViewerWindow(QDialog):
         self._populating_fields = False
         self._current_entry = None
         self._refresh_pending = False
+        self._first_show_handled = False
+        self._view_mode = "icons"
+        self._column_order_mode = False
+        self._column_order_panels = {}
+        self.column_order_panels = self._column_order_panels
+        self._multi_select_mode = False
+        self._multi_sync_guard = False
+        self._multi_locked_kinds = None
+        self._multi_previous_selection_mode = (
+            QAbstractItemView.SingleSelection
+        )
+        self._local_edit_sections = set()
 
         self._filter_timer = QTimer(self)
         self._filter_timer.setSingleShot(True)
-        self._filter_timer.setInterval(DEFAULT_SEARCH_DELAY_MS)
+        self._filter_timer.setInterval(ITEM_FILTER_DELAY_MS)
         self._filter_timer.timeout.connect(self._apply_filter_now)
 
         self._placeholder = _placeholder_pixmap(
@@ -5717,9 +7028,49 @@ class ItemViewerWindow(QDialog):
         )
 
         self.setWindowTitle("Просмотр игровых предметов")
+        _configure_floating_window(self)
         self.resize(1180, 760)
+        self.setWindowState(self.windowState() | Qt.WindowMaximized)
 
         layout = QVBoxLayout(self)
+
+        # -------------------------------------------------- переключатель вида
+        view_bar = QHBoxLayout()
+        view_bar.setContentsMargins(0, 0, 0, 0)
+        view_bar.setSpacing(4)
+        self.view_mode_group = QButtonGroup(self)
+        self.view_mode_group.setExclusive(True)
+        self.icons_view_btn = QToolButton()
+        self.icons_view_btn.setText("Обычные значки")
+        self.icons_view_btn.setToolTip("Обычные значки")
+        self.icons_view_btn.setAutoRaise(True)
+        self.icons_view_btn.setCheckable(True)
+        self.icons_view_btn.setChecked(True)
+        self.icons_view_btn.setToolButtonStyle(Qt.ToolButtonIconOnly)
+        self.icons_view_btn.setIconSize(QSize(20, 20))
+        self.icons_view_btn.setIcon(
+            _view_mode_icon("icons", self._palette("text"))
+        )
+        self.icons_view_btn.clicked.connect(self._show_icons_view)
+        self.view_mode_group.addButton(self.icons_view_btn)
+        view_bar.addStretch(1)
+        view_bar.addWidget(self.icons_view_btn)
+
+        self.table_view_btn = QToolButton()
+        self.table_view_btn.setText("Таблица")
+        self.table_view_btn.setToolTip("Таблица")
+        self.table_view_btn.setAutoRaise(True)
+        self.table_view_btn.setCheckable(True)
+        self.table_view_btn.setToolButtonStyle(Qt.ToolButtonIconOnly)
+        self.table_view_btn.setIconSize(QSize(20, 20))
+        self.table_view_btn.setIcon(
+            _view_mode_icon("table", self._palette("text"))
+        )
+        self.table_view_btn.clicked.connect(self._show_table_view)
+        self.view_mode_group.addButton(self.table_view_btn)
+        view_bar.addWidget(self.table_view_btn)
+        self.view_bar = view_bar
+        layout.addLayout(view_bar)
 
         # -------------------------------------------------- шапка
         self.info_label = QLabel("Загрузка каталога…")
@@ -5738,8 +7089,36 @@ class ItemViewerWindow(QDialog):
         filter_row.addWidget(self.filter_edit, 1)
         layout.addLayout(filter_row)
 
+        self.multi_selection_bar = QWidget()
+        multi_bar_layout = QHBoxLayout(self.multi_selection_bar)
+        multi_bar_layout.setContentsMargins(0, 0, 0, 0)
+        multi_bar_layout.setSpacing(4)
+        self.selection_label = QLabel("")
+        self.selection_label.setWordWrap(True)
+        self.selection_label.setProperty("role", "muted")
+        multi_bar_layout.addWidget(self.selection_label, 1)
+        self.select_visible_btn = QPushButton("Выбрать видимые")
+        self.select_visible_btn.clicked.connect(
+            self._select_visible_rows
+        )
+        multi_bar_layout.addWidget(self.select_visible_btn)
+        self.clear_selection_btn = QPushButton("Очистить")
+        self.clear_selection_btn.clicked.connect(self._clear_selected_rows)
+        multi_bar_layout.addWidget(self.clear_selection_btn)
+        self.start_multi_edit_btn = QPushButton(
+            "Начать мультиредактирование (0)"
+        )
+        self.start_multi_edit_btn.setEnabled(False)
+        self.start_multi_edit_btn.clicked.connect(self._start_multi_edit)
+        multi_bar_layout.addWidget(self.start_multi_edit_btn)
+        self.multi_selection_bar.setVisible(False)
+        layout.addWidget(self.multi_selection_bar)
+
         # -------------------------------------------------- основная область
-        splitter = QSplitter(Qt.Horizontal)
+        main_splitter = QSplitter(Qt.Horizontal)
+        self.view_stack = QStackedWidget()
+        gallery_splitter = QSplitter(Qt.Horizontal)
+        self.gallery_splitter = gallery_splitter
 
         # Модель + прокси: фильтрация меняет только прокси и не вызывает
         # setHidden() для тысяч элементов (именно это давало мерцание).
@@ -5748,6 +7127,10 @@ class ItemViewerWindow(QDialog):
         self.model.set_icon_provider(self._gallery_icon)
         self.proxy = ItemFilterProxy(self)
         self.proxy.setSourceModel(self.model)
+        self.table_model = ItemTableModel(self.proxy, self)
+        self.table_model.checkToggled.connect(
+            self._on_table_check_toggled
+        )
 
         # Колонка группировки по kind. Это обычный список с
         # ExtendedSelection: выбранные строки просто подсвечиваются
@@ -5774,18 +7157,21 @@ class ItemViewerWindow(QDialog):
         )
         kind_layout.addWidget(self.kind_list, 1)
 
-        select_all_btn = QPushButton("Выбрать все")
-        select_all_btn.clicked.connect(self.kind_list.selectAll)
-        kind_layout.addWidget(select_all_btn)
+        self.kind_select_all_btn = QPushButton("Выбрать все")
+        self.kind_select_all_btn.clicked.connect(self.kind_list.selectAll)
+        kind_layout.addWidget(self.kind_select_all_btn)
 
-        clear_all_btn = QPushButton("Снять все")
-        clear_all_btn.clicked.connect(self.kind_list.clearSelection)
-        kind_layout.addWidget(clear_all_btn)
+        self.kind_clear_all_btn = QPushButton("Снять все")
+        self.kind_clear_all_btn.clicked.connect(
+            self.kind_list.clearSelection
+        )
+        kind_layout.addWidget(self.kind_clear_all_btn)
 
-        splitter.addWidget(self.kind_panel)
+        main_splitter.addWidget(self.kind_panel)
 
         self.list_view = ItemGalleryView()
         self.list_view.setModel(self.proxy)
+        self.list_view.setModelColumn(0)
         self.list_view.setDragEnabled(True)
         self.list_view.setDragDropMode(QAbstractItemView.DragOnly)
         self.list_view.setViewMode(QListView.IconMode)
@@ -5808,7 +7194,7 @@ class ItemViewerWindow(QDialog):
         self.list_view.customContextMenuRequested.connect(
             self._on_item_context_menu
         )
-        splitter.addWidget(self.list_view)
+        gallery_splitter.addWidget(self.list_view)
 
         self.card = ItemCardView(
             get_entry=self._live_entry,
@@ -5840,13 +7226,75 @@ class ItemViewerWindow(QDialog):
             has_ammo=self._has_ammo,
             on_open_ammo=self._on_open_ammo,
         )
-        splitter.addWidget(self.card)
+        gallery_splitter.addWidget(self.card)
+        gallery_splitter.setStretchFactor(0, 1)
+        gallery_splitter.setStretchFactor(1, 1)
+        gallery_splitter.setSizes([420, 760])
+        self.view_stack.addWidget(gallery_splitter)
 
-        splitter.setStretchFactor(0, 0)
-        splitter.setStretchFactor(1, 0)
-        splitter.setStretchFactor(2, 1)
-        splitter.setSizes([180, 300, 700])
-        layout.addWidget(splitter, 1)
+        self.table_view = QTableView()
+        self.table_view.setSelectionBehavior(
+            QAbstractItemView.SelectRows
+        )
+        self.table_view.setSelectionMode(
+            QAbstractItemView.SingleSelection
+        )
+        self.table_view.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table_view.setAlternatingRowColors(True)
+        self.table_view.setWordWrap(False)
+        self.table_view.verticalHeader().setVisible(False)
+        self.table_header = ColumnOrderHeader(
+            Qt.Horizontal,
+            self.table_view,
+        )
+        self.table_view.setHorizontalHeader(self.table_header)
+        table_header = self.table_header
+        table_header.setStretchLastSection(False)
+        table_header.setSectionResizeMode(QHeaderView.Interactive)
+        table_header.setDefaultSectionSize(140)
+        table_header.columnLongPressed.connect(
+            self._on_header_column_long_pressed
+        )
+        table_header.editPositionRequested.connect(
+            self._on_header_edit_position_requested
+        )
+        table_header.sectionClicked.connect(
+            self._on_header_section_clicked
+        )
+        table_header.sectionResized.connect(
+            self._on_column_order_geometry_changed
+        )
+        table_header.geometriesChanged.connect(
+            self._on_column_order_geometry_changed
+        )
+        self.table_view.horizontalScrollBar().valueChanged.connect(
+            self._on_column_order_geometry_changed
+        )
+        self.table_view.horizontalScrollBar().rangeChanged.connect(
+            self._on_column_order_geometry_changed
+        )
+        self.table_model.modelReset.connect(
+            self._on_table_model_changed
+        )
+        self.table_model.layoutChanged.connect(
+            self._on_table_model_changed
+        )
+
+        self.table_page = QWidget()
+        table_page_layout = QVBoxLayout(self.table_page)
+        table_page_layout.setContentsMargins(0, 0, 0, 0)
+        table_page_layout.setSpacing(0)
+        self.column_order_strip = QWidget()
+        self.column_order_strip.setVisible(False)
+        table_page_layout.addWidget(self.column_order_strip)
+        table_page_layout.addWidget(self.table_view, 1)
+        self.view_stack.addWidget(self.table_page)
+
+        main_splitter.addWidget(self.view_stack)
+        main_splitter.setStretchFactor(0, 0)
+        main_splitter.setStretchFactor(1, 1)
+        main_splitter.setSizes([180, 1000])
+        layout.addWidget(main_splitter, 1)
 
         # -------------------------------------------------- кнопки
         buttons = QHBoxLayout()
@@ -5861,13 +7309,23 @@ class ItemViewerWindow(QDialog):
         self.refresh_btn.clicked.connect(self._refresh)
         buttons.addWidget(self.refresh_btn)
 
+        self.multi_edit_btn = QPushButton("Мультиредактирование")
+        self.multi_edit_btn.setToolTip(
+            "Выбор предметов для массового редактирования полей"
+        )
+        self.multi_edit_btn.clicked.connect(
+            self._toggle_multi_select_mode
+        )
+        buttons.addWidget(self.multi_edit_btn)
+
         buttons.addStretch(1)
 
-        close_btn = QPushButton("Закрыть")
-        close_btn.clicked.connect(self.close)
-        buttons.addWidget(close_btn)
+        self.close_btn = QPushButton("Закрыть")
+        self.close_btn.clicked.connect(self._on_close_button_clicked)
+        buttons.addWidget(self.close_btn)
 
         layout.addLayout(buttons)
+        self._style_column_order_widgets()
 
         QShortcut(
             QKeySequence("Ctrl+S"),
@@ -5929,7 +7387,13 @@ class ItemViewerWindow(QDialog):
             item = QListWidgetItem(kind or "(без kind)")
             item.setData(Qt.UserRole, kind)
             self.kind_list.addItem(item)
-        self.kind_list.selectAll()
+        if self._multi_select_mode and self._multi_locked_kinds is not None:
+            for index in range(self.kind_list.count()):
+                item = self.kind_list.item(index)
+                kind = str(item.data(Qt.UserRole) or "")
+                item.setSelected(kind in self._multi_locked_kinds)
+        else:
+            self.kind_list.selectAll()
         self.kind_list.blockSignals(False)
 
         self.proxy.set_filters(
@@ -5942,6 +7406,7 @@ class ItemViewerWindow(QDialog):
         self._current_entry = None
         self.card.set_section(None, None)
         self._select_first_visible()
+        self.refresh_multi_selection_ui()
 
     def _first_entry(self):
         if self.proxy.rowCount() <= 0:
@@ -6102,15 +7567,670 @@ class ItemViewerWindow(QDialog):
             self._current_entry = None
             self.card.set_section(None, None)
 
+    # -------------------------------------------------- вид: значки/таблица
+    def _show_icons_view(self, *_args):
+        self._set_view_mode("icons")
+
+    def _show_table_view(self, *_args):
+        self._set_view_mode("table")
+
+    def _set_view_mode(self, mode):
+        mode = "table" if str(mode) == "table" else "icons"
+        if mode != "table":
+            self._exit_column_order_mode()
+        self._view_mode = mode
+        if mode == "table":
+            if self.table_view.model() is None:
+                self.table_view.setModel(self.table_model)
+                self.table_view.setColumnWidth(0, 230)
+                selection = self.table_view.selectionModel()
+                if selection is not None:
+                    selection.currentChanged.connect(
+                        self._on_table_current_changed
+                    )
+                    selection.selectionChanged.connect(
+                        self._on_table_selection_changed
+                    )
+            self.view_stack.setCurrentWidget(self.table_page)
+            self.table_view_btn.setChecked(True)
+        else:
+            self.view_stack.setCurrentWidget(self.gallery_splitter)
+            self.icons_view_btn.setChecked(True)
+
+    def _on_table_current_changed(self, current, _previous):
+        if self._updating or current is None or not current.isValid():
+            return
+        gallery_index = self.proxy.index(current.row(), 0)
+        entry = self._entry_from_index(gallery_index)
+        if entry is None:
+            return
+        self._current_entry = entry
+        self.card.set_section(entry.section, entry)
+        was_updating = self._updating
+        self._updating = True
+        try:
+            self.list_view.setCurrentIndex(gallery_index)
+        finally:
+            self._updating = was_updating
+
+    # -------------------------------------------------- мультиредактирование
+    def _selected_entry_sections(self):
+        callback = self._get_edit_sections
+        if not callable(callback):
+            return tuple(
+                sorted(self._local_edit_sections, key=str.lower)
+            )
+        try:
+            return tuple(callback() or ())
+        except Exception:
+            log.exception("Не удалось получить набор редактирования")
+            return ()
+
+    def _notify_edit_sections(self, sections):
+        callback = self._set_edit_sections_cb
+        if not callable(callback):
+            self._local_edit_sections = {
+                str(section)
+                for section in (sections or ())
+                if str(section or "").strip()
+            }
+            return
+        try:
+            callback(tuple(sections or ()))
+        except Exception:
+            log.exception("Не удалось изменить набор редактирования")
+
+    def _style_accent_button(
+        self,
+        button,
+        active,
+        color_name="accent_amber",
+    ):
+        if not active:
+            button.setStyleSheet("")
+            return
+        palette = self.palette()
+        accent = self._palette(color_name) or palette.color(
+            QPalette.Highlight
+        ).name()
+        muted = self._palette("text_muted") or palette.color(
+            QPalette.Mid
+        ).name()
+        border = self._palette("border") or palette.color(
+            QPalette.Mid
+        ).name()
+        button.setStyleSheet(
+            "QPushButton {"
+            " color: %s;"
+            " border: 1px solid %s;"
+            " font-weight: 600;"
+            " padding: 4px 10px;"
+            "}"
+            "QPushButton:hover { border-color: %s; }"
+            "QPushButton:disabled { color: %s; border-color: %s; }"
+            % (accent, accent, accent, muted, border)
+        )
+
+    def refresh_multi_selection_ui(self, update_selection=True):
+        sections = self._selected_entry_sections()
+        self.table_model.set_selected_sections(sections)
+        if self._multi_select_mode and update_selection:
+            self._sync_table_selection_to_edit_set(sections)
+        count = len({str(item).lower() for item in sections})
+        if self._multi_select_mode:
+            self.selection_label.setText(
+                "Выбрано предметов: %d. Клик по строке или чекбоксу "
+                "добавляет/убирает предмет; остальные остаются "
+                "выбранными; выбор сохраняется при смене вида и "
+                "фильтра." % count
+            )
+        else:
+            self.selection_label.setText("")
+        self.start_multi_edit_btn.setText(
+            "Начать мультиредактирование (%d)" % count
+        )
+        self.start_multi_edit_btn.setEnabled(
+            bool(self._multi_select_mode) and count > 0
+        )
+        self._style_accent_button(
+            self.start_multi_edit_btn,
+            bool(self._multi_select_mode) and count > 0,
+            "accent_amber",
+        )
+
+    def _sync_table_selection_to_edit_set(self, sections):
+        if self.table_view.model() is None:
+            return
+        selection = self.table_view.selectionModel()
+        if selection is None:
+            return
+        wanted = {
+            str(section or "").lower() for section in (sections or ())
+        }
+        self._multi_sync_guard = True
+        try:
+            selection.clearSelection()
+            flags = (
+                QItemSelectionModel.Select
+                | QItemSelectionModel.Rows
+            )
+            for row in range(self.proxy.rowCount()):
+                proxy_index = self.proxy.index(row, 0)
+                entry = self._entry_from_index(proxy_index)
+                if entry is None:
+                    continue
+                if str(entry.section or "").lower() not in wanted:
+                    continue
+                table_index = self.table_model.index(row, 0)
+                selection.select(table_index, flags)
+        finally:
+            self._multi_sync_guard = False
+
+    def _on_table_selection_changed(self, *_args):
+        if (
+            self._updating
+            or self._multi_sync_guard
+            or not self._multi_select_mode
+        ):
+            return
+        selection = self.table_view.selectionModel()
+        if selection is None:
+            return
+        current = {
+            str(section).lower(): str(section)
+            for section in self._selected_entry_sections()
+        }
+        for row in range(self.proxy.rowCount()):
+            proxy_index = self.proxy.index(row, 0)
+            entry = self._entry_from_index(proxy_index)
+            if entry is None:
+                continue
+            lower = str(entry.section or "").lower()
+            if selection.isRowSelected(row, QModelIndex()):
+                current[lower] = entry.section
+            else:
+                current.pop(lower, None)
+        self._notify_edit_sections(tuple(current.values()))
+        self.refresh_multi_selection_ui(update_selection=False)
+
+    def _on_table_check_toggled(self, section, checked):
+        if self._multi_sync_guard or not self._multi_select_mode:
+            return
+        current = {
+            str(item).lower(): str(item)
+            for item in self._selected_entry_sections()
+        }
+        lower = str(section or "").lower()
+        if checked:
+            entry = self.entry_for_section(section)
+            current[lower] = (
+                entry.section if entry is not None else str(section)
+            )
+        else:
+            current.pop(lower, None)
+        self._notify_edit_sections(tuple(current.values()))
+        self.refresh_multi_selection_ui(update_selection=True)
+
+    def _select_visible_rows(self):
+        if not self._multi_select_mode:
+            return
+        current = {
+            str(item).lower(): str(item)
+            for item in self._selected_entry_sections()
+        }
+        for row in range(self.proxy.rowCount()):
+            entry = self._entry_from_index(self.proxy.index(row, 0))
+            if entry is not None:
+                current[str(entry.section).lower()] = entry.section
+        self._notify_edit_sections(tuple(current.values()))
+        self.refresh_multi_selection_ui(update_selection=True)
+
+    def _clear_selected_rows(self):
+        if not self._multi_select_mode:
+            return
+        self._notify_edit_sections(())
+        self.refresh_multi_selection_ui(update_selection=True)
+
+    def _toggle_multi_select_mode(self):
+        if self._multi_select_mode:
+            self.exit_multi_select_mode()
+        else:
+            self.enter_multi_select_mode()
+
+    def enter_multi_select_mode(self):
+        if self._multi_select_mode:
+            return True
+        kinds = self._selected_kinds()
+        enter = self._on_selection_mode_enter
+        if callable(enter):
+            try:
+                if not enter(kinds):
+                    return False
+            except Exception:
+                log.exception("Не удалось включить режим мультиредактирования")
+                return False
+        self._multi_locked_kinds = (
+            None if kinds is None else set(kinds)
+        )
+        self._multi_previous_selection_mode = (
+            self.table_view.selectionMode()
+        )
+        self._multi_select_mode = True
+        self._set_view_mode("table")
+        self.table_view.setSelectionMode(
+            QAbstractItemView.MultiSelection
+        )
+        self.table_model.set_multi_select_mode(True)
+        self.multi_selection_bar.setVisible(True)
+        self.multi_edit_btn.setText("Завершить выбор")
+        self.multi_edit_btn.setStyleSheet(self._red_button_style())
+        self.refresh_multi_selection_ui(update_selection=True)
+        return True
+
+    def exit_multi_select_mode(self):
+        if not self._multi_select_mode:
+            return
+        self._multi_select_mode = False
+        self.table_view.setSelectionMode(
+            self._multi_previous_selection_mode
+        )
+        self.table_model.set_multi_select_mode(False)
+        self.multi_selection_bar.setVisible(False)
+        self.multi_edit_btn.setText("Мультиредактирование")
+        self.multi_edit_btn.setStyleSheet("")
+        self.refresh_multi_selection_ui(update_selection=False)
+        leave = self._on_selection_mode_exit
+        if callable(leave):
+            try:
+                leave()
+            except Exception:
+                log.exception("Не удалось выйти из режима мультиредактирования")
+        self.selection_label.setText("")
+
+    def _start_multi_edit(self):
+        if not self._multi_select_mode:
+            return
+        if not self._selected_entry_sections():
+            return
+        callback = self._on_start_multi_edit
+        if callable(callback):
+            try:
+                callback()
+            except Exception:
+                log.exception("Не удалось открыть окно мультиредактирования")
+
+    # -------------------------------------------------- порядок столбцов
+    def _column_order_button(self, text, tooltip):
+        button = QToolButton()
+        button.setText(text)
+        button.setToolTip(tooltip)
+        button.setFixedSize(26, 22)
+        return button
+
+    def _red_button_style(self):
+        palette = self.palette()
+        red = self._palette("accent_red") or palette.color(
+            QPalette.Highlight
+        ).name()
+        text_bright = self._palette("text_bright") or palette.color(
+            QPalette.WindowText
+        ).name()
+        return (
+            "QPushButton {"
+            " background-color: %s; border: 1px solid %s;"
+            " color: %s; font-weight: 600; padding: 4px 12px;"
+            "}"
+            "QPushButton:hover {"
+            " background-color: %s; border-color: %s;"
+            "}"
+            "QPushButton:pressed {"
+            " background-color: %s; border-color: %s;"
+            "}"
+            % (red, red, text_bright, red, red, red, red)
+        )
+
+    def _apply_close_button_mode(self, column_mode):
+        if column_mode:
+            self.close_btn.setText(
+                "Завершить редактирование положения столбцов"
+            )
+            self.close_btn.setToolTip(
+                "Завершить редактирование положения столбцов"
+            )
+            self.close_btn.setStyleSheet(self._red_button_style())
+        else:
+            self.close_btn.setText("Закрыть")
+            self.close_btn.setToolTip("")
+            self.close_btn.setStyleSheet("")
+
+    def _style_column_order_widgets(self):
+        palette = self.palette()
+        panel_bg = self._palette("bg_panel") or palette.color(
+            QPalette.Window
+        ).name()
+        border = self._palette("border") or palette.color(
+            QPalette.Mid
+        ).name()
+        self.column_order_strip.setStyleSheet(
+            "QFrame#columnOrderPanel {"
+            " background-color: %s; border: 1px solid %s;"
+            "}" % (panel_bg, border)
+        )
+        self._apply_close_button_mode(self._column_order_mode)
+
+    def _on_close_button_clicked(self, _checked=False):
+        if self._column_order_mode:
+            self._exit_column_order_mode()
+            return
+        self.close()
+
+    def _on_header_column_long_pressed(self, section):
+        self._enter_column_order_mode(section)
+
+    def _on_header_edit_position_requested(self, section, global_pos):
+        menu = QMenu(self)
+        action = menu.addAction("Редактировать положение столбцов")
+        chosen = menu.exec_(global_pos)
+        if chosen is action:
+            self._enter_column_order_mode(section)
+
+    def _on_header_section_clicked(self, section):
+        if self._column_order_mode:
+            self._update_column_order_controls()
+
+    def _on_column_order_geometry_changed(self, *_args):
+        if self._column_order_mode:
+            self._update_column_order_controls()
+            self._schedule_column_order_update()
+
+    def _on_table_model_changed(self, *_args):
+        if self._column_order_mode:
+            self._update_column_order_controls()
+            self._schedule_column_order_update()
+
+    def _schedule_column_order_update(self):
+        if not self._column_order_mode:
+            return
+        QTimer.singleShot(0, self._deferred_column_order_update)
+
+    def _deferred_column_order_update(self):
+        try:
+            if self._column_order_mode:
+                self._update_column_order_controls()
+        except RuntimeError:
+            pass
+
+    def _enter_column_order_mode(self, section=0):
+        count = self.table_model.columnCount()
+        if section is not None:
+            try:
+                section_index = int(section)
+            except (TypeError, ValueError):
+                return False
+            if section_index < 0 or section_index >= count:
+                return False
+        self._column_order_mode = True
+        self._apply_close_button_mode(True)
+        self._update_column_order_controls()
+        return True
+
+    def _clear_column_order_panels(self):
+        for controls in list(self._column_order_panels.values()):
+            panel = controls.get("panel")
+            if panel is None:
+                continue
+            panel.setParent(None)
+            panel.deleteLater()
+        self._column_order_panels.clear()
+
+    def _exit_column_order_mode(self):
+        if not self._column_order_mode:
+            return
+        self._column_order_mode = False
+        self._clear_column_order_panels()
+        self.column_order_strip.setVisible(False)
+        self._apply_close_button_mode(False)
+
+    def _create_column_order_panel(self, key):
+        panel = QFrame(self.column_order_strip)
+        panel.setObjectName("columnOrderPanel")
+        panel.setFrameShape(QFrame.StyledPanel)
+        layout = QGridLayout(panel)
+        layout.setContentsMargins(4, 2, 4, 2)
+        layout.setHorizontalSpacing(2)
+        layout.setVerticalSpacing(1)
+        left_edge = self._column_order_button(
+            "<<",
+            "Сместить столбец влево в начало",
+        )
+        right_edge = self._column_order_button(
+            ">>",
+            "Сместить столбец вправо в конец",
+        )
+        left = self._column_order_button(
+            "<",
+            "Сместить столбец влево на один",
+        )
+        right = self._column_order_button(
+            ">",
+            "Сместить столбец вправо на один",
+        )
+        pin = QToolButton()
+        pin.setCheckable(True)
+        pin.setFixedSize(26, 22)
+        pin.setIcon(_pin_icon(self._palette("text")))
+        pin.setIconSize(QSize(16, 16))
+        pin.setToolTip("Закрепить столбец")
+        layout.addWidget(left_edge, 0, 0, Qt.AlignLeft)
+        layout.addWidget(right_edge, 0, 2, Qt.AlignRight)
+        layout.addWidget(left, 1, 0, Qt.AlignLeft)
+        layout.addWidget(pin, 1, 1, Qt.AlignCenter)
+        layout.addWidget(right, 1, 2, Qt.AlignRight)
+        underline = QFrame()
+        underline.setFrameShape(QFrame.HLine)
+        layout.addWidget(underline, 2, 0, 1, 3)
+        left_edge.clicked.connect(
+            lambda _checked=False, column_key=key: self._move_column_order(
+                column_key,
+                "left_edge",
+            )
+        )
+        left.clicked.connect(
+            lambda _checked=False, column_key=key: self._move_column_order(
+                column_key,
+                "left",
+            )
+        )
+        right.clicked.connect(
+            lambda _checked=False, column_key=key: self._move_column_order(
+                column_key,
+                "right",
+            )
+        )
+        right_edge.clicked.connect(
+            lambda _checked=False, column_key=key: self._move_column_order(
+                column_key,
+                "right_edge",
+            )
+        )
+        pin.clicked.connect(
+            lambda _checked=False, column_key=key: (
+                self._toggle_column_order_pin(column_key)
+            )
+        )
+        controls = {
+            "panel": panel,
+            "left_edge": left_edge,
+            "right_edge": right_edge,
+            "left": left,
+            "right": right,
+            "pin": pin,
+        }
+        self._column_order_panels[key] = controls
+        panel.setVisible(False)
+        return controls
+
+    def _move_column_order(self, key, action):
+        if not self._column_order_mode:
+            return False
+        if action == "left":
+            moved = self.table_model.move_column_left(key)
+        elif action == "right":
+            moved = self.table_model.move_column_right(key)
+        elif action == "left_edge":
+            moved = self.table_model.move_column_to_left_edge(key)
+        elif action == "right_edge":
+            moved = self.table_model.move_column_to_right_edge(key)
+        else:
+            moved = False
+        if moved:
+            self._update_column_order_controls()
+            self._notify_columns_layout_changed()
+        return moved
+
+    def _toggle_column_order_pin(self, key):
+        if not self._column_order_mode:
+            return
+        if key == self.table_model.SECTION_KEY:
+            return
+        self.table_model.set_pinned(
+            key,
+            not self.table_model.is_pinned(key),
+        )
+        self._update_column_order_controls()
+        self._notify_columns_layout_changed()
+
+    def _notify_columns_layout_changed(self):
+        callback = self._on_columns_layout_changed
+        if callback is None:
+            return
+        try:
+            callback(self.table_model.export_layout())
+        except Exception:
+            log.exception("Не удалось сохранить положение столбцов")
+
+    def columns_layout(self):
+        return self.table_model.export_layout()
+
+    def set_columns_layout(self, layout):
+        self.table_model.load_layout(layout)
+        if self._column_order_mode:
+            self._update_column_order_controls()
+
+    def _update_column_order_controls(self):
+        if not self._column_order_mode:
+            self._clear_column_order_panels()
+            self.column_order_strip.setVisible(False)
+            return
+        columns = []
+        for index in range(self.table_model.columnCount()):
+            key = self.table_model.column_key_at(index)
+            if key is None or key == self.table_model.SECTION_KEY:
+                continue
+            columns.append((index, key))
+        if not columns:
+            self._clear_column_order_panels()
+            self.column_order_strip.setVisible(False)
+            return
+        self.column_order_strip.setVisible(True)
+        palette = self.palette()
+        pinned_color = self._palette("accent") or palette.color(
+            QPalette.Highlight
+        ).name()
+        normal_color = self._palette("text") or palette.color(
+            QPalette.WindowText
+        ).name()
+        header = self.table_header
+        available = self.column_order_strip.width()
+        if available <= 0:
+            available = self.table_view.width()
+        placements = []
+        for index, key in columns:
+            width = max(int(header.sectionSize(index)) - 2, 100)
+            x = int(header.sectionViewportPosition(index))
+            if x + width <= 0 or x >= available:
+                continue
+            placements.append((key, x, width))
+        active = {key for key, _x, _width in placements}
+        for key in list(self._column_order_panels):
+            if key in active:
+                continue
+            controls = self._column_order_panels.pop(key, None)
+            panel = controls.get("panel") if controls else None
+            if panel is not None:
+                panel.setParent(None)
+                panel.deleteLater()
+        if not placements:
+            self.column_order_strip.setVisible(False)
+            return
+        panel_height = 0
+        for key, x, width in placements:
+            controls = self._column_order_panels.get(key)
+            if controls is None:
+                controls = self._create_column_order_panel(key)
+            pinned = self.table_model.is_pinned(key)
+            can_left = self.table_model.can_move_column_left(key)
+            can_right = self.table_model.can_move_column_right(key)
+            controls["left_edge"].setEnabled(can_left)
+            controls["left"].setEnabled(can_left)
+            controls["right_edge"].setEnabled(can_right)
+            controls["right"].setEnabled(can_right)
+            pin = controls["pin"]
+            pin.setChecked(pinned)
+            pin.setIcon(_pin_icon(pinned_color if pinned else normal_color))
+            pin.setToolTip(
+                "Открепить столбец" if pinned else "Закрепить столбец"
+            )
+            panel = controls["panel"]
+            panel.setVisible(True)
+            panel_height = max(
+                panel_height,
+                int(panel.sizeHint().height()),
+            )
+        panel_height = max(panel_height, 46)
+        strip_height = panel_height + 4
+        if (
+            self.column_order_strip.minimumHeight() != strip_height
+            or self.column_order_strip.maximumHeight() != strip_height
+        ):
+            self.column_order_strip.setFixedHeight(strip_height)
+        for key, x, width in placements:
+            controls = self._column_order_panels.get(key)
+            if controls is None:
+                continue
+            max_x = max(0, available - width)
+            if x > max_x:
+                x = max_x
+            controls["panel"].setGeometry(
+                x,
+                2,
+                width,
+                panel_height,
+            )
+
     # -------------------------------------------------- фильтр / кнопки
     def closeEvent(self, event):
+        self._exit_column_order_mode()
+        if self._multi_select_mode:
+            self.exit_multi_select_mode()
         super().closeEvent(event)
         if event.isAccepted() and callable(self._on_closed):
             self._on_closed()
 
     def showEvent(self, event):
         super().showEvent(event)
+        if not self._first_show_handled:
+            self._first_show_handled = True
+            if not self.isMaximized() and not self.isFullScreen():
+                self.showMaximized()
         self.card.refresh(self._current_entry)
+        if self._column_order_mode:
+            self._update_column_order_controls()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._column_order_mode:
+            self._update_column_order_controls()
 
     def _request_save(self):
         if self._on_save is not None:
@@ -6135,15 +8255,31 @@ class ItemViewerWindow(QDialog):
     def _on_kind_selection_changed(self):
         if self._updating:
             return
+        if self._multi_select_mode:
+            kinds = self._selected_kinds()
+            self._multi_locked_kinds = (
+                None if kinds is None else set(kinds)
+            )
+            callback = self._on_selection_mode_kinds_changed
+            if callable(callback):
+                try:
+                    callback(kinds)
+                except Exception:
+                    log.exception(
+                        "Не удалось обновить ограничение kind "
+                        "мультиредактирования"
+                    )
         self._filter_timer.stop()
         self._apply_filter_now()
 
     def _apply_filter_now(self):
         previous = self._current_entry
+        self._schedule_column_order_update()
 
         self._updating = True
         self.list_view.setUpdatesEnabled(False)
         try:
+            self.table_model.reset_auto_empty_order()
             self.proxy.set_filters(
                 self.filter_edit.text(),
                 self._selected_kinds(),
@@ -6156,11 +8292,15 @@ class ItemViewerWindow(QDialog):
         if entry is None:
             self._current_entry = None
             self.card.set_section(None, None)
+            if self._multi_select_mode:
+                self.refresh_multi_selection_ui(update_selection=True)
             return
 
         if entry is not previous:
             self._current_entry = entry
             self.card.set_section(entry.section, entry)
+        if self._multi_select_mode:
+            self.refresh_multi_selection_ui(update_selection=True)
 
     def _restore_or_first_entry(self, previous):
         """Сохранить выбранный предмет, если он прошёл фильтр."""
@@ -6261,6 +8401,22 @@ class ItemViewerWindow(QDialog):
         )
         self.model.clear_icons()
         self.card.refresh_theme()
+        self.icons_view_btn.setIcon(
+            _view_mode_icon("icons", self._palette("text"))
+        )
+        self.table_view_btn.setIcon(
+            _view_mode_icon("table", self._palette("text"))
+        )
+        self._style_column_order_widgets()
+        if self._column_order_mode:
+            self._update_column_order_controls()
+        if self._multi_select_mode:
+            self._style_accent_button(
+                self.start_multi_edit_btn,
+                bool(self._selected_entry_sections()),
+                "accent_amber",
+            )
+            self.multi_edit_btn.setStyleSheet(self._red_button_style())
         self._update_refresh_style()
         self.update()
 
@@ -6312,13 +8468,14 @@ class WeaponScopesWindow(QDialog):
         self._updating = False
         self._filter_timer = QTimer(self)
         self._filter_timer.setSingleShot(True)
-        self._filter_timer.setInterval(DEFAULT_SEARCH_DELAY_MS)
+        self._filter_timer.setInterval(ITEM_FILTER_DELAY_MS)
         self._filter_timer.timeout.connect(self._apply_filter_now)
         self._placeholder = _placeholder_pixmap(
             self._palette("text_muted")
         )
 
         self.setWindowTitle("Прицелы: %s" % self.base_section)
+        _configure_floating_window(self)
         self.resize(1180, 760)
 
         layout = QVBoxLayout(self)
@@ -6642,13 +8799,14 @@ class WeaponAmmoWindow(QDialog):
         self._updating = False
         self._filter_timer = QTimer(self)
         self._filter_timer.setSingleShot(True)
-        self._filter_timer.setInterval(DEFAULT_SEARCH_DELAY_MS)
+        self._filter_timer.setInterval(ITEM_FILTER_DELAY_MS)
         self._filter_timer.timeout.connect(self._apply_filter_now)
         self._placeholder = _placeholder_pixmap(
             self._palette("text_muted")
         )
 
         self.setWindowTitle("Патроны: %s" % self.base_section)
+        _configure_floating_window(self)
         self.resize(1180, 760)
 
         layout = QVBoxLayout(self)

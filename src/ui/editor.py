@@ -2059,6 +2059,89 @@ class ResolvedView(QWidget, _FindBarHost):
             line = int(line_number) - 1
         tracker.mark_line(line)
 
+    @staticmethod
+    def _editor_line_content_length(editor, line):
+        raw = editor.text(line)
+        length = editor.lineLength(line)
+        if raw.endswith("\r\n"):
+            return max(0, length - 2)
+        if raw.endswith("\n") or raw.endswith("\r"):
+            return max(0, length - 1)
+        return max(0, length)
+
+    def _apply_editor_line_operation(self, action, line_number, text=""):
+        editor = self.editor
+        line_number = int(line_number)
+        line_count = editor.lines()
+        content_length = lambda line: self._editor_line_content_length(
+            editor,
+            line,
+        )
+        if action == "replace":
+            line = line_number - 1
+            if line < 0 or line >= line_count:
+                return False
+            editor.setSelection(
+                line, 0, line, content_length(line)
+            )
+            editor.replaceSelectedText(str(text))
+            return True
+        if action == "insert":
+            if line_number < 0 or line_number > line_count:
+                return False
+            if line_number == 0:
+                editor.setCursorPosition(0, 0)
+                editor.insert(str(text) + "\n")
+            else:
+                line = line_number - 1
+                editor.setCursorPosition(
+                    line,
+                    content_length(line),
+                )
+                editor.insert("\n" + str(text))
+            return True
+        if action == "delete":
+            line = line_number - 1
+            if line < 0 or line >= line_count:
+                return False
+            if line + 1 < line_count:
+                editor.setSelection(line, 0, line + 1, 0)
+            elif line > 0:
+                editor.setSelection(
+                    line - 1,
+                    content_length(line - 1),
+                    line,
+                    content_length(line),
+                )
+            else:
+                editor.setSelection(
+                    0, 0, 0, content_length(0)
+                )
+            editor.removeSelectedText()
+            return True
+        return False
+
+    @staticmethod
+    def _validate_batch_line_ops(line_count, operations):
+        count = int(line_count)
+        for operation in operations:
+            action, line_number, _body = operation
+            line_number = int(line_number)
+            if action == "replace":
+                if line_number < 1 or line_number > count:
+                    return False
+            elif action == "insert":
+                if line_number < 0 or line_number > count:
+                    return False
+                count += 1
+            elif action == "delete":
+                if line_number < 1 or line_number > count:
+                    return False
+                count -= 1
+            else:
+                return False
+        return True
+
     def apply_line_edit(self, action, line_number, text=""):
         """Точечная правка строки без замены всего текста.
 
@@ -2083,59 +2166,12 @@ class ResolvedView(QWidget, _FindBarHost):
         self._loading = True
         editor.setReadOnly(False)
 
-        def content_length(line):
-            raw = editor.text(line)
-            length = editor.lineLength(line)
-            if raw.endswith("\r\n"):
-                return max(0, length - 2)
-            if raw.endswith("\n") or raw.endswith("\r"):
-                return max(0, length - 1)
-            return max(0, length)
-
         try:
-            if action == "replace":
-                line = line_number - 1
-                if line < 0 or line >= line_count:
-                    return False
-                editor.setSelection(
-                    line, 0, line, content_length(line)
-                )
-                editor.replaceSelectedText(str(text))
-
-            elif action == "insert":
-                if line_number < 0 or line_number > line_count:
-                    return False
-                if line_number == 0:
-                    editor.setCursorPosition(0, 0)
-                    editor.insert(str(text) + "\n")
-                else:
-                    line = line_number - 1
-                    editor.setCursorPosition(
-                        line,
-                        content_length(line),
-                    )
-                    editor.insert("\n" + str(text))
-
-            elif action == "delete":
-                line = line_number - 1
-                if line < 0 or line >= line_count:
-                    return False
-                if line + 1 < line_count:
-                    editor.setSelection(line, 0, line + 1, 0)
-                elif line > 0:
-                    editor.setSelection(
-                        line - 1,
-                        content_length(line - 1),
-                        line,
-                        content_length(line),
-                    )
-                else:
-                    editor.setSelection(
-                        0, 0, 0, content_length(0)
-                    )
-                editor.removeSelectedText()
-
-            else:
+            if not self._apply_editor_line_operation(
+                action,
+                line_number,
+                text,
+            ):
                 return False
 
             # Правка выполнена программно (карточка/история), поэтому
@@ -2205,6 +2241,82 @@ class ResolvedView(QWidget, _FindBarHost):
         finally:
             editor.setReadOnly(old_readonly)
             self._loading = old_loading
+
+    def apply_batch_line_edits(self, operations):
+        """Применить последовательность правок строк одной undo-группой.
+
+        Документ уже содержит каноническое итоговое состояние пакета;
+        представление применяет ``operations`` внутри одной операции
+        Scintilla, чтобы undo/redo отменяли весь пакет одним шагом.
+        """
+        operations = [tuple(item) for item in (operations or ())]
+        if not operations:
+            return True
+        editor = self.editor
+        if not self._validate_batch_line_ops(editor.lines(), operations):
+            return False
+
+        self._pending_text = None
+        self._sync_timer.stop()
+        self._change_ranges_hint = None
+
+        old_loading = self._loading
+        old_readonly = editor.isReadOnly()
+        self._loading = True
+        editor.setReadOnly(False)
+        sources = (
+            list(self._document.line_sources)
+            if self._document is not None
+            else list(self._line_sources)
+        )
+        model_ok = True
+        try:
+            editor.beginUndoAction()
+            try:
+                for action, line_number, body in operations:
+                    line_number = int(line_number)
+                    if not self._apply_editor_line_operation(
+                        action,
+                        line_number,
+                        body,
+                    ):
+                        return False
+                    self._mark_edited_line(action, line_number)
+                    if action == "insert":
+                        index = min(
+                            max(line_number, 0),
+                            max(len(sources) - 1, 0),
+                        )
+                        if model_ok:
+                            model_ok = bool(
+                                self.source_list.insert_source(index, None)
+                            )
+                    elif action == "delete":
+                        if model_ok:
+                            model_ok = bool(
+                                self.source_list.remove_source(
+                                    line_number - 1
+                                )
+                            )
+                if self._lexer is not None:
+                    self._lexer_scheduler.abort_operation()
+                    _restyle_line_at_caret(editor)
+            finally:
+                editor.endUndoAction()
+        finally:
+            editor.setReadOnly(old_readonly)
+            self._loading = old_loading
+
+        model = self.source_list.model()
+        if (
+            not model_ok
+            or model is None
+            or model.rowCount() != len(sources)
+        ):
+            self.source_list.set_sources(sources)
+        self._line_sources = sources
+        self._refresh_change_markers()
+        return True
 
     def _set_dirty(self, dirty):
         dirty = bool(dirty)

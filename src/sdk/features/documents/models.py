@@ -90,6 +90,28 @@ class ResolvedLineEdit:
     line_number: int
     text: str = ""
 
+
+@dataclass(frozen=True)
+class ResolvedFieldEdit:
+    """Одна правка поля в атомарном пакете resolved-документа.
+
+    ``action`` — ``"set"`` (заменить существующее поле или добавить
+    отсутствующее) или ``"delete"`` (удалить поле). Поле ``(section,
+    key)`` может встречаться в одном пакете только один раз.
+    """
+
+    section: str
+    key: str
+    action: str = "set"
+    value: str = ""
+
+
+class ResolvedEditsHandle(Protocol):
+    """Handle фоновой пакетной правки resolved-документа."""
+
+    def cancel(self) -> None:
+        """Кооперативно отменить пакетную правку."""
+
 @dataclass(frozen=True)
 class ResolvedDocumentChange:
     """Событие изменения живого resolved-документа.

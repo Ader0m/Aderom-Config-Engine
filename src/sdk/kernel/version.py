@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Версия SDK и проверка совместимости."""
 
-SDK_VERSION = "0.26.0"
+SDK_VERSION = "0.27.0"
 
 
 def parse_version(v):

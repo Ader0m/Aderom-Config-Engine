@@ -10,13 +10,21 @@ from typing import List, Optional
 
 from runtime_guard import heavy_operation
 
-from core.patching.ltx.changes import analyze_single_line_edit
-from core.patching.ltx.diff import DocumentDiff, diff_documents
+from core.patching.ltx.changes import (
+    ResolvedLineChange,
+    analyze_single_line_edit,
+    inherited_value_copies,
+    line_source_identity,
+    source_line_section,
+)
+from core.patching.ltx.diff import DocumentChange, DocumentDiff, diff_documents
 from core.patching.ltx.document import (
     LtxDocument,
     LtxEntry,
     LtxSectionModel,
+    parse_key_line,
     parse_ltx_document,
+    parse_value,
 )
 from core.patching.ltx.generator import DltxGenerator, PatchGenerationError
 from core.patching.ltx.multiline import analyze_multiline_edit
@@ -35,7 +43,7 @@ from core.patching.targets import (
     resolve_patch_target,
     suggest_patch_mod_name,
 )
-from core.tools.fs import read_text_safe
+from core.tools.fs import read_text_safe, strip_comments
 
 
 def _issue_from_diff(issue) -> PatchIssue:
@@ -87,6 +95,96 @@ def _change_warnings(diff: DocumentDiff) -> List[PatchIssue]:
             )
 
     return warnings
+
+
+def _resolved_old_value(line):
+    clean = strip_comments(str(line or "")).strip()
+    parsed = parse_key_line(clean)
+    if parsed is None:
+        return None
+    operation, _key, raw_value, has_value = parsed
+    if operation != "set" or not has_value:
+        return None
+    return parse_value(raw_value)[0]
+
+
+def _preserved_inherited_changes(baseline_text, line_sources, changes):
+    """Явно сохранить значения секций, унаследовавших изменённую строку."""
+    sources = list(line_sources or ())
+    if not sources or not changes:
+        return []
+    probes = []
+    target_sections = {}
+    intended = set()
+    for change in changes:
+        if change.kind not in ("set_key", "delete_key"):
+            continue
+        if not change.section or not change.key:
+            continue
+        try:
+            line_no = int(change.line_before or 0)
+        except (TypeError, ValueError):
+            line_no = 0
+        if line_no <= 0 or line_no > len(sources):
+            continue
+        source = sources[line_no - 1]
+        ident = line_source_identity(source)
+        if ident is None:
+            continue
+        key_lower = str(change.key).lower()
+        intended.add((str(change.section).lower(), key_lower))
+        target_sections.setdefault((ident, key_lower), set()).add(
+            str(change.section).lower()
+        )
+        probes.append(
+            ResolvedLineChange(
+                line_number=line_no,
+                old_line="",
+                new_line="",
+                section=change.section,
+                key=change.key,
+                source=source,
+                kind="value",
+            )
+        )
+    if not probes:
+        return []
+
+    owner_cache = {}
+    result = []
+    seen = set()
+    for copy in inherited_value_copies(baseline_text, sources, probes):
+        ident = line_source_identity(copy.source)
+        key_lower = str(copy.key).lower()
+        changed_sections = target_sections.get((ident, key_lower))
+        if not changed_sections:
+            continue
+        if ident not in owner_cache:
+            owner_cache[ident] = source_line_section(copy.source) or ""
+        owner = owner_cache[ident]
+        if not owner or owner.lower() not in changed_sections:
+            continue
+        section_key = (str(copy.section).lower(), key_lower)
+        if section_key in intended or section_key in seen:
+            continue
+        old_value = _resolved_old_value(copy.old_line)
+        if old_value is None:
+            continue
+        seen.add(section_key)
+        result.append(
+            DocumentChange(
+                kind="set_key",
+                section=copy.section,
+                key=copy.key,
+                old_value=old_value,
+                new_value=old_value,
+                risk="safe",
+                line_before=copy.line_number,
+                line_after=copy.line_number,
+                note="Сохранено унаследованное значение неизменённой секции",
+            )
+        )
+    return result
 
 
 def _apply_property_to_document(
@@ -397,10 +495,17 @@ class LtxPlanner:
                 line_sources=line_sources,
             )
 
+        changes = tuple(analysis.changes) + tuple(
+            _preserved_inherited_changes(
+                baseline_text,
+                line_sources,
+                analysis.changes,
+            )
+        )
         diff = DocumentDiff(
             before=analysis.before,
             after=analysis.after,
-            changes=analysis.changes,
+            changes=changes,
             issues=analysis.issues,
         )
 

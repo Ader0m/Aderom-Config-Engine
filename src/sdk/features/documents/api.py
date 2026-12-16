@@ -12,6 +12,8 @@ from sdk.features.documents.models import (
     LineSource,
     ResolvedDocumentChange,
     ResolvedDraftInfo,
+    ResolvedEditsHandle,
+    ResolvedFieldEdit,
     ResolvedLineEdit,
 )
 
@@ -154,6 +156,29 @@ class DocumentApi(Protocol):
         on_done=None,
     ) -> bool:
         """Фоновая версия :meth:`rename_resolved_field`."""
+
+    def apply_resolved_edits_async(
+        self,
+        tab_id: str,
+        edits: Sequence[ResolvedFieldEdit],
+        *,
+        on_done: Optional[Callable[[bool, Optional[str]], None]] = None,
+        on_progress: Optional[Callable[[int, int, str], None]] = None,
+    ) -> Optional[ResolvedEditsHandle]:
+        """Атомарно применить пакет правок полей resolved-документа.
+
+        Одна фоновая задача ``TaskService``: план считается вне UI-потока
+        по актуальному тексту документа, затем все правки фиксируются в
+        документе и его черновике одной транзакцией. Ошибка любой правки
+        или отмена откатывает весь пакет. Весь пакет образует один шаг
+        undo/redo resolved-документа.
+
+        ``edits`` — последовательность ``ResolvedFieldEdit`` с действиями
+        ``set``/``delete``; повтор ``(section, key)`` запрещён.
+        ``on_progress(done, total, message)`` и ``on_done(ok, error)``
+        вызываются в UI-потоке. Возвращается handle с ``cancel()`` или
+        ``None``, если операцию нельзя поставить в очередь.
+        """
 
     def undo_resolved_document(self, tab_id: str) -> bool:
         """Отменить последнюю правку resolved-документа."""

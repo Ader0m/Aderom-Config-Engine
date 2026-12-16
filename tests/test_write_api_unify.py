@@ -164,7 +164,7 @@ class PublicWriteContractTest(unittest.TestCase):
         self.assertTrue(
             hasattr(ProjectApiAdapter, "save_project_asset")
         )
-        self.assertEqual(SDK_VERSION, "0.26.0")
+        self.assertEqual(SDK_VERSION, "0.27.0")
 
     def test_modules_have_no_local_save_queues_or_old_writers(self):
         forbidden_text = (
@@ -194,7 +194,7 @@ class PublicWriteContractTest(unittest.TestCase):
             )
             self.assertEqual(
                 manifest["sdk"]["min"],
-                "0.26.0",
+                "0.27.0",
                 name,
             )
 

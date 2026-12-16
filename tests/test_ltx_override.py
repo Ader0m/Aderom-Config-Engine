@@ -130,6 +130,117 @@ class LtxOverrideTest(unittest.TestCase):
         self.assertEqual(patch.change_lines, (2,))
         self.assertIn("x = 2", patch.text)
 
+    def test_resolved_parent_edit_preserves_inherited_child_value(self):
+        self.source.write_bytes(
+            b"[decoder]\n"
+            b"cost = 50\n"
+            b"[recover_mutant_data_device]:decoder\n"
+            b"inv_name = recover_name\n"
+        )
+        baseline = (
+            "[decoder]\n"
+            "cost = 50\n"
+            "[recover_mutant_data_device]\n"
+            "cost = 50\n"
+            "inv_name = recover_name\n"
+        )
+        edited = baseline.replace("cost = 50", "cost = 999", 1)
+        header_source = LineSource(
+            kind="file",
+            display="GAME\\items\\items.ltx",
+            path=self.source,
+            line=0,
+        )
+        cost_source = LineSource(
+            kind="original",
+            path=self.source,
+            line=2,
+        )
+        line_sources = (
+            header_source,
+            cost_source,
+            header_source,
+            cost_source,
+            LineSource(kind="original", path=self.source, line=5),
+            None,
+        )
+
+        result = self.service.plan(
+            self.source,
+            baseline,
+            edited,
+            line_sources=line_sources,
+            forest=self.forest,
+            options=PatchOptions(),
+            resolved=True,
+        )
+
+        self.assertTrue(result.generated.verification.ok)
+        document = parse_ltx_document(result.generated.files[0].text)
+        self.assertEqual(document.values("decoder").get("cost"), "999")
+        self.assertEqual(
+            document.values("recover_mutant_data_device").get("cost"),
+            "50",
+        )
+        self.assertEqual(len(result.plan.changes), 1)
+
+    def test_resolved_child_edit_leaves_parent_unchanged(self):
+        self.source.write_bytes(
+            b"[decoder]\n"
+            b"cost = 50\n"
+            b"[recover_mutant_data_device]:decoder\n"
+            b"inv_name = recover_name\n"
+        )
+        baseline = (
+            "[decoder]\n"
+            "cost = 50\n"
+            "[recover_mutant_data_device]\n"
+            "cost = 50\n"
+            "inv_name = recover_name\n"
+        )
+        edited = baseline.replace(
+            "[recover_mutant_data_device]\ncost = 50",
+            "[recover_mutant_data_device]\ncost = 999",
+        )
+        header_source = LineSource(
+            kind="file",
+            display="GAME\\items\\items.ltx",
+            path=self.source,
+            line=0,
+        )
+        cost_source = LineSource(
+            kind="original",
+            path=self.source,
+            line=2,
+        )
+        line_sources = (
+            header_source,
+            cost_source,
+            header_source,
+            cost_source,
+            LineSource(kind="original", path=self.source, line=5),
+            None,
+        )
+
+        result = self.service.plan(
+            self.source,
+            baseline,
+            edited,
+            line_sources=line_sources,
+            forest=self.forest,
+            options=PatchOptions(),
+            resolved=True,
+        )
+
+        self.assertTrue(result.generated.verification.ok)
+        document = parse_ltx_document(result.generated.files[0].text)
+        self.assertEqual(document.values("decoder").get("cost"), "50")
+        self.assertEqual(
+            document.values("recover_mutant_data_device").get("cost"),
+            "999",
+        )
+        self.assertEqual(len(result.plan.changes), 1)
+
     def test_insert_above_replacement_shifts_changed_line(self):
         self.source.write_bytes(
             b"[first]\nx = 1\n[second]\na = 1\n"

@@ -107,6 +107,14 @@
       "state_key": "item_browser.create_item"
     },
     {
+      "module": "src/modules/item_browser/multi_edit.py",
+      "class": "ItemMultiEditDialog",
+      "owner": "item_browser",
+      "kind": "dialog",
+      "spec_key": "item_browser.multi_edit",
+      "state_key": "item_browser.multi_edit"
+    },
+    {
       "module": "src/modules/ogg_editor/multi_edit.py",
       "class": "MultiEditDialog",
       "owner": "ogg_editor",

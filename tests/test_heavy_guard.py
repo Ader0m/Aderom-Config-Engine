@@ -195,6 +195,7 @@ class HeavyDecoratorCoverageTest(unittest.TestCase):
             "apply_line_edit",
             "prepare_line_edit",
             "edit_ltx_field",
+            "plan_ltx_field_batch",
             "edit_ltx_section_text",
         },
         "src/core/patching/ltx/multiline.py": {"analyze_multiline_edit"},

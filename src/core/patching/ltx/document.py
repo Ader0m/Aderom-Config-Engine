@@ -676,6 +676,26 @@ class LtxEditResult:
     section: str
 
 
+class LtxBatchCancelled(RuntimeError):
+    """Кооперативная отмена пакетной правки полей."""
+
+
+@dataclass(frozen=True)
+class LtxBatchPlan:
+    """План атомарной пакетной правки полей LTX-документа.
+
+    ``line_ops`` — последовательность построчных операций в порядке,
+    пригодном для применения к тексту и представлению: ``(action,
+    line_number, body)``, где номера строк уже учитывают предыдущие
+    операции. ``sections`` — затронутые секции в порядке первого
+    упоминания.
+    """
+
+    new_text: str
+    line_ops: tuple
+    sections: tuple
+
+
 def _section_insert_line(document: LtxDocument, section: str) -> int:
     """Номер строки, после которой добавляется новое поле секции."""
     block = document.section_block(section)
@@ -831,6 +851,162 @@ def edit_ltx_field(
         parsed=new_parsed,
         section=section,
     )
+
+
+@heavy_operation("plan_ltx_field_batch")
+def plan_ltx_field_batch(
+    text,
+    edits,
+    *,
+    parsed=None,
+    progress=None,
+    should_stop=None,
+) -> LtxBatchPlan:
+    """Спланировать пакет правок полей за один разбор документа.
+
+    ``edits`` — последовательность кортежей ``(section, key, action,
+    value)``, где ``action`` равен ``set`` (заменить существующее поле
+    или добавить отсутствующее) или ``delete`` (удалить поле). Каждое
+    поле ``(section, key)`` может встречаться в пакете только один раз.
+    Правка атомарна: любая ошибка поднимает ``ValueError`` и не даёт
+    частичного плана. Пакет использует канонический движок полей
+    (``field_line``/``_section_insert_line``/формат ``key = value``) без
+    повторного разбора документа на каждое поле.
+    """
+    normalized = _normalize_ltx_text(text)
+    edits = tuple(edits or ())
+    if not edits:
+        raise ValueError("Пакет правок полей пуст")
+    base = _parsed_for_edit(normalized, parsed)
+    lines = normalized.split("\n")
+    replacements = {}
+    deleted = set()
+    inserts_after = {}
+    seen = set()
+    touched = []
+    touched_seen = set()
+    total = len(edits)
+
+    for index, edit in enumerate(edits):
+        if callable(should_stop) and should_stop():
+            raise LtxBatchCancelled("Пакетная правка отменена")
+        try:
+            section, key, action, value = edit
+        except (TypeError, ValueError):
+            raise ValueError("Некорректная правка в пакете: %r" % (edit,))
+        section = str(section or "").strip()
+        key_text = str(key or "").strip()
+        action = str(action or "").lower()
+        if not section:
+            raise ValueError("Не задана секция")
+        if not key_text:
+            raise ValueError("Не задан ключ поля")
+        if action not in ("set", "delete"):
+            raise ValueError("Неизвестное действие правки поля: %r" % action)
+        if base.section_bounds(section) is None:
+            raise ValueError("Секция [%s] не найдена" % section)
+        target = (section.lower(), key_text.lower())
+        if target in seen:
+            raise ValueError(
+                "Поле [%s] %s встречается в пакете дважды"
+                % (section, key_text)
+            )
+        seen.add(target)
+        if section.lower() not in touched_seen:
+            touched_seen.add(section.lower())
+            touched.append(section)
+
+        if action == "set":
+            body = "%s = %s" % (key_text, str(value).rstrip("\r\n"))
+            if "\n" in body or "\r" in body:
+                raise ValueError(
+                    "Значение поля не должно содержать переводы строк"
+                )
+            line_number = base.field_line(section, key_text)
+            if line_number > 0:
+                replacements[int(line_number)] = body
+            else:
+                anchor = _section_insert_line(base, section)
+                inserts_after.setdefault(int(anchor), []).append(body)
+        else:
+            line_number = base.field_line(section, key_text)
+            if line_number <= 0:
+                raise ValueError(
+                    "Поле %s не найдено в секции [%s]"
+                    % (key_text, section)
+                )
+            deleted.add(int(line_number))
+
+        if callable(progress):
+            try:
+                progress(
+                    index + 1,
+                    total,
+                    "Проверка правок: %d/%d" % (index + 1, total),
+                )
+            except Exception:
+                pass
+
+    if callable(should_stop) and should_stop():
+        raise LtxBatchCancelled("Пакетная правка отменена")
+
+    line_ops = []
+    for line_number in range(len(lines), 0, -1):
+        bodies = inserts_after.get(line_number)
+        if bodies:
+            for body in reversed(bodies):
+                line_ops.append(("insert", line_number, body))
+        if line_number in deleted:
+            line_ops.append(("delete", line_number, ""))
+        elif line_number in replacements:
+            line_ops.append(
+                ("replace", line_number, replacements[line_number])
+            )
+
+    new_lines = []
+    for line_number, line in enumerate(lines, 1):
+        if line_number not in deleted:
+            new_lines.append(replacements.get(line_number, line))
+        bodies = inserts_after.get(line_number)
+        if bodies:
+            new_lines.extend(bodies)
+    return LtxBatchPlan(
+        new_text="\n".join(new_lines),
+        line_ops=tuple(line_ops),
+        sections=tuple(touched),
+    )
+
+
+def apply_line_operations_to_sources(line_sources, line_ops, line_count):
+    """Применить последовательность ``line_ops`` к карте источников.
+
+    ``line_count`` — число строк исходного текста, к которому относится
+    ``line_sources``. Замена строки источник не меняет, вставка получает
+    ``None``, удаление убирает источник.
+    """
+    operations = tuple(line_ops or ())
+    if not any(
+        operation[0] in ("insert", "delete")
+        for operation in operations
+    ):
+        # Чистые замены не меняют карту источников: сохраняем тот же
+        # объект, чтобы DraftStore не пересобирал и не перезаписывал
+        # многомегабайтный payload line_sources.
+        if isinstance(line_sources, tuple) and len(line_sources) == int(
+            line_count
+        ):
+            return line_sources
+    sources = list(fit_sources(line_sources, int(line_count)))
+    for operation in operations:
+        action, line_number, _body = operation
+        if action == "insert":
+            index = max(0, min(int(line_number), len(sources)))
+            sources.insert(index, None)
+        elif action == "delete":
+            index = int(line_number) - 1
+            if 0 <= index < len(sources):
+                del sources[index]
+    return tuple(sources)
 
 
 @heavy_operation("edit_ltx_section_text")

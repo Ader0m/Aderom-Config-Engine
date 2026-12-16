@@ -25,7 +25,9 @@ from runtime_guard import heavy_operation
 from core.patching.ltx.changes import (
     ResolvedLineChange,
     analyze_resolved_changes,
+    inherited_value_copies,
     line_context,
+    line_source_identity,
 )
 from core.patching.ltx.diff import DocumentChange
 from core.patching.ltx.document import (
@@ -159,15 +161,17 @@ class LtxOverrideService:
                 "\r\n", "\n"
             ).replace("\r", "\n").split("\n")
 
+            resolved_context = None
             if len(old_lines) == len(new_lines):
                 # Для system.ltx в миллион строк полный SequenceMatcher
                 # недопустимо дорог. При равном числе строк это просто
                 # построчная замена.
                 resolved_changes = []
                 sources = list(line_sources or ())
-                sections, keys, _section_lines, _key_lines = line_context(
+                sections, keys, section_lines, _key_lines = line_context(
                     old_lines
                 )
+                resolved_context = (sections, keys, section_lines)
                 for index, (old_line, new_line) in enumerate(
                     zip(old_lines, new_lines)
                 ):
@@ -202,6 +206,31 @@ class LtxOverrideService:
                         line_sources,
                     ).changes
                 )
+
+            value_changes = [
+                change for change in resolved_changes
+                if change.kind == "value"
+                and change.section
+                and change.key
+            ]
+            intended_value_keys = {
+                (str(change.section).lower(), str(change.key).lower())
+                for change in value_changes
+            }
+            inherited_index = {}
+            for copy in inherited_value_copies(
+                baseline_text,
+                line_sources,
+                value_changes,
+                lines=old_lines if resolved_context is not None else None,
+                context=resolved_context,
+            ):
+                ident = line_source_identity(copy.source)
+                inherited_index.setdefault(
+                    (ident, str(copy.key).lower()),
+                    [],
+                ).append(copy)
+            preserved_keys = set()
 
             for change in resolved_changes:
                 if change.kind != "value":
@@ -392,6 +421,89 @@ class LtxOverrideService:
                             target_file.name,
                         )
                         line_after = target_line
+                        ident = line_source_identity(change.source)
+                        for copy in inherited_index.get(
+                            (ident, str(change.key).lower()),
+                            (),
+                        ):
+                            copy_section = str(copy.section or "").strip()
+                            if not copy_section:
+                                continue
+                            if copy_section.lower() == section.lower():
+                                continue
+                            copy_key = (
+                                copy_section.lower(),
+                                str(copy.key).lower(),
+                            )
+                            if copy_key in intended_value_keys:
+                                continue
+                            if copy_key in preserved_keys:
+                                continue
+                            preserved_keys.add(copy_key)
+                            copy_source = (
+                                copy.header_source or change.source
+                            )
+                            copy_winner = None
+                            if copy.header_source is not None:
+                                copy_winner = resolve_source_path(
+                                    copy.header_source,
+                                    source_path,
+                                    forest=forest,
+                                    config_dir=config_dir,
+                                )
+                            if (
+                                copy_winner is None
+                                and document is not None
+                                and document.section(copy_section)
+                                is not None
+                            ):
+                                copy_winner = winner
+                            if copy_winner is not None:
+                                copy_winner = Path(copy_winner)
+                                copy_document = document_for(copy_winner)
+                                if (
+                                    copy_document is None
+                                    or copy_document.section(copy_section)
+                                    is None
+                                ):
+                                    copy_winner = None
+                            if copy_winner is None:
+                                issues.append(
+                                    PatchIssue(
+                                        code=(
+                                            "ltx_override_inherited_"
+                                            "preserve_failed"
+                                        ),
+                                        message=(
+                                            "Не удалось сохранить "
+                                            "унаследованное значение "
+                                            "[%s] %s: секция не найдена "
+                                            "в файле-победителе"
+                                            % (copy_section, copy.key)
+                                        ),
+                                        severity="error",
+                                        section=copy_section,
+                                        key=copy.key,
+                                    )
+                                )
+                                continue
+                            if (
+                                copy_document.field_line(
+                                    copy_section,
+                                    copy.key,
+                                ) > 0
+                            ):
+                                continue
+                            section_inserts.setdefault(
+                                copy_winner,
+                                {},
+                            ).setdefault(copy_section, []).append(
+                                str(copy.old_line or "").strip()
+                            )
+                            source_by_winner.setdefault(
+                                copy_winner,
+                                copy_source,
+                            )
                     else:
                         section_inserts.setdefault(
                             target_file,
@@ -492,7 +604,12 @@ class LtxOverrideService:
         delta_file: Optional[PatchFile] = None
         delta_target: Optional[PatchTarget] = None
 
-        for winner, line_map in replacements.items():
+        winners = list(replacements)
+        for extra_winner in section_inserts:
+            if extra_winner not in replacements:
+                winners.append(extra_winner)
+        for winner in winners:
+            line_map = replacements.get(winner, {})
             if not winner.is_file():
                 issues.append(
                     PatchIssue(

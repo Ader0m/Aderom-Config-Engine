@@ -11,6 +11,7 @@ from core.patching.ltx.diff import diff_texts
 from core.patching.ltx.document import parse_ltx_document
 from core.patching.ltx.generator import DltxGenerator
 from core.composition import CoreComposition
+from core.models import LineSource
 from core.patching.models import PatchFile, PatchOptions
 from core.patching.planner import PatchPlanner
 from core.patching.targets import patch_file_name, resolve_patch_target
@@ -441,6 +442,111 @@ class PatchPipelineTest(unittest.TestCase):
                 confirmed_risks=services.patch.patch_commit.risk_keys(plan),
             )
             self.assertIsNotNone(authorization)
+
+    def test_inherited_value_change_passes_override_roundtrip(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / "gamedata" / "configs"
+            cfg.mkdir(parents=True)
+            root = cfg / "system.ltx"
+            source = cfg / "a.ltx"
+            root.write_text(
+                '[system]\n#include "a.ltx"\n',
+                encoding="cp1251",
+            )
+            source.write_text(
+                "[decoder]\n"
+                "cost = 50\n"
+                "[recover_mutant_data_device]:decoder\n"
+                "inv_name = recover_mutant_data_device_name\n",
+                encoding="cp1251",
+            )
+            before = (
+                "[decoder]\n"
+                "cost = 50\n"
+                "[recover_mutant_data_device]\n"
+                "cost = 50\n"
+                "inv_name = recover_mutant_data_device_name\n"
+            )
+            after = before.replace("cost = 50", "cost = 999", 1)
+            forest = TreeBuilder().build(
+                cfg,
+                root,
+                use_cache=False,
+            )
+            resolver = ResolverService()
+            resolver.ensure_adapter(forest, cfg)
+            services = CoreComposition(
+                tree_builder=TreeBuilder(),
+                tree_query=TreeQueryService(),
+                graph_builder=ReferenceGraphBuilder(),
+                resolver_service=resolver,
+                assembly_service=AssemblyService(
+                    resolver,
+                    Path(d) / "generated",
+                ),
+                generated_dir=Path(d) / "generated",
+                xml_resolve_service=XmlResolveService(),
+            )
+            header_source = LineSource(
+                kind="file",
+                path=source,
+                line=0,
+            )
+            cost_source = LineSource(
+                kind="original",
+                path=source,
+                line=2,
+            )
+            line_sources = (
+                header_source,
+                cost_source,
+                header_source,
+                cost_source,
+                LineSource(kind="original", path=source, line=4),
+                None,
+            )
+            for mode, expected_format in (
+                ("override", "ltx_override"),
+                ("on_file", "ltx"),
+            ):
+                with self.subTest(mode=mode):
+                    result = services.patch.plan_ltx_patch(
+                        source,
+                        before,
+                        after,
+                        mode=mode,
+                        line_sources=line_sources,
+                        forest=forest,
+                        options=PatchOptions(
+                            patch_mod="Test",
+                            suffix="inherit-value",
+                            snapshot_id="SNAP",
+                        ),
+                        resolved=True,
+                    )
+                    self.assertFalse(
+                        result.plan.has_errors,
+                        result.plan.issues,
+                    )
+                    self.assertEqual(result.plan.format, expected_format)
+                    self.assertIsNotNone(result.generated)
+                    patch_document = parse_ltx_document(
+                        result.generated.files[0].text,
+                    )
+                    self.assertEqual(
+                        patch_document.values("decoder").get("cost"),
+                        "999",
+                    )
+                    self.assertEqual(
+                        patch_document.values(
+                            "recover_mutant_data_device"
+                        ).get("cost"),
+                        "50",
+                    )
+                    report = services.patch.patch_commit.roundtrip.verify(
+                        result.generated,
+                    )
+                    self.assertTrue(report.ok, report.issues)
 
     def test_include_change_does_not_generate_patch(self):
         with tempfile.TemporaryDirectory() as d:

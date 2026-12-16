@@ -21,9 +21,11 @@ from typing import Callable, Optional
 
 from core.api.documents import (
     apply_line_edit,
+    apply_line_operations_to_sources,
     edit_ltx_field,
     fit_sources,
     parse_ltx_document,
+    plan_ltx_field_batch,
     prepare_ltx_line_edit,
 )
 from sdk.features.documents import ResolvedDraftInfo
@@ -145,6 +147,72 @@ class PreparedLineEdit:
     new_sources: tuple
     parsed: object
     section: str
+
+
+@dataclass(frozen=True)
+class PreparedBatchTarget:
+    """Результат процессной подготовки пакета без карты источников."""
+
+    new_text: str
+    line_ops: tuple
+    sections: tuple
+
+
+@dataclass(frozen=True)
+class PreparedFieldBatch:
+    """Готовый атомарный пакет правок полей resolved-документа."""
+
+    new_text: str
+    new_sources: tuple
+    line_ops: tuple
+    sections: tuple
+
+
+def prepare_field_edits_batch(
+    text,
+    line_sources,
+    edits,
+    *,
+    parsed=None,
+    progress=None,
+    should_stop=None,
+) -> PreparedFieldBatch:
+    """Подготовить пакет правок полей через канонический движок ядра."""
+    normalized = normalize_text(text)
+    plan = plan_ltx_field_batch(
+        normalized,
+        edits,
+        parsed=parsed,
+        progress=progress,
+        should_stop=should_stop,
+    )
+    line_count = normalized.count("\n") + 1
+    sources = apply_line_operations_to_sources(
+        line_sources,
+        plan.line_ops,
+        line_count,
+    )
+    return PreparedFieldBatch(
+        new_text=plan.new_text,
+        new_sources=sources,
+        line_ops=plan.line_ops,
+        sections=plan.sections,
+    )
+
+
+def prepare_field_batch_target_job(payload) -> PreparedBatchTarget:
+    """Top-level worker: спланировать пакет полей в дочернем процессе."""
+    text, edits = payload
+    plan = plan_ltx_field_batch(
+        normalize_text(text),
+        edits,
+        parsed=None,
+    )
+    return PreparedBatchTarget(
+        new_text=plan.new_text,
+        line_ops=plan.line_ops,
+        sections=plan.sections,
+    )
 
 
 def prepare_field_edit_target_job(payload) -> PreparedEditTarget:
@@ -313,6 +381,13 @@ class ReplaceTextIntent:
     full: bool = False
 
 
+@dataclass(frozen=True)
+class BatchFieldEditIntent:
+    """Атомарный пакет правок полей resolved-документа."""
+
+    prepared: PreparedFieldBatch
+
+
 class ResolvedDocumentSession:
     """Единственный владелец состояния одного resolved-файла.
 
@@ -364,6 +439,8 @@ class ResolvedDocumentSession:
                 intent.key,
                 intent.value,
             )
+        if isinstance(intent, BatchFieldEditIntent):
+            return self.apply_field_batch(intent.prepared)
         if isinstance(intent, ReplaceTextIntent):
             return self.replace_text(
                 intent.text,
@@ -863,6 +940,74 @@ class ResolvedDocumentSession:
             return False
         return self._apply_field_result(result, persist)
 
+    def apply_field_batch(self, prepared, persist=True) -> bool:
+        """Атомарно применить подготовленный пакет правок полей."""
+        if not isinstance(prepared, PreparedFieldBatch):
+            raise TypeError("Ожидался PreparedFieldBatch")
+        new_text = normalize_text(prepared.new_text)
+        new_sources = fit_sources(
+            prepared.new_sources,
+            new_text.count("\n") + 1,
+        )
+        if new_text == self._text and new_sources == self._line_sources:
+            return False
+
+        old_text = self._text
+        old_sources = self._line_sources
+        old_revision = self.revision
+        old_spans = self._spans
+        old_by_name = self._span_by_name
+        old_parsed = self._parsed
+        old_sources_edit = self._sources_edit
+
+        self._text = new_text
+        self._line_sources = new_sources
+        self._sources_edit = None
+        self._spans = None
+        self._span_by_name = None
+        self._parsed = None
+        self.revision += 1
+
+        if persist and not self._persist_state(atomic=True):
+            self._text = old_text
+            self._line_sources = old_sources
+            self.revision = old_revision
+            self._spans = old_spans
+            self._span_by_name = old_by_name
+            self._parsed = old_parsed
+            self._sources_edit = old_sources_edit
+            return False
+
+        view = self._view
+        if view is not None:
+            applied = view.apply_batch_line_edits(prepared.line_ops)
+            if not applied:
+                self._text = old_text
+                self._line_sources = old_sources
+                self.revision = old_revision
+                self._spans = old_spans
+                self._span_by_name = old_by_name
+                self._parsed = old_parsed
+                self._sources_edit = old_sources_edit
+                self._persist_state(atomic=False)
+                return False
+            view.set_dirty_state(self.is_dirty)
+        else:
+            self._undo_stack.append(
+                (
+                    "batch",
+                    old_text,
+                    old_sources,
+                    new_text,
+                    new_sources,
+                    tuple(prepared.sections or ()),
+                )
+            )
+            self._redo_stack.clear()
+
+        self._publish(prepared.sections)
+        return True
+
     # -------------------------------------------------- индекс секций
     def _build_spans(self):
         # Единственный LTX-парсер живёт в core. Здесь только кэшируем
@@ -997,6 +1142,16 @@ class ResolvedDocumentSession:
             return False
 
         entry = self._undo_stack.pop()
+        if entry and entry[0] == "batch":
+            _, old_text, old_sources, new_text, new_sources, sections = entry
+            ok = self._restore_batch_state(
+                old_text,
+                old_sources,
+                sections,
+            )
+            if ok:
+                self._redo_stack.append(entry)
+            return ok
         action, line_number, old_line, new_line, old_source = entry
 
         if action == "replace":
@@ -1026,6 +1181,16 @@ class ResolvedDocumentSession:
             return False
 
         entry = self._redo_stack.pop()
+        if entry and entry[0] == "batch":
+            _, old_text, old_sources, new_text, new_sources, sections = entry
+            ok = self._restore_batch_state(
+                new_text,
+                new_sources,
+                sections,
+            )
+            if ok:
+                self._undo_stack.append(entry)
+            return ok
         action, line_number, old_line, new_line, old_source = entry
 
         if action == "replace":
@@ -1040,6 +1205,42 @@ class ResolvedDocumentSession:
         if ok:
             self._undo_stack.append(entry)
         return ok
+
+    def _restore_batch_state(self, text, sources, sections) -> bool:
+        """Восстановить состояние batch-правки для undo/redo без представления."""
+        normalized = normalize_text(text)
+        fitted = fit_sources(
+            sources,
+            normalized.count("\n") + 1,
+        )
+        old_text = self._text
+        old_sources = self._line_sources
+        old_revision = self.revision
+        old_spans = self._spans
+        old_by_name = self._span_by_name
+        old_parsed = self._parsed
+        old_sources_edit = self._sources_edit
+
+        self._text = normalized
+        self._line_sources = fitted
+        self._sources_edit = None
+        self._spans = None
+        self._span_by_name = None
+        self._parsed = None
+        self.revision += 1
+
+        if not self._persist_state(atomic=True):
+            self._text = old_text
+            self._line_sources = old_sources
+            self.revision = old_revision
+            self._spans = old_spans
+            self._span_by_name = old_by_name
+            self._parsed = old_parsed
+            self._sources_edit = old_sources_edit
+            return False
+
+        self._publish(tuple(sections or ()))
+        return True
 
     def _replay(self, action, line_number, text, line_source=None) -> bool:
         """Применить правку истории, не записывая её снова."""

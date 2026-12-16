@@ -1,7 +1,7 @@
 {
   "version": 1,
   "description": "?????? ?????????? API ACE ??? ???????? API-003. ????????? ??????? ADR/?????? SDK ? ??????????? ?????????? ??????.",
-  "sdk_version": "0.26.0",
+  "sdk_version": "0.27.0",
   "sdk_all": [
     "ApiLevel",
     "AppPaths",
@@ -154,6 +154,7 @@
       "rename_resolved_field": "self, tab_id: str, section: str, old_key: str, new_key: str, value: str",
       "apply_resolved_field_edit_async": "self, tab_id: str, section: str, key: str, value: str, on_done=None",
       "rename_resolved_field_async": "self, tab_id: str, section: str, old_key: str, new_key: str, value: str, on_done=None",
+      "apply_resolved_edits_async": "self, tab_id: str, edits: Sequence[ResolvedFieldEdit], *, on_done: Optional[Callable[[bool, Optional[str]], None]]=None, on_progress: Optional[Callable[[int, int, str], None]]=None",
       "undo_resolved_document": "self, tab_id: str",
       "redo_resolved_document": "self, tab_id: str",
       "resolved_section_at_line": "self, tab_id: str, line_number: int",

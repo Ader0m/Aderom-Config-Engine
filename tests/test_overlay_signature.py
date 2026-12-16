@@ -57,7 +57,7 @@ def _overlay(**overrides):
 
 class OverlayTokenTest(unittest.TestCase):
     def test_public_contract_version(self):
-        self.assertEqual(SDK_VERSION, "0.26.0")
+        self.assertEqual(SDK_VERSION, "0.27.0")
 
     def test_empty_overlay_always_has_nonempty_token(self):
         empty = ProjectOverlay()

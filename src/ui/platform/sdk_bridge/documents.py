@@ -173,6 +173,22 @@ class DocumentApiAdapter:
             owner=self._owner,
         )
 
+    def apply_resolved_edits_async(
+        self,
+        tab_id,
+        edits,
+        *,
+        on_done=None,
+        on_progress=None,
+    ):
+        return self._platform.apply_resolved_edits_async(
+            tab_id,
+            edits,
+            on_done=on_done,
+            on_progress=on_progress,
+            owner=self._owner,
+        )
+
     def undo_resolved_document(self, tab_id):
         return self._platform.undo_resolved_document(
             tab_id,

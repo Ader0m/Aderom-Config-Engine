@@ -12,9 +12,38 @@ from pathlib import Path
 
 from sdk import ModuleBase
 from sdk.contracts.events import Events
+from sdk.features.projects import ProjectSetting, ProjectSettingChoice
 
-from .item_viewer import ItemViewerFeature
+from .item_viewer import (
+    ITEM_BROWSER_COLUMNS_SETTING_KEY,
+    ItemViewerFeature,
+)
 from .session import ItemSession
+
+
+ITEM_BROWSER_COLUMNS_SETTING = ProjectSetting(
+    key=ITEM_BROWSER_COLUMNS_SETTING_KEY,
+    label="Положение столбцов в просмотре предметов",
+    kind="choice",
+    default="current",
+    choices=(
+        ProjectSettingChoice(
+            value="current",
+            label="Как сейчас",
+        ),
+        ProjectSettingChoice(
+            value="default",
+            label="По умолчанию",
+        ),
+    ),
+    description=(
+        "Начальное положение столбцов таблицы в окне просмотра "
+        "предметов. «Как сейчас» копирует текущие глобальные "
+        "настройки ACE, «По умолчанию» сбрасывает столбцы к базовому "
+        "порядку. Дальше положение сохраняется отдельно для каждого "
+        "проекта."
+    ),
+)
 
 
 class _ItemCatalogProvider:
@@ -188,6 +217,7 @@ class ItemBrowserModule(ModuleBase):
             self.session,
             attach_hints=ctx.ui.attach_text_hints,
         )
+        self._setting_registered = False
         self._subs = [
             ctx.events.subscribe(
                 Events.CLEAN_RUN_STARTED,
@@ -210,6 +240,14 @@ class ItemBrowserModule(ModuleBase):
             self.ctx.log("item_browser: не удалось обновить тему")
 
     def register(self, ctx):
+        try:
+            self._setting_registered = bool(
+                ctx.projects.register_project_setting(
+                    ITEM_BROWSER_COLUMNS_SETTING
+                )
+            )
+        except AttributeError:
+            self._setting_registered = False
         ctx.capabilities.provide(
             "items.catalog",
             self.ITEMS_CATALOG_VERSION,
@@ -241,6 +279,14 @@ class ItemBrowserModule(ModuleBase):
         ctx.log("Модуль просмотра предметов активирован.")
 
     def deactivate(self, ctx):
+        if getattr(self, "_setting_registered", False):
+            try:
+                ctx.projects.unregister_project_setting(
+                    ITEM_BROWSER_COLUMNS_SETTING.key
+                )
+            except Exception:
+                pass
+            self._setting_registered = False
         for sub in self._subs:
             try:
                 sub.unsubscribe()
