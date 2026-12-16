@@ -107,6 +107,7 @@ from PyQt5.QtWidgets import (
 
 WINDOW_KEY = "item_browser.item_viewer"
 WEAPON_SCOPES_WINDOW_KEY = "item_browser.weapon_scopes"
+WEAPON_AMMO_WINDOW_KEY = "item_browser.weapon_ammo"
 
 GRID_SIZE = 50
 GALLERY_ICON_SIZE = 100
@@ -133,6 +134,48 @@ _SCOPE_ICON_MASK_B64 = (
 )
 _SCOPE_ICON_MASK = None
 
+# Силуэт трёх патронов из изображения-маски: чёрные пиксели превращены
+# в альфа-маску 64×64, цвет задаёт тема приложения.
+_AMMO_ICON_MASK_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAACXBIWXMAAA9hAAAPYQGoP6dpAAAE"
+    "jklEQVR4nN2bO48cRRSFv5kdv5HsNeZhzJpdr8zDL2zAGAsJLEsg4RxBQAARCQGJI/8DfgIEJnGC"
+    "nDpxBhKSARFBRoCQkIUlIEFCgGAPQXdpe3qrum5NVffs+CS71X361u3T9bj3TjcUhKTdkr6XdNnA"
+    "fVnS15KWjLavS3oz38seIeltVbhu4N6suRaxTkrakHS7jKc9QdKN+qbuRni7JP1Rcz8y2L1Wc/+S"
+    "tLecxwUhaSzpnjZxvIN7ucG7Y7D9eYMfHTEpGBe0tQ483Gi/1MG92Pj/nKTdIaKkHcALgWuzUVKA"
+    "C63280buTuB0B/cM0Bz2XXaTUVKA51rtcz1x2+0slBTg2Vbb+1QlHQKOWLg1zrbaK5L2J/oWREkB"
+    "Trbay5Ie8/BOGa7tOjcGnklxrAtFBJD0INMLoMOTnmMnPMee6jDv4z9t8cuCUiPgODDyHPcJ4Nse"
+    "D0va1z4o6QBwyGhjJpQSYC1wfNXIHQWOH8Mv7DGbW3GUEmA9cHw1gftEAvdozCErSgngW+xg62rf"
+    "xX3ceD3AStQjI0oJEHJ06klJ2gMsB7i+ERAUy5pFxlBKgEcDxw96eL45DX5hDge4I+CAwa8o+p4C"
+    "e4w8mA53HUICAGzZNWZBtgCSRsBDRnpopITQJUARlBoBoWGdi5KRam8djKkyOgvaUyKGXYn8ZJQQ"
+    "YEcCd5JoO5WfjBICBIsZHqSOgN7LXyUEmAD/FrAzF5QQYJnwIjhqBSxdefxUYFMXP7v8K7JAljDy"
+    "Gi3nG5gAlxrt1zvsXGq1LwAPdPBfiTlmQQkB3o2cfwNA0hrwagfviKRmVekduhfYKybvIighgK9g"
+    "0YSr6J429Hfec10IL0bOm5AlQB0FxlZqlxBZQtfVxv8xu2uSsh9groEl4lGgO2/Z05triYU/dwEs"
+    "+/RG/dcSA/w3o+2ZkStASg6Q2ldf+cUUek82MrAQAqRUZVIrOIM8nNxOUmL7lJwh1fbMGHIKpA7p"
+    "hZgCKVDP/Jkw5Bpgzu3rAKtI1TeGXAEsT8ndiGXPXgIYjUYy2s6eJrkCWEphLqCxcPdB9boNthHQ"
+    "lS2akCtASjnMWjeE6uYXYgqkDMFU7kLsAmPsq3WqAAuxC4D9xu7LOKCvSDA1apwZQ2yDs3AHw7YM"
+    "hBLtZmHIXWA72N2CIQTYWYe2lr5cXGH1K/uns1wBLA7sp7oxy7B2P7Nb/fK9mpeEobJB65x2POsU"
+    "mHtR1Hr9XmwiuNK5VbC55wLWJzUx9nVfj4AUnlWA7PeEtlsc4HYBq9257wKlMfgLFNstHXbvBFn9"
+    "SqkxeDHkFLD05ZIgq1/ZSdMQgVAK192QVdjs3w6GLIlZuI5jHdop/Xsx1CIobGvApM4brGvL3KfA"
+    "t8CfEc5t4CfgK4O9q3VJ/GfgXoT7I/CxwWYncgW4SPxpHQUewf/xRBvnJR2k+nbgbwO//UXZsJD0"
+    "i2x4v/742YIPJX1j5P6eew+5kdRZ4D2qkbDK5juDG8CvwA/AF8CnVNPgLarP5lbYXMH/Ae4C3wG3"
+    "gM+Am8AHVG+VrVN9d+B2ht+ohv+XwCeZ/vM/obiVQ++pLe4AAAAASUVORK5CYII="
+)
+_AMMO_ICON_MASK = None
+
+
+def _tinted_mask_icon(mask, color=None):
+    if mask.isNull():
+        return QIcon()
+    image = mask.copy()
+    painter = QPainter(image)
+    painter.setCompositionMode(QPainter.CompositionMode_SourceIn)
+    painter.fillRect(
+        image.rect(),
+        QColor(color) if color else QColor(0, 0, 0),
+    )
+    painter.end()
+    return QIcon(QPixmap.fromImage(image))
+
 
 def _scope_icon_mask():
     global _SCOPE_ICON_MASK
@@ -148,18 +191,24 @@ def _scope_icon_mask():
 
 def _scope_icon(color=None):
     """Иконка прицела: альфа-маска, окрашенная цветом темы."""
-    mask = _scope_icon_mask()
-    if mask.isNull():
-        return QIcon()
-    image = mask.copy()
-    painter = QPainter(image)
-    painter.setCompositionMode(QPainter.CompositionMode_SourceIn)
-    painter.fillRect(
-        image.rect(),
-        QColor(color) if color else QColor(0, 0, 0),
-    )
-    painter.end()
-    return QIcon(QPixmap.fromImage(image))
+    return _tinted_mask_icon(_scope_icon_mask(), color)
+
+
+def _ammo_icon_mask():
+    global _AMMO_ICON_MASK
+    if _AMMO_ICON_MASK is None:
+        image = QImage()
+        image.loadFromData(
+            base64.b64decode(_AMMO_ICON_MASK_B64),
+            "PNG",
+        )
+        _AMMO_ICON_MASK = image
+    return _AMMO_ICON_MASK
+
+
+def _ammo_icon(color=None):
+    """Иконка трёх патронов: альфа-маска, окрашенная цветом темы."""
+    return _tinted_mask_icon(_ammo_icon_mask(), color)
 
 ENTRY_ROLE = Qt.UserRole + 1
 SEARCH_ROLE = Qt.UserRole + 2
@@ -169,6 +218,15 @@ _MISSING = object()
 _PENDING_FETCH = object()
 
 from .tasks import TaskRunnerMixin
+from .weapon_ammo import (
+    AMMO_CLASS_KEY,
+    add_ammo_class_section,
+    is_ammo_entry,
+    is_selectable_ammo_entry,
+    is_weapon_entry,
+    remove_ammo_class_section,
+    weapon_ammo_sections,
+)
 
 log = logging.getLogger(__name__)
 
@@ -533,6 +591,120 @@ def build_scope_rows(variants, entries_by_section):
     return rows
 
 
+def _ammo_display_entry(section, entry):
+    if entry is not None:
+        return entry
+    section = str(section or "")
+    return ItemEntry(section=section, name_text=section)
+
+
+def build_ammo_rows(
+    ammo_entries,
+    active_sections,
+    entries_by_section=None,
+    only_active=False,
+):
+    """Строки окна патронов оружия.
+
+    ``ammo_entries`` — доступные для добавления патроны каталога.
+    Текущие патроны оружия берутся из ``active_sections``; если секция
+    патрона отсутствует в каталоге, строка всё равно показывается, чтобы
+    её можно было удалить. Иконка и карточка переиспользуют уже
+    загруженные секции/изображения окна просмотра предметов.
+    """
+    by_section = {}
+    for key, entry in (entries_by_section or {}).items():
+        if entry is not None:
+            by_section[str(key or "").strip().lower()] = entry
+    for entry in ammo_entries or ():
+        if entry is not None and str(entry.section or "").strip():
+            by_section.setdefault(str(entry.section).lower(), entry)
+
+    active_tokens = []
+    seen_active = set()
+    for raw in active_sections or ():
+        token = str(raw or "").strip()
+        key = token.lower()
+        if not key or key in seen_active:
+            continue
+        seen_active.add(key)
+        active_tokens.append(token)
+
+    if only_active:
+        ordered_entries = [
+            _ammo_display_entry(
+                token,
+                by_section.get(token.lower()),
+            )
+            for token in active_tokens
+        ]
+    else:
+        ordered_entries = sorted(
+            (
+                entry
+                for entry in (ammo_entries or ())
+                if entry is not None
+                and str(entry.section or "").strip()
+            ),
+            key=lambda item: str(item.section).lower(),
+        )
+        known = {
+            str(entry.section).lower() for entry in ordered_entries
+        }
+        for token in active_tokens:
+            key = token.lower()
+            if key in known:
+                continue
+            ordered_entries.append(
+                _ammo_display_entry(token, by_section.get(key))
+            )
+            known.add(key)
+
+    rows = []
+    for entry in ordered_entries:
+        section = str(entry.section or "")
+        entry_key = section.lower()
+        name = (
+            entry.name_text
+            or entry.field("inv_name")
+            or section
+        )
+        name = str(name or section)
+        if name.lower() == entry_key:
+            label = "[%s]" % section
+        else:
+            label = "%s\n[%s]" % (name, section)
+        active = entry_key in seen_active
+        if active:
+            label += "\n• в оружии"
+        tooltip_parts = [
+            "Патрон: [%s]" % section,
+            "В оружии: %s" % ("да" if active else "нет"),
+        ]
+        if name and name.lower() != entry_key:
+            tooltip_parts.insert(1, name)
+        label_text = str(label or "")
+        search_text = " ".join(
+            [
+                _search_text(entry),
+                section,
+                name,
+                label_text,
+                "в оружии" if active else "",
+            ]
+        ).lower()
+        rows.append(
+            _ItemRow(
+                entry=entry,
+                label=label_text,
+                tooltip="\n".join(tooltip_parts),
+                search_text=search_text,
+                kind=(entry.field("kind") or "").strip(),
+            )
+        )
+    return rows
+
+
 class ItemListModel(QAbstractListModel):
     """Лёгкая модель каталога: O(1) на применение готовых строк.
 
@@ -878,6 +1050,7 @@ class ItemViewerFeature(TaskRunnerMixin):
         self._variant_to_base = {}
         self._variant_to_scope = {}
         self._scope_windows = {}
+        self._ammo_windows = {}
         # Цвета ``%c[name]`` читаются в фоне вместе с каталогом.
         self._colors = {}
         # Каталог пересобирается лениво: после инвалидации system.ltx
@@ -1268,6 +1441,11 @@ class ItemViewerFeature(TaskRunnerMixin):
                 window.refresh_theme()
             except Exception:
                 log.exception("Не удалось обновить тему окна прицелов")
+        for window in list(self._ammo_windows.values()):
+            try:
+                window.refresh_theme()
+            except Exception:
+                log.exception("Не удалось обновить тему окна патронов")
 
     def _mark_catalog_stale(self, reason=""):
         """Отметить каталог устаревшим без пересборки в UI-потоке."""
@@ -1296,6 +1474,12 @@ class ItemViewerFeature(TaskRunnerMixin):
 
         for base_key, window in list(self._scope_windows.items()):
             self._scope_windows.pop(base_key, None)
+            try:
+                self.ctx.ui.close_module_window(window.window_key)
+            except Exception:
+                pass
+        for base_key, window in list(self._ammo_windows.items()):
+            self._ammo_windows.pop(base_key, None)
             try:
                 self.ctx.ui.close_module_window(window.window_key)
             except Exception:
@@ -1549,10 +1733,16 @@ class ItemViewerFeature(TaskRunnerMixin):
                     self._tab_id,
                     section,
                 ),
+                has_ammo=self._has_weapon_ammo,
+                on_open_ammo=lambda section: self._open_weapon_ammo(
+                    self._tab_id,
+                    section,
+                ),
             )
 
         self._window.set_catalog(catalog, images, rows)
         self._sync_all_scope_windows()
+        self._sync_all_ammo_windows()
         pending = self._pending_drop_section
         if pending:
             self._pending_drop_section = ""
@@ -1756,6 +1946,174 @@ class ItemViewerFeature(TaskRunnerMixin):
         for base_key in affected:
             self._recompute_scope_group(base_key)
             self._sync_scope_window(base_key)
+
+    # -------------------------------------------------- патроны оружия
+    def _has_weapon_ammo(self, section):
+        canonical = self._canonical_section(section)
+        key = str(canonical or "").strip().lower()
+        if not key:
+            return False
+        return is_weapon_entry(self._entry_by_section.get(key))
+
+    def _ammo_image_for(self, section):
+        text = str(section or "")
+        image = self._images.get(text)
+        if image is None:
+            image = self._images.get(text.lower())
+        return image
+
+    def _catalog_ammo_entries(self):
+        entries = [
+            entry
+            for entry in self._entry_by_section.values()
+            if is_selectable_ammo_entry(entry)
+        ]
+        entries.sort(key=lambda item: str(item.section).lower())
+        return tuple(entries)
+
+    def _ammo_window_key(self, base_section):
+        return "%s:%s" % (
+            WEAPON_AMMO_WINDOW_KEY,
+            str(base_section or "").strip().lower(),
+        )
+
+    def _ammo_rows_for_weapon(self, base_entry, only_active):
+        if base_entry is None:
+            return ()
+        return build_ammo_rows(
+            self._catalog_ammo_entries(),
+            weapon_ammo_sections(base_entry),
+            entries_by_section=self._entry_by_section,
+            only_active=bool(only_active),
+        )
+
+    def _ammo_window_callbacks(self, tab_id, base_section):
+        return {
+            "get_image": self._ammo_image_for,
+            "can_edit": lambda: self._can_edit_tab(tab_id),
+            "on_add_ammo": lambda section: self._change_weapon_ammo(
+                tab_id,
+                base_section,
+                section,
+                add=True,
+            ),
+            "on_remove_ammo": lambda section: self._change_weapon_ammo(
+                tab_id,
+                base_section,
+                section,
+                add=False,
+            ),
+            "on_refresh": self.refresh,
+        }
+
+    def _open_weapon_ammo(self, tab_id, base_section):
+        base_section = self._canonical_section(base_section)
+        base_key = str(base_section or "").strip().lower()
+        base_entry = self._entry_by_section.get(base_key)
+        if not self._has_weapon_ammo(base_section):
+            return False
+        window = self._ammo_windows.get(base_key)
+        if window is None:
+            closed_callback = lambda: self._on_ammo_window_closed(
+                base_key
+            )
+            window = WeaponAmmoWindow(
+                base_section=str(base_entry.section or base_section),
+                theme_color=self.ctx.ui.theme_color,
+                color_defs=self._color_definitions,
+                attach_hints=self._attach_hints,
+                on_closed=closed_callback,
+                **self._ammo_window_callbacks(tab_id, base_section),
+            )
+            self._ammo_windows[base_key] = window
+        self._sync_ammo_window(base_key, base_entry)
+        spec = WindowSpec(
+            key=self._ammo_window_key(base_section),
+            title="Патроны: %s" % base_section,
+            kind="floating",
+            state_key=WEAPON_AMMO_WINDOW_KEY,
+        )
+        if not self.ctx.ui.open_window(spec, window):
+            self._ammo_windows.pop(base_key, None)
+            return False
+        return True
+
+    def _on_ammo_window_closed(self, base_key):
+        self._ammo_windows.pop(str(base_key or "").lower(), None)
+
+    def _sync_ammo_window(self, base_key, base_entry=None):
+        base_key = str(base_key or "").strip().lower()
+        window = self._ammo_windows.get(base_key)
+        if window is None:
+            return
+        if base_entry is None:
+            base_entry = self._entry_by_section.get(base_key)
+        if base_entry is None or not is_weapon_entry(base_entry):
+            self._ammo_windows.pop(base_key, None)
+            try:
+                self.ctx.ui.close_module_window(window.window_key)
+            except Exception:
+                pass
+            return
+        active = weapon_ammo_sections(base_entry)
+        window.set_ammo_data(
+            str(base_entry.section or window.base_section),
+            base_entry,
+            active,
+            self._ammo_rows_for_weapon(base_entry, True),
+            self._ammo_rows_for_weapon(base_entry, False),
+        )
+
+    def _sync_all_ammo_windows(self):
+        for base_key in list(self._ammo_windows):
+            self._sync_ammo_window(base_key)
+
+    def _refresh_ammo_for_section(self, section, entry):
+        section_key = str(section or "").strip().lower()
+        if not section_key:
+            return
+        window = self._ammo_windows.get(section_key)
+        if window is not None:
+            self._sync_ammo_window(section_key, entry)
+            return
+        if entry is not None and is_ammo_entry(entry):
+            self._sync_all_ammo_windows()
+
+    def _change_weapon_ammo(
+        self,
+        tab_id,
+        base_section,
+        ammo_section,
+        add=True,
+    ):
+        if not self._can_edit_tab(tab_id):
+            return False
+        base_entry = self._entry_by_section.get(
+            str(base_section or "").strip().lower()
+        )
+        if base_entry is None or not is_weapon_entry(base_entry):
+            return False
+        current = base_entry.field(AMMO_CLASS_KEY) or ""
+        if add:
+            new_value, changed = add_ammo_class_section(
+                current,
+                ammo_section,
+            )
+        else:
+            new_value, changed = remove_ammo_class_section(
+                current,
+                ammo_section,
+            )
+        if not changed:
+            return False
+        return bool(
+            self._apply_field(
+                tab_id,
+                str(base_entry.section or base_section),
+                AMMO_CLASS_KEY,
+                new_value,
+            )
+        )
 
     # -------------------------------------------------- редактирование
     def _apply_context(self, context):
@@ -2259,6 +2617,7 @@ class ItemViewerFeature(TaskRunnerMixin):
         if entry is not None and section:
             self._entry_by_section[section.lower()] = entry
         self._refresh_scopes_for_section(section, entry)
+        self._refresh_ammo_for_section(section, entry)
         if (
             self._window is not None
             and section.lower() not in self._variant_to_base
@@ -2582,6 +2941,11 @@ class ItemViewerFeature(TaskRunnerMixin):
             sync_fetch=not background,
             has_scopes=self._has_weapon_scopes,
             on_open_scopes=lambda value: self._open_weapon_scopes(
+                tab_id,
+                value,
+            ),
+            has_ammo=self._has_weapon_ammo,
+            on_open_ammo=lambda value: self._open_weapon_ammo(
                 tab_id,
                 value,
             ),
@@ -4173,6 +4537,8 @@ class ItemCardView(QWidget):
         sync_fetch=True,
         on_open_scopes=None,
         has_scopes=None,
+        on_open_ammo=None,
+        has_ammo=None,
         meta_formatter=None,
         edit_keys=True,
         allow_missing_edit=False,
@@ -4198,6 +4564,8 @@ class ItemCardView(QWidget):
         self._on_open_text_source = on_open_text_source
         self._on_open_scopes = on_open_scopes
         self._has_scopes = has_scopes
+        self._on_open_ammo = on_open_ammo
+        self._has_ammo = has_ammo
         self._meta_formatter = meta_formatter
         self._edit_keys = bool(edit_keys)
         self._allow_missing_edit = bool(allow_missing_edit)
@@ -4258,6 +4626,15 @@ class ItemCardView(QWidget):
             )
         title_box.addWidget(self.source_label)
         top.addLayout(title_box, 1)
+
+        self.ammo_btn = QToolButton()
+        self.ammo_btn.setToolTip("Патроны оружия")
+        self.ammo_btn.setAutoRaise(True)
+        self.ammo_btn.setIconSize(QSize(24, 24))
+        self.ammo_btn.setIcon(_ammo_icon(self._palette("text")))
+        self.ammo_btn.clicked.connect(self._open_ammo)
+        self.ammo_btn.setVisible(False)
+        top.addWidget(self.ammo_btn)
 
         self.scopes_btn = QToolButton()
         self.scopes_btn.setToolTip("Прицелы оружия")
@@ -4506,6 +4883,7 @@ class ItemCardView(QWidget):
     def refresh_theme(self):
         border = self._palette("border")
         accent = self._palette("accent")
+        self.ammo_btn.setIcon(_ammo_icon(self._palette("text")))
         self.scopes_btn.setIcon(_scope_icon(self._palette("text")))
         self.name_label.set_theme_colors(border, accent)
         self.description_label.set_theme_colors(border, accent)
@@ -4612,6 +4990,7 @@ class ItemCardView(QWidget):
         self.icon_label.setPixmap(self._detail_pixmap(image))
 
         self.section_label.setText("[%s]" % entry.section)
+        self._update_ammo_button(entry.section)
         self._update_scopes_button(entry.section)
 
         name_source = getattr(entry, "name_source", None)
@@ -4849,6 +5228,7 @@ class ItemCardView(QWidget):
             self.save_btn,
             self.open_doc_btn,
             self.open_tab_btn,
+            self.ammo_btn,
             self.scopes_btn,
         )
         for widget in widgets:
@@ -4931,6 +5311,7 @@ class ItemCardView(QWidget):
     def _clear_details(self):
         self._populating_text = True
         try:
+            self.ammo_btn.setVisible(False)
             self.scopes_btn.setVisible(False)
             self.icon_label.clear()
             self.section_label.setText("—")
@@ -5181,6 +5562,24 @@ class ItemCardView(QWidget):
     def redo(self):
         self._redo()
 
+    def _update_ammo_button(self, section):
+        visible = False
+        if self._on_open_ammo is not None and self._has_ammo is not None:
+            try:
+                visible = bool(self._has_ammo(section))
+            except Exception:
+                visible = False
+        self.ammo_btn.setVisible(visible)
+
+    def _open_ammo(self):
+        if self._on_open_ammo is None:
+            return
+        section = (
+            self._entry.section if self._entry is not None else self._section
+        )
+        if section:
+            self._on_open_ammo(section)
+
     def _update_scopes_button(self, section):
         visible = False
         if self._on_open_scopes is not None and self._has_scopes is not None:
@@ -5262,6 +5661,8 @@ class ItemViewerWindow(QDialog):
         on_request_entry=None,
         has_scopes=None,
         on_open_scopes=None,
+        has_ammo=None,
+        on_open_ammo=None,
         parent=None,
     ):
         super().__init__(parent)
@@ -5295,6 +5696,8 @@ class ItemViewerWindow(QDialog):
         self._on_request_entry = on_request_entry
         self._has_scopes = has_scopes
         self._on_open_scopes = on_open_scopes
+        self._has_ammo = has_ammo
+        self._on_open_ammo = on_open_ammo
 
         self._catalog = None
         self._variant_to_base = {}
@@ -5434,6 +5837,8 @@ class ItemViewerWindow(QDialog):
             sync_fetch=not self._defer_entry_refresh,
             has_scopes=self._has_scopes,
             on_open_scopes=self._on_open_scopes,
+            has_ammo=self._has_ammo,
+            on_open_ammo=self._on_open_ammo,
         )
         splitter.addWidget(self.card)
 
@@ -6171,6 +6576,464 @@ class WeaponScopesWindow(QDialog):
             self.card.refresh(self._current_entry)
         else:
             self.card.refresh()
+
+    def closeEvent(self, event):
+        super().closeEvent(event)
+        if event.isAccepted() and callable(self._on_closed):
+            self._on_closed()
+
+    def refresh_theme(self):
+        self._placeholder = _placeholder_pixmap(
+            self._palette("text_muted")
+        )
+        self.model.clear_icons()
+        self.card.refresh_theme()
+        self.update()
+
+    def _palette(self, name, fallback=None):
+        try:
+            value = self._theme_color(name)
+        except Exception:
+            value = None
+        return value or fallback or ""
+
+
+class WeaponAmmoWindow(QDialog):
+    """Окно патронов одного оружия: добавление и удаление из ammo_class."""
+
+    def __init__(
+        self,
+        base_section="",
+        theme_color=None,
+        color_defs=None,
+        attach_hints=None,
+        get_image=None,
+        can_edit=None,
+        on_add_ammo=None,
+        on_remove_ammo=None,
+        on_refresh=None,
+        on_closed=None,
+        parent=None,
+    ):
+        super().__init__(parent)
+
+        self.base_section = str(base_section or "")
+        self.window_key = "%s:%s" % (
+            WEAPON_AMMO_WINDOW_KEY,
+            self.base_section.lower(),
+        )
+        self._theme_color = theme_color or (
+            lambda name, fallback=None: fallback
+        )
+        self._color_defs = color_defs if color_defs is not None else {}
+        self._attach_hints = attach_hints
+        self._get_image = get_image
+        self._can_edit = can_edit or (lambda: False)
+        self._on_add_ammo = on_add_ammo
+        self._on_remove_ammo = on_remove_ammo
+        self._on_refresh = on_refresh
+        self._on_closed = on_closed
+        self._base_entry = None
+        self._active_sections = ()
+        self._active_rows = []
+        self._all_rows = []
+        self._current_entry = None
+        self._busy = False
+        self._updating = False
+        self._filter_timer = QTimer(self)
+        self._filter_timer.setSingleShot(True)
+        self._filter_timer.setInterval(DEFAULT_SEARCH_DELAY_MS)
+        self._filter_timer.timeout.connect(self._apply_filter_now)
+        self._placeholder = _placeholder_pixmap(
+            self._palette("text_muted")
+        )
+
+        self.setWindowTitle("Патроны: %s" % self.base_section)
+        self.resize(1180, 760)
+
+        layout = QVBoxLayout(self)
+        self.info_label = QLabel("Загрузка патронов…")
+        self.info_label.setWordWrap(True)
+        self.info_label.setProperty("role", "muted")
+        layout.addWidget(self.info_label)
+
+        filter_row = QHBoxLayout()
+        filter_row.addWidget(QLabel("Фильтр:"))
+        self.filter_edit = QLineEdit()
+        self.filter_edit.setPlaceholderText(
+            "название патрона, секция патрона…"
+        )
+        self.filter_edit.setClearButtonEnabled(True)
+        self.filter_edit.textChanged.connect(self._schedule_filter)
+        filter_row.addWidget(self.filter_edit, 1)
+        layout.addLayout(filter_row)
+
+        options_row = QHBoxLayout()
+        self.all_chk = QCheckBox("Показывать все патроны")
+        self.all_chk.setToolTip(
+            "Показать все патроны каталога, чтобы добавить новые"
+        )
+        self.all_chk.toggled.connect(self._on_mode_changed)
+        options_row.addWidget(self.all_chk)
+        options_row.addStretch(1)
+        layout.addLayout(options_row)
+
+        splitter = QSplitter(Qt.Horizontal)
+        self.model = ItemListModel(self)
+        self.model.set_icon_provider(self._gallery_icon)
+        self.proxy = ItemFilterProxy(self)
+        self.proxy.setSourceModel(self.model)
+
+        self.list_view = QListView()
+        self.list_view.setModel(self.proxy)
+        self.list_view.setViewMode(QListView.IconMode)
+        self.list_view.setResizeMode(QListView.Adjust)
+        self.list_view.setMovement(QListView.Static)
+        self.list_view.setIconSize(
+            QSize(GALLERY_ICON_SIZE, GALLERY_ICON_SIZE)
+        )
+        self.list_view.setGridSize(QSize(128, 146))
+        self.list_view.setWordWrap(True)
+        self.list_view.setUniformItemSizes(True)
+        self.list_view.setSpacing(4)
+        self.list_view.setSelectionMode(
+            QAbstractItemView.SingleSelection
+        )
+        self.list_view.selectionModel().currentChanged.connect(
+            self._on_current_changed
+        )
+        splitter.addWidget(self.list_view)
+
+        self.card = ItemCardView(
+            get_entry=self._live_entry,
+            get_image=self._card_image,
+            can_edit=lambda: False,
+            theme_color=self._theme_color,
+            color_defs=self._color_defs,
+            attach_hints=self._attach_hints,
+            preview=True,
+            defer_field_refresh=True,
+            meta_formatter=self._ammo_meta,
+            edit_keys=False,
+        )
+        splitter.addWidget(self.card)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([420, 720])
+        layout.addWidget(splitter, 1)
+
+        buttons = QHBoxLayout()
+        self.add_btn = QPushButton("Добавить в оружие")
+        self.add_btn.setToolTip(
+            "Добавить выбранный патрон в ammo_class оружия"
+        )
+        self.add_btn.clicked.connect(self._add_current)
+        self.add_btn.setEnabled(False)
+        buttons.addWidget(self.add_btn)
+
+        self.remove_btn = QPushButton("Удалить из оружия")
+        self.remove_btn.setToolTip(
+            "Убрать выбранный патрон из ammo_class оружия"
+        )
+        self.remove_btn.clicked.connect(self._remove_current)
+        self.remove_btn.setEnabled(False)
+        buttons.addWidget(self.remove_btn)
+
+        buttons.addStretch(1)
+        self.refresh_btn = QPushButton("Обновить")
+        self.refresh_btn.setToolTip("Обновить каталог")
+        self.refresh_btn.clicked.connect(self._refresh)
+        buttons.addWidget(self.refresh_btn)
+        close_btn = QPushButton("Закрыть")
+        close_btn.clicked.connect(self.close)
+        buttons.addWidget(close_btn)
+        layout.addLayout(buttons)
+
+    # -------------------------------------------------- наполнение
+    def set_ammo_data(
+        self,
+        base_section,
+        base_entry,
+        active_sections,
+        active_rows,
+        all_rows,
+    ):
+        self.base_section = str(base_section or self.base_section)
+        self.window_key = "%s:%s" % (
+            WEAPON_AMMO_WINDOW_KEY,
+            self.base_section.lower(),
+        )
+        self.setWindowTitle("Патроны: %s" % self.base_section)
+        self._base_entry = base_entry
+        self._active_sections = tuple(active_sections or ())
+        self._active_rows = list(active_rows or ())
+        self._all_rows = list(all_rows or ())
+        self._busy = False
+
+        base_name = (
+            getattr(base_entry, "name_text", "")
+            if base_entry is not None
+            else ""
+        )
+        if not base_name and base_entry is not None:
+            base_name = base_entry.field("inv_name") or ""
+        info = (
+            "Оружие: [%s] • в оружии: %d • в каталоге: %d"
+            % (
+                self.base_section,
+                len(self._active_sections),
+                len(self._all_rows),
+            )
+        )
+        if base_name and str(base_name).lower() != self.base_section.lower():
+            info += "\n%s" % base_name
+        self.info_label.setText(info)
+
+        previous = (
+            self._current_entry.section
+            if self._current_entry is not None
+            else ""
+        )
+        self._apply_rows(previous)
+
+    def _visible_rows(self):
+        if self.all_chk.isChecked():
+            return self._all_rows
+        return self._active_rows
+
+    def _apply_rows(self, previous=""):
+        rows = self._visible_rows()
+        self._filter_timer.stop()
+        self._updating = True
+        self.list_view.setUpdatesEnabled(False)
+        try:
+            self.model.set_rows(rows)
+            self.proxy.set_filters(self.filter_edit.text(), None)
+            row = self._restore_or_first(previous)
+            self._current_entry = row.entry if row is not None else None
+        finally:
+            self.list_view.setUpdatesEnabled(True)
+            self._updating = False
+        self._apply_current_card()
+
+    def _live_entry(self):
+        return self._current_entry
+
+    def _card_image(self, section):
+        if self._get_image is None:
+            return None
+        try:
+            return self._get_image(section)
+        except Exception:
+            return None
+
+    def _gallery_icon(self, section):
+        image = self._card_image(section)
+        return QIcon(self._gallery_pixmap(image))
+
+    def _gallery_pixmap(self, image):
+        if image is None or image.isNull():
+            return self._placeholder
+        pixmap = QPixmap.fromImage(image)
+        if (
+            pixmap.width() > GALLERY_ICON_SIZE
+            or pixmap.height() > GALLERY_ICON_SIZE
+        ):
+            pixmap = pixmap.scaled(
+                GALLERY_ICON_SIZE,
+                GALLERY_ICON_SIZE,
+                Qt.KeepAspectRatio,
+                Qt.SmoothTransformation,
+            )
+        return pixmap
+
+    def _active_keys(self):
+        return {
+            str(section).strip().lower()
+            for section in self._active_sections
+            if str(section).strip()
+        }
+
+    def _ammo_meta(self, entry):
+        section = str(entry.section or "")
+        in_weapon = section.lower() in self._active_keys()
+        text = "Патрон: [%s]\nВ оружии: %s" % (
+            section,
+            "да" if in_weapon else "нет",
+        )
+        if self.base_section:
+            text += "\nОружие: [%s]" % self.base_section
+        return text
+
+    # -------------------------------------------------- выбор и фильтр
+    def _row_from_index(self, index):
+        if index is None or not index.isValid():
+            return None
+        source = self.proxy.mapToSource(index)
+        return self.model.row_at(source.row())
+
+    def _restore_or_first(self, previous=""):
+        index = None
+        if previous:
+            row_index = self.model.index_of(previous)
+            if row_index >= 0:
+                candidate = self.proxy.mapFromSource(
+                    self.model.index(row_index, 0)
+                )
+                if candidate.isValid():
+                    index = candidate
+        if index is None and self.proxy.rowCount() > 0:
+            index = self.proxy.index(0, 0)
+        if index is not None and index.isValid():
+            self.list_view.setCurrentIndex(index)
+        else:
+            self._current_entry = None
+            self.card.set_section(None, None)
+        return self._row_from_index(index)
+
+    def _apply_current_card(self):
+        if self._current_entry is None:
+            self.card.set_section(None, None)
+        else:
+            self.card.set_section(
+                self._current_entry.section,
+                self._current_entry,
+            )
+        self._update_buttons()
+
+    def select_section(self, section) -> bool:
+        row_index = self.model.index_of(section)
+        if row_index < 0:
+            return False
+        source_index = self.model.index(row_index, 0)
+        index = self.proxy.mapFromSource(source_index)
+        if not index.isValid():
+            return False
+        self.list_view.setCurrentIndex(index)
+        self.list_view.scrollTo(index)
+        return True
+
+    def _on_current_changed(self, current, _previous):
+        if self._updating:
+            return
+        row = self._row_from_index(current)
+        if row is None:
+            self._current_entry = None
+            self.card.set_section(None, None)
+            self._update_buttons()
+            return
+        if row.entry is self._current_entry:
+            return
+        self._current_entry = row.entry
+        self.card.set_section(row.entry.section, row.entry)
+        self._update_buttons()
+
+    def _schedule_filter(self, _text):
+        self._filter_timer.start()
+
+    def _apply_filter_now(self):
+        previous = (
+            self._current_entry.section
+            if self._current_entry is not None
+            else ""
+        )
+        self._updating = True
+        self.list_view.setUpdatesEnabled(False)
+        try:
+            self.proxy.set_filters(self.filter_edit.text(), None)
+            row = self._restore_or_first(previous)
+            self._current_entry = row.entry if row is not None else None
+        finally:
+            self.list_view.setUpdatesEnabled(True)
+            self._updating = False
+        self._apply_current_card()
+
+    def _on_mode_changed(self, _checked):
+        previous = (
+            self._current_entry.section
+            if self._current_entry is not None
+            else ""
+        )
+        self._filter_timer.stop()
+        self._apply_rows(previous)
+
+    # -------------------------------------------------- действия
+    def _is_editable(self):
+        try:
+            return bool(self._can_edit())
+        except Exception:
+            return False
+
+    def _update_buttons(self):
+        entry = self._current_entry
+        section = (
+            str(entry.section).strip().lower()
+            if entry is not None
+            else ""
+        )
+        in_weapon = bool(section and section in self._active_keys())
+        editable = self._is_editable() and not self._busy
+        self.add_btn.setEnabled(
+            bool(
+                section
+                and not in_weapon
+                and editable
+                and self._on_add_ammo is not None
+            )
+        )
+        self.remove_btn.setEnabled(
+            bool(
+                section
+                and in_weapon
+                and editable
+                and self._on_remove_ammo is not None
+            )
+        )
+
+    def _set_busy(self, busy):
+        self._busy = bool(busy)
+        self._update_buttons()
+
+    def _add_current(self):
+        if self._current_entry is None or self._on_add_ammo is None:
+            return
+        section = str(self._current_entry.section or "")
+        if not section:
+            return
+        self._set_busy(True)
+        try:
+            started = bool(self._on_add_ammo(section))
+        except Exception:
+            started = False
+        if not started:
+            self._set_busy(False)
+
+    def _remove_current(self):
+        if self._current_entry is None or self._on_remove_ammo is None:
+            return
+        section = str(self._current_entry.section or "")
+        if not section:
+            return
+        self._set_busy(True)
+        try:
+            started = bool(self._on_remove_ammo(section))
+        except Exception:
+            started = False
+        if not started:
+            self._set_busy(False)
+
+    def _refresh(self):
+        if self._on_refresh is not None:
+            self._on_refresh()
+
+    # -------------------------------------------------- события
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._current_entry is not None:
+            self.card.refresh(self._current_entry)
+        else:
+            self.card.refresh()
+        self._update_buttons()
 
     def closeEvent(self, event):
         super().closeEvent(event)

@@ -92,6 +92,14 @@
     },
     {
       "module": "src/modules/item_browser/item_viewer.py",
+      "class": "WeaponAmmoWindow",
+      "owner": "item_browser",
+      "kind": "floating",
+      "spec_key": "item_browser.weapon_ammo",
+      "state_key": "item_browser.weapon_ammo"
+    },
+    {
+      "module": "src/modules/item_browser/item_viewer.py",
       "class": "CreateItemDialog",
       "owner": "item_browser",
       "kind": "dialog",
