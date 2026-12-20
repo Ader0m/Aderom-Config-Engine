@@ -50,7 +50,7 @@ class ResolveServices:
 
     @heavy_operation("ResolveServices.assemble_resolved")
     def assemble_resolved(self, root_path, forest, config_dir, log=None,
-                          overlay=None):
+                          overlay=None, include_sections=False):
         """Чистый резолв + построчный маппинг владельцев."""
         return self.resolver.assemble_resolved(
             root_path,
@@ -58,6 +58,7 @@ class ResolveServices:
             config_dir,
             log=log,
             overlay=overlay,
+            include_sections=include_sections,
         )
 
     def invalidate_cache(self):

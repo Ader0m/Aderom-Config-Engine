@@ -36,6 +36,9 @@ from .models import (
     ResolvedEditsHandle,
     ResolvedFieldEdit,
     ResolvedLineEdit,
+    ResolvedLtxResult,
+    ResolvedSection,
+    ResolvedSectionValue,
     XmlResolveResult,
 )
 from .tabs import make_tab_id, normalize_document_format
@@ -51,6 +54,9 @@ __all__ = [
     "ResolvedEditsHandle",
     "ResolvedFieldEdit",
     "ResolvedLineEdit",
+    "ResolvedLtxResult",
+    "ResolvedSection",
+    "ResolvedSectionValue",
     "XmlResolveResult",
     "EngineTextRun",
     "LtxDocument",

@@ -22,7 +22,7 @@
 ## Манифест
 
 - `id`: `item_browser`
-- `sdk.min`: `0.27.0`
+- `sdk.min`: `0.28.0`
 - `requires`: нет
 - `needs`: нет
 - `enabled_by_default`: `true`

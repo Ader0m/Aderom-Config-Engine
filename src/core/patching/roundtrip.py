@@ -401,6 +401,15 @@ class PatchRoundTripVerifier:
             and change.section
             and change.key
         }
+        planned_added_values = {
+            (_section_key(change.section), _key(change.key)): _norm(
+                change.new_value
+            )
+            for change in plan.changes
+            if change.kind in ("add_key", "set_key")
+            and change.section
+            and change.key
+        }
         expected_changed_keys = {
             (_section_key(change.section), _key(change.key))
             for change in plan.changes
@@ -440,13 +449,14 @@ class PatchRoundTripVerifier:
                     current.append(parent)
             expected_parents[section] = tuple(dict.fromkeys(current))
 
-        def _parent_edges(section):
-            """Все рёбра section -> ... -> предок в baseline-цепочке."""
+        def _parent_edges(section, parent_map=None):
+            """Все рёбра section -> ... -> предок в цепочке наследования."""
+            source_edges = parents if parent_map is None else parent_map
             edges = []
             seen = set()
             stack = [
                 (section, parent)
-                for parent in parents.get(section, ())
+                for parent in source_edges.get(section, ())
             ]
             while stack:
                 child, parent = stack.pop()
@@ -456,7 +466,7 @@ class PatchRoundTripVerifier:
                 edges.append((child, parent))
                 stack.extend(
                     (parent, grand)
-                    for grand in parents.get(parent, ())
+                    for grand in source_edges.get(parent, ())
                 )
             return edges
 
@@ -469,6 +479,34 @@ class PatchRoundTripVerifier:
                 if parent in expected_deleted_sections:
                     return True
                 if (parent, key) in expected_deleted_keys:
+                    return True
+            return False
+
+        def _added_by_parent(section, key):
+            """Ключ пришёл в наследника из запланированной правки предка.
+
+            Сверяем и значение: если потомок получил тот же ключ с другим
+            значением, это уже не наследование, а незапланированная
+            локальная правка.
+            """
+            actual = _norm(after.get(section, {}).get(key))
+            inherited = None
+            has_inherited = False
+            for parent in reversed(after_parents.get(section, ())):
+                if parent and key in after.get(parent, {}):
+                    inherited = after[parent][key]
+                    has_inherited = True
+                    break
+            if not has_inherited or _norm(inherited) != actual:
+                return False
+            for _child, parent in _parent_edges(
+                section,
+                after_parents,
+            ):
+                planned_key = (parent, key)
+                if planned_key not in allowed_added_keys:
+                    continue
+                if planned_added_values.get(planned_key) == actual:
                     return True
             return False
 
@@ -538,6 +576,8 @@ class PatchRoundTripVerifier:
                 )
             for key in sorted(added):
                 if (name, key) in allowed_added_keys:
+                    continue
+                if _added_by_parent(name, key):
                     continue
                 issues.append(
                     PatchIssue(

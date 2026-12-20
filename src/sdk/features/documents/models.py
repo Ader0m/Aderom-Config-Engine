@@ -70,6 +70,64 @@ class XmlResolveResult:
     line_sources: tuple[LineSource, ...] = field(default_factory=tuple)
 
 @dataclass(frozen=True)
+class ResolvedSectionValue:
+    """Эффективное значение секции resolved-LTX с происхождением.
+
+    ``source_section`` — секция, объявившая победившее значение.
+    ``parent`` — непосредственный родитель, через которого значение пришло
+    (пусто для локального значения без одноимённого ключа у родителей).
+    ``chain`` — упорядоченная цепочка секций-объявителей из каскада
+    наследования (несколько родителей перезаписывают друг друга по порядку).
+    """
+
+    key: str
+    value: str = ""
+    source_section: str = ""
+    parent: str = ""
+    chain: tuple[str, ...] = field(default_factory=tuple)
+
+
+@dataclass(frozen=True)
+class ResolvedSection:
+    """Разрешённая секция: упорядоченные родители и эффективные значения."""
+
+    name: str
+    parents: tuple[str, ...] = field(default_factory=tuple)
+    values: tuple[ResolvedSectionValue, ...] = field(default_factory=tuple)
+
+
+@dataclass(frozen=True)
+class ResolvedLtxResult:
+    """Результат ``assemble_resolved``: текст, источники и секции.
+
+    Итерируется как прежняя пара ``(text, line_sources)``; структура секций
+    доступна в ``sections`` (ADR-67, SDK 0.28.0).
+    """
+
+    text: str = ""
+    line_sources: tuple = field(default_factory=tuple)
+    sections: tuple[ResolvedSection, ...] = field(default_factory=tuple)
+
+    def __iter__(self):
+        yield self.text
+        yield self.line_sources
+
+    def __len__(self):
+        return 2
+
+    def __getitem__(self, index):
+        return (self.text, self.line_sources)[index]
+
+    def section(self, name: str) -> Optional[ResolvedSection]:
+        """Найти разрешённую секцию по имени без учёта регистра."""
+        wanted = str(name or "").strip().lower()
+        for section in self.sections:
+            if str(section.name).lower() == wanted:
+                return section
+        return None
+
+
+@dataclass(frozen=True)
 class ResolvedDraftInfo:
     """Черновик resolved-файла активного проекта."""
 

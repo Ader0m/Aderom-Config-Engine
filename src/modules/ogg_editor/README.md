@@ -20,7 +20,7 @@
 ## Манифест
 
 - `id`: `ogg_editor`
-- `sdk.min`: `0.27.0`
+- `sdk.min`: `0.28.0`
 - `requires`: `base`
 - `needs`: `section.graph`
 - `optional_needs`: `item.section.dragdrop`

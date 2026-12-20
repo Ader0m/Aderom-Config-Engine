@@ -205,6 +205,7 @@ class LtxOverrideService:
                         baseline_text,
                         edited_text,
                         line_sources,
+                        allow_key_insertions=True,
                     ).changes
                 )
 
@@ -296,7 +297,7 @@ class LtxOverrideService:
                 return (None, None)
 
             for change in resolved_changes:
-                if change.kind != "value":
+                if change.kind not in ("value", "add_key"):
                     warnings.append(
                         PatchIssue(
                             code="ltx_override_structural",
@@ -342,6 +343,114 @@ class LtxOverrideService:
                 section = str(change.section)
                 source = change.source
                 source_kind = getattr(source, "kind", None)
+
+                if change.kind == "add_key":
+                    winner, winner_source = section_winner_for(
+                        section,
+                        change.header_source,
+                        change.header_line_number,
+                    )
+                    if winner is not None:
+                        winner = Path(winner)
+                        winner_document = document_for(winner)
+                        if (
+                            winner_document is None
+                            or winner_document.section(section) is None
+                        ):
+                            winner = None
+                            winner_source = None
+                    if winner is not None:
+                        replacements.setdefault(winner, {})
+                        source_by_winner.setdefault(
+                            winner,
+                            winner_source or change.header_source,
+                        )
+                        section_inserts.setdefault(
+                            winner,
+                            {},
+                        ).setdefault(section, []).append(
+                            change.new_line
+                        )
+                        if getattr(winner_source, "kind", None) == "patch":
+                            warnings.append(
+                                PatchIssue(
+                                    code="ltx_override_dltx_patch_winner",
+                                    message=(
+                                        "Строка %d: победитель — "
+                                        "DLTX-патч '%s'. Опасный режим "
+                                        "Override перезапишет этот патч "
+                                        "своим файлом."
+                                        % (
+                                            change.line_number,
+                                            getattr(
+                                                winner_source,
+                                                "display",
+                                                "",
+                                            )
+                                            or getattr(
+                                                winner_source,
+                                                "path",
+                                                "?",
+                                            ),
+                                        )
+                                    ),
+                                    severity="warning",
+                                    section=section,
+                                    key=key,
+                                )
+                            )
+                        semantic_changes[
+                            (section.lower(), key.lower())
+                        ] = DocumentChange(
+                            kind="add_key",
+                            section=section,
+                            key=key,
+                            old_value=None,
+                            new_value=value,
+                            risk="confirm",
+                            line_after=0,
+                            note="Добавлено в [%s] файла %s"
+                            % (section, winner.name),
+                        )
+                        continue
+
+                    fallback_change = DocumentChange(
+                        kind="add_key",
+                        section=section,
+                        key=key,
+                        old_value=None,
+                        new_value=value,
+                        risk="confirm",
+                        note=(
+                            "DLTX-фолбэк: секция не найдена в "
+                            "файлах-победителях"
+                        ),
+                    )
+                    delta_changes[
+                        (section.lower(), key.lower())
+                    ] = fallback_change
+                    semantic_changes[
+                        (section.lower(), key.lower())
+                    ] = fallback_change
+                    warnings.append(
+                        PatchIssue(
+                            code="ltx_override_dltx_fallback",
+                            message=(
+                                "Строка %d: [%s] %s — ключ добавлен "
+                                "DLTX-патчем: секция не найдена в "
+                                "файлах-победителях"
+                                % (
+                                    change.line_number,
+                                    section,
+                                    key,
+                                )
+                            ),
+                            severity="warning",
+                            section=section,
+                            key=key,
+                        )
+                    )
+                    continue
 
                 if source is None:
                     warnings.append(

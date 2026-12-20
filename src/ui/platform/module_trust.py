@@ -9,6 +9,7 @@
 
 SHIPPED_MODULE_IDS = frozenset({
     "base",
+    "death_loot",
     "item_browser",
     "ogg_editor",
 })

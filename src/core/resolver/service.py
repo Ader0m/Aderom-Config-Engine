@@ -608,7 +608,7 @@ class ResolverService:
 
     @heavy_operation("ResolverService.assemble_resolved")
     def assemble_resolved(self, root_path, forest, config_dir, log=None,
-                          key=None, overlay=None):
+                          key=None, overlay=None, include_sections=False):
         adapter = self._ensure_adapter(forest, config_dir)
         if adapter is None:
             raise RuntimeError("Resolver4.py не найден")
@@ -631,6 +631,7 @@ class ResolverService:
                         sm,
                         abs_map,
                         overlay,
+                        bool(include_sections),
                     )],
                     chunksize=1,
                     label="Резолв LTX",
@@ -640,6 +641,8 @@ class ResolverService:
             if supports_overlay:
                 kwargs["overlay"] = overlay
                 kwargs["log"] = log
+            if include_sections:
+                kwargs["include_sections"] = True
             return adapter.assemble_resolved(
                 root_path,
                 sm,
@@ -650,8 +653,9 @@ class ResolverService:
         if key is not None:
             return self._cache_call_key(key, root_path, compute, log=log)
 
+        cache_kind = "resolved.sections" if include_sections else "resolved"
         return self._cache_call(
-            "resolved",
+            cache_kind,
             root_path,
             forest,
             config_dir,

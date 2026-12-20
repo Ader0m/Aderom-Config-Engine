@@ -68,6 +68,8 @@ class Palette:
     accent_amber: str = "#CCA700"   # WARN
     accent_red: str = "#F14C4C"     # ERROR
     accent_green: str = "#3FA34D"   # успешные/новые изменения
+    # Ссылки: тёмно-сиреневый Visual Studio 2022 Dark+ (#C586C0).
+    link: str = "#C586C0"
 
     # ============ Выделение / hover ============
     selection: str = "#2E436E"

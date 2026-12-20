@@ -164,7 +164,7 @@ class PublicWriteContractTest(unittest.TestCase):
         self.assertTrue(
             hasattr(ProjectApiAdapter, "save_project_asset")
         )
-        self.assertEqual(SDK_VERSION, "0.27.0")
+        self.assertEqual(SDK_VERSION, "0.28.0")
 
     def test_modules_have_no_local_save_queues_or_old_writers(self):
         forbidden_text = (
@@ -186,7 +186,7 @@ class PublicWriteContractTest(unittest.TestCase):
         self.assertEqual(offenders, [])
 
     def test_builtin_modules_require_current_sdk(self):
-        for name in ("base", "item_browser", "ogg_editor"):
+        for name in ("base", "death_loot", "item_browser", "ogg_editor"):
             manifest = json.loads(
                 (SRC / "modules" / name / "module.json").read_text(
                     encoding="utf-8"
@@ -194,7 +194,7 @@ class PublicWriteContractTest(unittest.TestCase):
             )
             self.assertEqual(
                 manifest["sdk"]["min"],
-                "0.27.0",
+                "0.28.0",
                 name,
             )
 

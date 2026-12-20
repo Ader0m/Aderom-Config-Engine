@@ -58,13 +58,23 @@ class ResolvedLineChange:
     section: Optional[str] = None
     key: Optional[str] = None
     source: object = None
-    kind: str = "value"      # value | structural | unsupported
+    kind: str = "value"      # value | add_key | structural | unsupported
     note: str = ""
+    header_source: object = None
+    header_line_number: int = 0
 
     @property
     def is_value_change(self) -> bool:
         return (
             self.kind == "value"
+            and bool(self.section)
+            and bool(self.key)
+        )
+
+    @property
+    def is_added_key(self) -> bool:
+        return (
+            self.kind == "add_key"
             and bool(self.section)
             and bool(self.key)
         )
@@ -160,10 +170,27 @@ def _format_change(change: ResolvedLineChange) -> str:
     return "%s: изменение структуры resolved-текста не поддержано" % prefix
 
 
+def _section_header_line(old_lines, section, before_index):
+    """Номер строки заголовка секции до точки вставки (1-based)."""
+    wanted = str(section or "").strip().lower()
+    if not wanted:
+        return 0
+    index = min(max(int(before_index or 0), 0), len(old_lines)) - 1
+    while index >= 0:
+        clean = strip_comments(old_lines[index]).strip()
+        header = parse_section_header(clean)
+        if header is not None and header[1].lower() == wanted:
+            return index + 1
+        index -= 1
+    return 0
+
+
 def analyze_resolved_changes(
     original_text: str,
     edited_text: str,
     line_sources: Iterable = (),
+    *,
+    allow_key_insertions: bool = False,
 ) -> ResolvedEditAnalysis:
     """Сравнить baseline и правку resolved-текста по строкам."""
     old_lines = str(original_text or "").replace("\r\n", "\n").split("\n")
@@ -171,6 +198,15 @@ def analyze_resolved_changes(
     sources = list(line_sources or ())
 
     sections, keys, section_lines, key_lines = _context(old_lines)
+    new_sections, new_keys, new_section_lines, _new_key_lines = _context(
+        new_lines
+    )
+    new_header_indexes: List[Optional[int]] = []
+    last_header_index = None
+    for index, is_header in enumerate(new_section_lines):
+        if is_header:
+            last_header_index = index
+        new_header_indexes.append(last_header_index)
 
     changes: List[ResolvedLineChange] = []
     matcher = difflib.SequenceMatcher(
@@ -187,20 +223,93 @@ def analyze_resolved_changes(
         if tag != "replace" or (i2 - i1) != (j2 - j1):
             # Вставка/удаление строк меняет структуру resolved-текста.
             if tag == "insert" or (tag == "replace" and i2 == i1):
-                changes.append(
-                    ResolvedLineChange(
-                        line_number=i1 + 1,
-                        old_line="",
-                        new_line="\n".join(new_lines[j1:j2]),
-                        section=sections[i1] if i1 < len(sections) else None,
-                        key=keys[i1] if i1 < len(keys) else None,
-                        kind="unsupported",
-                        note=(
-                            "вставка строк в resolved-виде не поддержана; "
-                            "измените значение существующей строки"
-                        ),
+                if not allow_key_insertions:
+                    changes.append(
+                        ResolvedLineChange(
+                            line_number=i1 + 1,
+                            old_line="",
+                            new_line="\n".join(new_lines[j1:j2]),
+                            section=(
+                                sections[i1]
+                                if i1 < len(sections)
+                                else None
+                            ),
+                            key=keys[i1] if i1 < len(keys) else None,
+                            kind="unsupported",
+                            note=(
+                                "вставка строк в resolved-виде не "
+                                "поддержана; измените значение "
+                                "существующей строки"
+                            ),
+                        )
                     )
-                )
+                    continue
+
+                for j in range(j1, j2):
+                    new_line = new_lines[j]
+                    new_clean = strip_comments(new_line).strip()
+                    new_key = parse_key_line(new_clean)
+                    section = (
+                        new_sections[j]
+                        if j < len(new_sections)
+                        else None
+                    )
+                    key = new_keys[j] if j < len(new_keys) else None
+                    source = sources[j] if j < len(sources) else None
+                    header_index = (
+                        new_header_indexes[j]
+                        if j < len(new_header_indexes)
+                        else None
+                    )
+                    header_source = (
+                        sources[header_index]
+                        if header_index is not None
+                        and header_index < len(sources)
+                        else None
+                    )
+                    if (
+                        new_key is not None
+                        and new_key[0] == "set"
+                        and new_key[3]
+                        and section
+                    ):
+                        changes.append(
+                            ResolvedLineChange(
+                                line_number=j + 1,
+                                old_line="",
+                                new_line=new_line,
+                                section=section,
+                                key=key,
+                                source=source,
+                                kind="add_key",
+                                note="",
+                                header_source=header_source,
+                                header_line_number=(
+                                    _section_header_line(
+                                        old_lines,
+                                        section,
+                                        i1,
+                                    )
+                                ),
+                            )
+                        )
+                        continue
+                    changes.append(
+                        ResolvedLineChange(
+                            line_number=j + 1,
+                            old_line="",
+                            new_line=new_line,
+                            section=section,
+                            key=key,
+                            source=source,
+                            kind="unsupported",
+                            note=(
+                                "вставка строки в resolved-виде не "
+                                "поддержана: строка не является "
+                                "ключом секции"
+                            ),
+                        )
+                    )
                 continue
 
             for i in range(i1, i2):
@@ -232,7 +341,7 @@ def analyze_resolved_changes(
             old_clean = strip_comments(old_line).strip()
             new_clean = strip_comments(new_line).strip()
 
-            source = sources[i] if i < len(sources) else None
+            source = sources[j] if j < len(sources) else None
             section = sections[i] if i < len(sections) else None
             key = keys[i] if i < len(keys) else None
 

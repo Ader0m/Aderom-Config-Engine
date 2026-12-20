@@ -28,7 +28,8 @@ ACE не редактирует оригиналы модов, `Overwrite` и VF
   настройки проекта, типы ресурсов и читатели файлов.
 
 Встроенные модули: `base` (обязательный: LTX/XML-резолв, граф связей),
-`item_browser` (просмотр и правка предметов), `ogg_editor` (редактор
+`item_browser` (просмотр и правка предметов), `death_loot` («Лут из
+трупов»: таблица дропа `death_generic.ltx`), `ogg_editor` (редактор
 звуковых комментариев `.ogg`).
 
 ## Границы и инварианты
@@ -66,7 +67,7 @@ ACE не редактирует оригиналы модов, `Overwrite` и VF
 
 ```text
 src/        исходный код приложения
-src/modules/ встроенные модули (base, item_browser, ogg_editor)
+src/modules/ встроенные модули (base, item_browser, death_loot, ogg_editor)
 docs/       архитектура, правила, инструкции и отчёты
 tests/      модульные и архитектурные тесты
 tools/      tools.arch (правила) и tools.verify (Definition of Done)

@@ -1,0 +1,26 @@
+{
+  "manifest_version": 1,
+  "id": "death_loot",
+  "name": "Лут из трупов",
+  "version": "0.1.0",
+  "description": "Просмотр и редактирование таблицы дропа лута из death_generic.ltx с учётом include, DLTX и наследования.",
+  "author": "ACE",
+  "entrypoint": "module:MODULE",
+  "sdk": {
+    "min": "0.28.0"
+  },
+  "requires": [],
+  "needs": [
+    {
+      "name": "items.catalog",
+      "min_version": "1.2.0"
+    }
+  ],
+  "optional_needs": [],
+  "provides": [],
+  "trust": "trusted",
+  "enabled_by_default": true,
+  "platforms": [
+    "windows"
+  ]
+}

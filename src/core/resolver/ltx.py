@@ -2,7 +2,9 @@
 """LtxResolverAdapter — адаптер к внешнему резолверу Resolver4.py."""
 
 import hashlib
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Optional
 
 from core.cache.service import CacheService
 from core.models import LineSource
@@ -18,6 +20,64 @@ from core.tools.paths import path_key
 
 RESOLVED_CHANGES_CACHE_VERSION = "resolved-changes-v1"
 RESOLVED_CHANGES_NAMESPACE = "resolver.changes"
+
+
+@dataclass(frozen=True)
+class ResolvedSectionValue:
+    """Эффективное значение секции вместе с происхождением."""
+
+    key: str
+    value: str = ""
+    source_section: str = ""
+    parent: str = ""
+    chain: tuple[str, ...] = field(default_factory=tuple)
+
+
+@dataclass(frozen=True)
+class ResolvedSection:
+    """Разрешённая секция: значения, упорядоченные родители, происхождение."""
+
+    name: str
+    parents: tuple[str, ...] = field(default_factory=tuple)
+    values: tuple[ResolvedSectionValue, ...] = field(default_factory=tuple)
+
+
+class ResolvedAssembly:
+    """Результат ``assemble_resolved``: текст, источники и структура секций.
+
+    Сохраняет совместимость с прежним распаковыванием ``text, sources`` и
+    добавляет ``sections`` — структуру с родителями и происхождением.
+    """
+
+    __slots__ = ("text", "line_sources", "sections")
+
+    def __init__(self, text, line_sources=(), sections=()):
+        self.text = str(text or "")
+        self.line_sources = tuple(line_sources or ())
+        self.sections = tuple(sections or ())
+
+    def __iter__(self):
+        yield self.text
+        yield self.line_sources
+
+    def __len__(self):
+        return 2
+
+    def __getitem__(self, index):
+        return (self.text, self.line_sources)[index]
+
+    def section(self, name):
+        wanted = str(name or "").strip().lower()
+        for section in self.sections:
+            if str(section.name).lower() == wanted:
+                return section
+        return None
+
+    def __reduce__(self):
+        return (
+            ResolvedAssembly,
+            (self.text, self.line_sources, self.sections),
+        )
 
 
 def _log(log, message):
@@ -481,30 +541,144 @@ class LtxResolverAdapter:
             for name in ("_sort_and_filter_section", "_evaluate_section")
         )
 
-    def assemble_resolved(self, root_path, source_map=None, abs_map=None,
-                          overlay=None, log=None):
-        """Чистый резолв + карта владельцев построчно.
+    def _build_resolved_sections(self, resolver, root_path, source_map,
+                                 abs_map, semantic=False):
+        """Структура секций: значения, упорядоченные родители, происхождение."""
+        from core.semantic.models import RootRef
+        from core.semantic.provenance import ProvenanceStore
 
-        Returns:
-            (text, line_sources): текст и список той же длины, что и число
-            строк в ``text``. Элемент ``line_sources[i]``:
-              - :class:`core.models.LineSource` — владелец строки;
-              - ``None`` — владельца нет (преамбула, пустые строки,
-                продолжения многострочных значений).
-        """
-        r = self._make_with_overlay(root_path, overlay, log=log)
+        sections = []
+        effective_keys = {}
+        parent_map = {}
+        snapshots = []
+        store = None
+        if semantic:
+            store = ProvenanceStore(
+                resolver,
+                RootRef(path=Path(root_path), snapshot_id=""),
+                source_map=source_map,
+                abs_map=abs_map,
+            )
+        for name, sect in resolver.data:
+            items = tuple(getattr(sect, "data", ()) or ())
+            keys = set()
+            for item in items:
+                key = getattr(item, "first", None)
+                if key:
+                    keys.add(str(key).lower())
+            effective_keys[name] = keys
+            snapshot = store.build_section(name) if store is not None else None
+            snapshots.append((name, sect, snapshot))
+            if snapshot is not None:
+                parents = tuple(str(parent) for parent in snapshot.parents)
+            else:
+                raw_parents = (
+                    getattr(resolver, "resolved_parent_data_map", None) or {}
+                ).get(name, ())
+                parents = tuple(
+                    str(parent).lstrip("!").lower()
+                    for parent in raw_parents
+                    if parent
+                )
+            parent_map[name] = parents
+
+        for name, sect, snapshot in snapshots:
+            parents = parent_map.get(name, ())
+            values = []
+            if snapshot is not None:
+                for prop in snapshot.properties:
+                    key = str(prop.key)
+                    winner = prop.winner
+                    chain = tuple(
+                        dict.fromkeys(
+                            str(src.section)
+                            for src in (prop.chain or ())
+                            if str(getattr(src, "section", "") or "")
+                        )
+                    )
+                    source_section = str(
+                        getattr(winner, "section", "") or ""
+                    )
+                    if not source_section:
+                        source_section = chain[-1] if chain else name
+                    parent = ""
+                    for candidate in reversed(parents):
+                        if key.lower() in effective_keys.get(candidate, ()):
+                            parent = candidate
+                            break
+                    raw_value = prop.value
+                    value = "" if raw_value is None else str(raw_value)
+                    values.append(
+                        ResolvedSectionValue(
+                            key=key,
+                            value=value,
+                            source_section=source_section,
+                            parent=parent,
+                            chain=chain,
+                        )
+                    )
+            else:
+                for item in tuple(getattr(sect, "data", ()) or ()):
+                    key = getattr(item, "first", None)
+                    if not key:
+                        continue
+                    raw_value = getattr(item, "second", None)
+                    value = "" if raw_value is None else str(raw_value)
+                    parent = ""
+                    for candidate in reversed(parents):
+                        if str(key).lower() in effective_keys.get(candidate, ()):
+                            parent = candidate
+                            break
+                    values.append(
+                        ResolvedSectionValue(
+                            key=str(key),
+                            value=value,
+                            source_section=name,
+                            parent=parent,
+                            chain=(name,),
+                        )
+                    )
+            sections.append(
+                ResolvedSection(
+                    name=str(name),
+                    parents=parents,
+                    values=tuple(values),
+                )
+            )
+        return tuple(sections)
+
+    def assemble_resolved(self, root_path, source_map=None, abs_map=None,
+                          overlay=None, log=None, include_sections=False):
+        """Чистый резолв + построчные источники (+ структура при запросе)."""
+        semantic = bool(include_sections) and self._can_semantic()
+        r = self._make_with_overlay(
+            root_path,
+            overlay,
+            log=log,
+            semantic=semantic,
+        )
         r.load()
         self._apply_resolved_overrides(
             r,
             getattr(overlay, "resolved_edits", None),
             log=log,
         )
-        return self._render_resolved(
+        text, line_sources = self._render_resolved(
             root_path,
             r,
             source_map=source_map,
             abs_map=abs_map,
         )
+        sections = ()
+        if include_sections:
+            sections = self._build_resolved_sections(
+                r,
+                root_path,
+                source_map,
+                abs_map,
+                semantic=semantic,
+            )
+        return ResolvedAssembly(text, line_sources, sections)
 
     def assemble_semantic(self, root_path, source_map=None, abs_map=None,
                           overlay=None, log=None, snapshot_id="", text=None):

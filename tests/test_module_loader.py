@@ -1163,7 +1163,7 @@ class ModuleLoaderTest(unittest.TestCase):
 
         self.assertEqual(
             set(candidates),
-            {"base", "item_browser", "ogg_editor"},
+            {"base", "death_loot", "item_browser", "ogg_editor"},
         )
         self.assertEqual(loader.skipped, {})
 

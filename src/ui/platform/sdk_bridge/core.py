@@ -16,7 +16,13 @@ from sdk.contracts.models import (
     SectionGraphContribution,
     SectionGraphRequest,
 )
-from sdk.features.documents.models import LineSource, XmlResolveResult  # noqa: F401
+from sdk.features.documents.models import (  # noqa: F401
+    LineSource,
+    ResolvedLtxResult,
+    ResolvedSection,
+    ResolvedSectionValue,
+    XmlResolveResult,
+)
 from sdk.features.patches.models import PatchTargetInfo
 from sdk.kernel.registrations import RegistrationHandle, remove_identity
 
@@ -248,13 +254,49 @@ class CoreApiAdapter:
         )
 
     def assemble_resolved(self, root_path, forest, config_dir, log=None,
-                          overlay=None):
-        return self._provider.resolve.assemble_resolved(
+                          overlay=None, include_sections=False):
+        kwargs = {
+            "log": log,
+            "overlay": overlay,
+        }
+        if include_sections:
+            kwargs["include_sections"] = True
+        raw = self._provider.resolve.assemble_resolved(
             root_path,
             unwrap_forest(forest),
             config_dir,
-            log=log,
-            overlay=overlay,
+            **kwargs,
+        )
+        if isinstance(raw, ResolvedLtxResult):
+            return raw
+        if hasattr(raw, "sections") and hasattr(raw, "text"):
+            text = raw.text
+            sources = tuple(getattr(raw, "line_sources", ()) or ())
+            raw_sections = getattr(raw, "sections", ()) or ()
+        else:
+            text, sources = raw
+            raw_sections = ()
+        sections = tuple(
+            ResolvedSection(
+                name=str(section.name),
+                parents=tuple(str(name) for name in section.parents),
+                values=tuple(
+                    ResolvedSectionValue(
+                        key=str(value.key),
+                        value=str(value.value or ""),
+                        source_section=str(value.source_section or ""),
+                        parent=str(value.parent or ""),
+                        chain=tuple(str(item) for item in value.chain),
+                    )
+                    for value in section.values
+                ),
+            )
+            for section in raw_sections
+        )
+        return ResolvedLtxResult(
+            text=str(text or ""),
+            line_sources=tuple(sources or ()),
+            sections=sections,
         )
 
     def resolve_xml(self, path, config_dir, log=None, dxml=True,

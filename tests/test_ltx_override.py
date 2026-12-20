@@ -444,6 +444,123 @@ class LtxOverrideTest(unittest.TestCase):
         )
         self.assertIn("x = new", result.generated.files[0].text)
 
+    def test_project_override_resolved_added_key_builds_patch(self):
+        baseline = "[item]\nx = old\n"
+        edited = "[item]\nx = old\ny = 2\n"
+        header_source = LineSource(
+            kind="file",
+            display="GAME\\items\\items.ltx",
+            path=self.source,
+            line=1,
+        )
+        projects = ProjectService(Path(self.temp.name) / "projects")
+        projects.create("override", save_mode="override")
+        projects.update_resolved_draft(
+            "resolved:items",
+            self.source,
+            "RESOLVED: items.ltx",
+            baseline,
+            edited,
+            line_sources=(
+                header_source,
+                LineSource(kind="original", path=self.source, line=2),
+                None,
+                None,
+            ),
+        )
+        preview = projects.build_preview(OverrideServices(), self.forest)
+        self.assertEqual(len(preview.items), 1)
+        item = preview.items[0]
+        self.assertTrue(item.ok, item.error)
+        self.assertEqual(item.plan.format, "ltx_override")
+        self.assertIn("y = 2", item.generated.files[0].text)
+
+    def test_resolved_added_key_is_inserted_into_winner_section(self):
+        baseline = "[item]\nx = old\n"
+        edited = "[item]\nx = old\ny = 2\n"
+        header_source = LineSource(
+            kind="file",
+            display="GAME\\items\\items.ltx",
+            path=self.source,
+            line=1,
+        )
+        value_source = LineSource(
+            kind="original",
+            path=self.source,
+            line=2,
+        )
+        result = self.service.plan(
+            self.source,
+            baseline,
+            edited,
+            line_sources=(
+                header_source,
+                value_source,
+                LineSource(
+                    kind="file",
+                    display="GAME\\items\\items.ltx",
+                    path=self.source,
+                    line=0,
+                ),
+                None,
+            ),
+            forest=self.forest,
+            options=PatchOptions(),
+            resolved=True,
+        )
+        self.assertTrue(result.generated.verification.ok)
+        document = parse_ltx_document(
+            result.generated.files[0].text
+        )
+        self.assertEqual(document.values("item").get("x"), "old")
+        self.assertEqual(document.values("item").get("y"), "2")
+        self.assertEqual(
+            result.plan.changes[0].kind,
+            "add_key",
+        )
+        self.assertEqual(
+            result.generated.files[0].relative_path,
+            Path("gamedata") / "configs" / "items" / "items.ltx",
+        )
+
+    def test_resolved_added_key_without_winner_section_uses_dltx(self):
+        winner = self.config / "items" / "parent.ltx"
+        winner.write_bytes(b"[parent]\nx = 1\n")
+        forest = Forest(self.config, [self.source, winner])
+        baseline = "[child]\nx = 1\n"
+        edited = "[child]\nx = 1\ny = 2\n"
+        header_source = LineSource(
+            kind="file",
+            display="GAME\\items\\parent.ltx",
+            path=winner,
+            line=1,
+        )
+        result = self.service.plan(
+            self.source,
+            baseline,
+            edited,
+            line_sources=(
+                header_source,
+                LineSource(kind="original", path=self.source, line=2),
+                header_source,
+                None,
+            ),
+            forest=forest,
+            options=PatchOptions(),
+            resolved=True,
+        )
+        self.assertTrue(result.generated.verification.ok)
+        patch_file = result.generated.files[0]
+        self.assertEqual(
+            patch_file.relative_path,
+            Path("gamedata")
+            / "configs"
+            / "items"
+            / "mod_items_~ace.ltx",
+        )
+        self.assertIn("![child]", patch_file.text)
+        self.assertIn("y = 2", patch_file.text)
+
     def test_resolved_inherited_line_is_inserted_into_winner_section(self):
         winner = self.config / "creatures" / "m_bibliotekar.ltx"
         winner.parent.mkdir()

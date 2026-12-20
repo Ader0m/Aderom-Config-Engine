@@ -129,6 +129,38 @@
       "kind": "floating",
       "spec_key": "ogg_editor.sound_type_info",
       "state_key": "ogg_editor.sound_type_info"
+    },
+    {
+      "module": "src/modules/death_loot/window.py",
+      "class": "DeathLootWindow",
+      "owner": "death_loot",
+      "kind": "floating",
+      "spec_key": "death_loot.window",
+      "state_key": "death_loot.window"
+    },
+    {
+      "module": "src/modules/death_loot/window.py",
+      "class": "ParentEditDialog",
+      "owner": "death_loot",
+      "kind": "dialog",
+      "spec_key": "death_loot.parent_edit",
+      "state_key": null
+    },
+    {
+      "module": "src/modules/death_loot/window.py",
+      "class": "ItemPickerDialog",
+      "owner": "death_loot",
+      "kind": "dialog",
+      "spec_key": "death_loot.item_picker",
+      "state_key": null
+    },
+    {
+      "module": "src/modules/death_loot/window.py",
+      "class": "AddItemDialog",
+      "owner": "death_loot",
+      "kind": "dialog",
+      "spec_key": "death_loot.add_item",
+      "state_key": null
     }
   ]
 }

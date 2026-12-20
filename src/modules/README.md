@@ -30,11 +30,13 @@ side-effect'ов. Контракт модулей описан в
 |---|---|---|
 | `base` | `base` | LTX/XML viewers, граф секции; обязателен по ADR-35 |
 | `item_browser` | `item_browser` | UI каталога, карточек и drag-and-drop предметов |
+| `death_loot` | `death_loot` | «Лут из трупов»: таблица дропа `death_generic.ltx` |
 | `ogg_editor` | `ogg_editor` | Просмотр и редактирование комментариев `.ogg` |
 
 `base` загружается всегда и не отключается через `config/modules.json`.
 `item_browser` и `ogg_editor` можно отключать; `ogg_editor` требует
 `base` по id и `section.graph` как обязательную capability.
+`death_loot` требует capability `items.catalog` от `item_browser`.
 
 ## Проверка
 

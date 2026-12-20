@@ -325,6 +325,108 @@ class PatchRoundTripVerifierTest(unittest.TestCase):
             [issue.code for issue in report.issues],
         )
 
+    def test_added_key_inherited_by_children_is_explained(self):
+        change = _Change(
+            kind="add_key",
+            section="base",
+            key="0kp2",
+            new_value="1.0",
+        )
+        adapter = _Adapter(
+            {
+                "base": {},
+                "weapon": {},
+                "weapon_master": {},
+            },
+            {
+                "base": {"0kp2": "1.0"},
+                "weapon": {"0kp2": "1.0"},
+                "weapon_master": {"0kp2": "1.0"},
+            },
+            {
+                "base": {"0kp2": "mod_a"},
+                "weapon": {"0kp2": "mod_a"},
+                "weapon_master": {"0kp2": "mod_a"},
+            },
+            parents={
+                "weapon": ("base",),
+                "weapon_master": ("weapon",),
+            },
+        )
+        report = PatchRoundTripVerifier(adapter=adapter).verify(
+            _generated(change, format="ltx_override", patch_text="[base]\n0kp2 = 1.0\n"),
+        )
+
+        self.assertTrue(report.ok, report.issues)
+        self.assertNotIn(
+            "roundtrip_override_key_added",
+            [issue.code for issue in report.issues],
+        )
+
+    def test_unplanned_child_override_value_is_still_an_error(self):
+        change = _Change(
+            kind="add_key",
+            section="base",
+            key="0kp2",
+            new_value="1.0",
+        )
+        adapter = _Adapter(
+            {
+                "base": {},
+                "weapon": {},
+            },
+            {
+                "base": {"0kp2": "1.0"},
+                "weapon": {"0kp2": "0.0"},
+            },
+            {
+                "base": {"0kp2": "mod_a"},
+                "weapon": {"0kp2": "mod_a"},
+            },
+            parents={"weapon": ("base",)},
+        )
+        report = PatchRoundTripVerifier(adapter=adapter).verify(
+            _generated(change, format="ltx_override", patch_text="[base]\n0kp2 = 1.0\n"),
+        )
+
+        self.assertFalse(report.ok)
+        self.assertIn(
+            "roundtrip_override_key_added",
+            [issue.code for issue in report.issues],
+        )
+
+    def test_unplanned_added_key_in_child_is_still_an_error(self):
+        change = _Change(
+            kind="add_key",
+            section="base",
+            key="0kp2",
+            new_value="1.0",
+        )
+        adapter = _Adapter(
+            {
+                "base": {},
+                "weapon": {},
+            },
+            {
+                "base": {"0kp2": "1.0"},
+                "weapon": {"0kp2": "1.0", "extra": "1"},
+            },
+            {
+                "base": {"0kp2": "mod_a"},
+                "weapon": {"0kp2": "mod_a", "extra": "mod_a"},
+            },
+            parents={"weapon": ("base",)},
+        )
+        report = PatchRoundTripVerifier(adapter=adapter).verify(
+            _generated(change, format="ltx_override", patch_text="[base]\n0kp2 = 1.0\n"),
+        )
+
+        self.assertFalse(report.ok)
+        self.assertIn(
+            "roundtrip_override_key_added",
+            [issue.code for issue in report.issues],
+        )
+
     def test_override_unplanned_parent_change_is_an_error(self):
         change = _Change(
             kind="set_key",

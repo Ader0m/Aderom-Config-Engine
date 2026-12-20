@@ -14,7 +14,11 @@ from sdk.contracts.models import (
     SectionGraphRequest,
     TreeSummary,
 )
-from sdk.features.documents.models import LineSource, XmlResolveResult
+from sdk.features.documents.models import (
+    LineSource,
+    ResolvedLtxResult,
+    XmlResolveResult,
+)
 from sdk.features.patches.models import PatchTargetInfo
 from sdk.kernel.registrations import RegistrationHandle
 
@@ -165,8 +169,14 @@ class CoreApi(Protocol):
         config_dir: Path,
         log: Optional[Callable[[str], None]] = None,
         overlay: Optional[ProjectOverlay] = None,
-    ) -> tuple[str, list[Optional[LineSource]]]:
-         """Собрать чистый резолв + маппинг (source_per_line)."""
+        include_sections: bool = False,
+    ) -> ResolvedLtxResult:
+        """Собрать чистый резолв + маппинг (source_per_line).
+
+        Результат итерируется как ``(text, line_sources)``; при
+        ``include_sections=True`` в ``.sections`` дополнительно приходят
+        упорядоченные родители и происхождение эффективных значений.
+        """
 
     def resolve_xml(
         self,
