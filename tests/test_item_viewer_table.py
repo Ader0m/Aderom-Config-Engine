@@ -299,6 +299,22 @@ class ItemViewerTableTest(unittest.TestCase):
             self.assertFalse(icon.isNull())
             self.assertFalse(icon.pixmap(20, 20).isNull())
 
+    def test_table_view_icon_is_list_style(self):
+        icon = _view_mode_icon("table", "#ffffff")
+        image = icon.pixmap(32, 32).toImage()
+        if image.width() != 32 or image.height() != 32:
+            image = image.scaled(32, 32)
+        for center_y in (7, 16, 25):
+            # Рамка слева и строка справа на одной высоте.
+            self.assertGreater(image.pixelColor(4, center_y).alpha(), 0)
+            self.assertGreater(image.pixelColor(20, center_y).alpha(), 0)
+            # Внутри рамки и между строками пусто.
+            self.assertEqual(image.pixelColor(7, center_y).alpha(), 0)
+            self.assertEqual(
+                image.pixelColor(20, center_y - 3).alpha(),
+                0,
+            )
+
     def test_window_defaults_to_maximized(self):
         window = ItemViewerWindow()
         self.addCleanup(window.close)

@@ -276,11 +276,10 @@ def _view_mode_icon(mode, color=None):
     painter.setPen(QPen(tint, 2))
     painter.setBrush(Qt.NoBrush)
     if str(mode) == "table":
-        painter.drawRect(3, 4, 26, 24)
-        painter.drawLine(3, 12, 29, 12)
-        painter.drawLine(3, 20, 29, 20)
-        painter.drawLine(11, 4, 11, 28)
-        painter.drawLine(20, 4, 20, 28)
+        for top in (4, 13, 22):
+            painter.drawRect(4, top, 6, 6)
+            center_y = top + 3
+            painter.drawLine(14, center_y, 28, center_y)
     else:
         for x, y in ((3, 3), (18, 3), (3, 18), (18, 18)):
             painter.drawRect(x, y, 11, 11)
