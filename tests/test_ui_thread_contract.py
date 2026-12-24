@@ -9,7 +9,7 @@
 
 - ``AGENTS.md`` §4: I/O, резолв, XML/DXML, DDS, граф, предпросмотр, diff
   и патч — вне UI-потока;
-- ``docs/Целевая архитектура приложения.md`` 9.1: UI-поток — виджеты,
+- ``docs/Целевая архитектура приложения.md`` 8.1: UI-поток — виджеты,
   ``dispatch`` и короткие операции; worker — I/O и разбор;
 - ``docs/Целевая архитектура модулей.md`` 8.1/8.3: UI-поток — только
   виджеты и короткие операции, файловый I/O в UI запрещён.
@@ -48,17 +48,17 @@ BLOCKERS = frozenset(
         "documents.read_effective_text",
         "documents.read_effective_bytes",
         "documents.update_resolved_draft",
-        "items.item_entry",
-        "items.build_item_entry",
-        "items.build_item_entry_from_block",
-        "items.build_item_catalog",
-        "items.load_item_icons",
-        "items.read_texture_region",
-        "items.edit_localization_text",
-        "items.plan_item_creation",
-        "items.item_text_edit_path",
-        "items.plan_item_text_edit",
-        "items.parent_fields",
+        "domain.item_entry",
+        "domain.build_item_entry",
+        "domain.build_item_entry_from_block",
+        "domain.build_item_catalog",
+        "domain.load_item_icons",
+        "domain.read_texture_region",
+        "domain.edit_localization_text",
+        "domain.plan_item_creation",
+        "domain.item_text_edit_path",
+        "domain.plan_item_text_edit",
+        "domain.parent_fields",
         "services.assemble_resolved",
         "services.color_definitions",
         "services.ltx_declared_sections",

@@ -1,15 +1,10 @@
 # -*- coding: utf-8 -*-
-"""Прикладной сервис предметов: каталог, иконки и локализация.
-
-Доменные правила живут здесь, а не в `core`. Модуль `item_browser`
-получает сервис через `ctx.items`; UI не импортирует `app` напрямую.
-"""
+"""Доменный сервис предметов, принадлежащий модулю ``item_browser``."""
 
 from __future__ import annotations
 
-from pathlib import Path
-
-from core.api.localization import edit_localization_text
+from sdk.features.documents import section_block
+from sdk.features.items.models import ItemIcon
 
 from .catalog import ItemCatalogService
 from .creation import (
@@ -18,6 +13,7 @@ from .creation import (
     plan_item_creation,
     project_tag,
 )
+from .icons import ItemIconService
 from .scope_variants import (
     build_weapon_scope_variant as build_scope_variant,
 )
@@ -25,39 +21,24 @@ from .text_edit import (
     item_text_edit_path as plan_item_text_edit_path,
     plan_item_text_edit as build_item_text_edit_plan,
 )
-from .icons import ItemIconService
 
 
-class ItemFeatureService:
-    def __init__(
-        self,
-        *,
-        cache_service,
-        generated_dir,
-        localization,
-        localization_index,
-        resolver,
-        process_executor=None,
-    ):
-        cache_dir = Path(generated_dir) / "cache-v2" / "items"
-        # Локализация — общий сервис композиционного корня: подсказки и
-        # карточки предметов используют один кэш и один снимок строк.
-        self.localization = localization
-        self.localization_index = localization_index
-        self.catalog = ItemCatalogService(
-            resolver,
-            cache_dir=cache_dir,
-            localization_service=self.localization,
-            max_disk_bytes=256_000_000,
-            cache_service=cache_service,
-            process_executor=process_executor,
-        )
-        self.icons = ItemIconService(
-            cache_dir=cache_dir,
-            max_disk_bytes=256_000_000,
-            cache_service=cache_service,
-            process_executor=process_executor,
-        )
+class ItemDomainService:
+    """Каталог, иконки, локализация и создание предметов через SDK/ctx."""
+
+    def __init__(self, ctx):
+        self.ctx = ctx
+        self.cache = ctx.cache
+        self.assets = ctx.assets
+        self.localization = ctx.localization
+        self.documents = ctx.documents
+        self.services = ctx.services
+        self.tasks = ctx.tasks
+        self.textures = ctx.textures
+        self.paths = ctx.paths
+        self.ui = ctx.ui
+        self.catalog = ItemCatalogService(ctx)
+        self.icons = ItemIconService(ctx)
 
     # -------------------------------------------------- каталог
     def item_catalog_root(self, forest):
@@ -113,8 +94,37 @@ class ItemFeatureService:
             overlay=overlay,
         )
 
+    def item_entry(self, tab_id, section):
+        """Текущая проекция предмета из resolved-черновика/документа."""
+        snapshot = self.documents.resolved_draft(tab_id)
+        forest = self.ui.workspace_forest()
+        if snapshot is None or forest is None:
+            return None
+        overlay = (
+            self.ui.project_overlay()
+            if self.ui.is_project_active()
+            else None
+        )
+        found = section_block(snapshot.text, section)
+        if found is not None:
+            block_text, offset = found
+            return self.build_item_entry_from_block(
+                forest,
+                block_text,
+                section,
+                offset,
+                overlay=overlay,
+            )
+        return self.build_item_entry(
+            forest,
+            snapshot.text,
+            section,
+            overlay=overlay,
+        )
+
+    # -------------------------------------------------- создание и текст
     def edit_localization_text(self, text, key, value):
-        return edit_localization_text(text, key, value)
+        return self.localization.edit_localization_text(text, key, value)
 
     def plan_item_creation(
         self,
@@ -134,13 +144,15 @@ class ItemFeatureService:
             parent,
             parent_fields,
             project_name,
+            localization=self.localization,
+            assets=self.assets,
         )
 
     def project_tag(self, name):
-        return project_tag(name)
+        return project_tag(name, self.assets)
 
     def creation_paths(self, scan_dir, project_name):
-        return creation_paths(scan_dir, project_name)
+        return creation_paths(scan_dir, project_name, self.assets)
 
     def item_text_edit_path(
         self,
@@ -154,6 +166,7 @@ class ItemFeatureService:
             field,
             project_name,
             scan_dir,
+            assets=self.assets,
         )
 
     def plan_item_text_edit(
@@ -172,6 +185,8 @@ class ItemFeatureService:
             project_name,
             xml_path,
             xml_text,
+            localization=self.localization,
+            assets=self.assets,
         )
 
     def parent_fields(self, catalog, parent):
@@ -193,14 +208,39 @@ class ItemFeatureService:
 
     # -------------------------------------------------- иконки
     def read_texture_region(self, path, x, y, width, height):
+        """Кэшированная иконка предмета через ``ctx.textures``."""
         return self.icons.read_region(path, x, y, width, height)
 
-    def load_item_icons(self, catalog_key, requests, log=None, progress=None):
-        return self.icons.load(
-            catalog_key,
+    def load_item_icons(self, catalog, log=None, progress=None):
+        requests = []
+        for entry in (getattr(catalog, "items", ()) or ()):
+            if entry.icon_path is None:
+                continue
+            x, y, width, height = entry.icon_rect
+            if x < 0 or y < 0 or width <= 0 or height <= 0:
+                continue
+            requests.append((
+                entry.section,
+                str(entry.icon_path),
+                x,
+                y,
+                width,
+                height,
+            ))
+        raw = self.icons.load(
+            getattr(catalog, "cache_key", "") or "",
             requests,
             log=log,
             progress=progress,
+        )
+        return tuple(
+            ItemIcon(
+                section=str(section),
+                width=int(region.width),
+                height=int(region.height),
+                rgba=bytes(region.rgba),
+            )
+            for section, region in (raw or ())
         )
 
     # -------------------------------------------------- локализация
@@ -213,7 +253,7 @@ class ItemFeatureService:
             overlay=overlay,
             log=log,
         )
-        return self.localization_index.build(table)
+        return self.localization.build_index(table)
 
     def clear_memory(self):
         self.catalog.clear_memory()

@@ -46,6 +46,7 @@ from .kernel import (
     RegistrationScope,
     SDK_VERSION,
     TaskApi,
+    TaskCancelled,
     api_level,
     is_compatible,
     is_stable,
@@ -56,6 +57,7 @@ from .kernel import (
 )
 from .ui import (
     DockSpec,
+    EditorSectionActionContext,
     FileOpenHandler,
     FileReader,
     HintContext,
@@ -145,6 +147,7 @@ __all__ = [
     "SURFACE_RESOLVED",
     "AppPaths",
     "ForestRef",
+    "EditorSectionActionContext",
     "FileOpenHandler",
     "FileReader",
     "RawTextMetadata",
@@ -157,6 +160,7 @@ __all__ = [
     "DockSpec",
     "TabSpec",
     "TaskApi",
+    "TaskCancelled",
     "EventApi",
     "CommandApi",
     "GraphMatch",

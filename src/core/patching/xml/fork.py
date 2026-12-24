@@ -1266,7 +1266,7 @@ class XmlForkService:
         if not references:
             return [], []
 
-        if dltx_mode in ("on_file", "in_place", "override"):
+        if dltx_mode in ("on_file", "override"):
             return self._ltx_reference_file_patches(
                 references,
                 forest,

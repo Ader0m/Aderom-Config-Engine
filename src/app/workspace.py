@@ -366,6 +366,22 @@ class WorkspaceSession:
                 return current
             current = parent
 
+    @staticmethod
+    def _include_parent_maps(forest):
+        """Индексы родителей include/DLTX-графа по каноническим ключам."""
+        parents_map = getattr(forest, "include_parents", {}) or {}
+        node_parent = getattr(forest, "node_parent", {}) or {}
+        parents_by_key = {}
+        for node, parents in parents_map.items():
+            key = path_key(node)
+            bucket = parents_by_key.setdefault(key, [])
+            bucket.extend(Path(parent) for parent in (parents or ()))
+        node_parents_by_key = {}
+        for node, parent in node_parent.items():
+            if parent is not None:
+                node_parents_by_key[path_key(node)] = Path(parent)
+        return parents_by_key, node_parents_by_key
+
     def roots_for(self, paths):
         """Уникальные корни, в чьи поддеревья входят заданные файлы.
 
@@ -382,22 +398,12 @@ class WorkspaceSession:
         if forest is None:
             return set()
 
-        parents_map = getattr(forest, "include_parents", {}) or {}
-        node_parent = getattr(forest, "node_parent", {}) or {}
         roots_by_key = {}
         for root in (getattr(forest, "roots", ()) or ()):
             root_path = Path(root)
             roots_by_key[path_key(root_path)] = root_path
 
-        parents_by_key = {}
-        for node, parents in parents_map.items():
-            key = path_key(node)
-            bucket = parents_by_key.setdefault(key, [])
-            bucket.extend(Path(parent) for parent in (parents or ()))
-        node_parents_by_key = {}
-        for node, parent in node_parent.items():
-            if parent is not None:
-                node_parents_by_key[path_key(node)] = Path(parent)
+        parents_by_key, node_parents_by_key = self._include_parent_maps(forest)
 
         roots = set()
         for path in paths or ():
@@ -422,6 +428,39 @@ class WorkspaceSession:
                     roots.add(roots_by_key[key])
 
         return roots
+
+    def depends_on(self, root_path, changed_paths):
+        """Зависит ли ``root_path`` от каких-либо ``changed_paths``.
+
+        Проверяет include/DLTX-предков изменённых файлов до указанного
+        корня. Используется для инвалидации открытых resolved-документов:
+        изменение дочернего файла должно пересобрать родителя.
+        """
+        forest = self._forest
+        if forest is None or root_path is None:
+            return False
+        root_key = path_key(root_path)
+        parents_by_key, node_parents_by_key = self._include_parent_maps(forest)
+        for path in changed_paths or ():
+            if path is None:
+                continue
+            stack = [Path(path)]
+            seen = set()
+            while stack:
+                node = stack.pop()
+                key = path_key(node)
+                if key in seen:
+                    continue
+                seen.add(key)
+                if key == root_key:
+                    return True
+                parents = list(parents_by_key.get(key, ()))
+                if not parents:
+                    parent = node_parents_by_key.get(key)
+                    if parent is not None:
+                        parents = [parent]
+                stack.extend(parents)
+        return False
 
     def clear(self):
         self._forest = None

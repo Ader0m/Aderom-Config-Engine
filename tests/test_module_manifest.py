@@ -298,6 +298,12 @@ class BuiltinModuleManifestTest(unittest.TestCase):
         self.assertFalse(
             hasattr(manifests["item_browser"], "optional_requires")
         )
+        from sdk import SDK_VERSION
+
+        self.assertEqual(
+            manifests["item_browser"].sdk_min,
+            SDK_VERSION,
+        )
 
         from modules.item_browser.module import ItemBrowserModule
 

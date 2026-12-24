@@ -119,10 +119,6 @@ class DiagnosticsLog(QTextEdit):
         cursor.insertText(text, fmt)
         self._start_highlights([block_number])
 
-    def append(self, message):
-        """Совместимость с QTextEdit.append."""
-        self.append_message(message)
-
     # -------------------------------------------------- вставка строк
     @staticmethod
     def _split_lines(message):

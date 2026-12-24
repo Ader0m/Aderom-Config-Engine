@@ -12,6 +12,7 @@ from tests.support import SRC  # noqa: F401
 
 from main import _register_platform_actions
 from modules.base.module import BaseModule
+from modules.death_loot.module import DeathLootModule
 from modules.item_browser.module import ItemBrowserModule
 from ui.bus import CommandBus, EventBus
 from ui.platform_api import PlatformApi
@@ -22,6 +23,8 @@ class _RecordingUi:
         self.menus = []
         self.tree_actions = []
         self.file_actions = []
+        self.editor_actions = []
+        self.drop_mimes = []
 
     def register_menu(
         self,
@@ -32,6 +35,18 @@ class _RecordingUi:
         action=None,
     ):
         self.menus.append((menu_title, label, callback, shortcut, action))
+
+    def register_editor_section_action(
+        self,
+        label,
+        handler,
+        shortcut=None,
+        predicate=None,
+    ):
+        self.editor_actions.append((label, handler, shortcut, predicate))
+
+    def register_drop_mime(self, mime_type):
+        self.drop_mimes.append(mime_type)
 
     def register_tree_context_action(
         self,
@@ -220,13 +235,14 @@ class PlatformActionsCleanupTest(unittest.TestCase):
                 registered[command_name],
             )
         self.assertEqual(
-            menus[("Правка", "Найти в файлах VFS…")],
+            menus[("Инструменты", "Поиск по файловой системе")],
             (vfs_search.show, "Ctrl+Shift+F"),
         )
         self.assertEqual(
-            menus[("Правка", "Найти в файлах VFS…")][0],
+            menus[("Инструменты", "Поиск по файловой системе")][0],
             registered["platform.vfs_search"],
         )
+        self.assertNotIn(("Правка", "Найти в файлах VFS…"), menus)
 
         tree = {
             label: handler
@@ -360,7 +376,7 @@ class BaseModuleCommandsCleanupTest(unittest.TestCase):
 
 
 class ItemBrowserCommandsCleanupTest(unittest.TestCase):
-    def test_open_item_card_uses_platform_command_only(self):
+    def test_item_browser_registers_only_canonical_command_and_editor_action(self):
         commands = _RecordingCommands()
         ui = _RecordingUi()
 
@@ -368,41 +384,70 @@ class ItemBrowserCommandsCleanupTest(unittest.TestCase):
             def provide(self, *_args, **_kwargs):
                 return None
 
-        commands.handlers["ui.item_card_at_cursor"] = (
-            lambda: "opened-card"
-        )
         ctx = SimpleNamespace(
             commands=commands,
             ui=ui,
             capabilities=Capabilities(),
-            items=SimpleNamespace(),
+            projects=SimpleNamespace(
+                register_project_setting=lambda _setting: True,
+            ),
         )
         module = object.__new__(ItemBrowserModule)
         module.ctx = ctx
+        module._domain = SimpleNamespace()
         module._item_viewer = SimpleNamespace(show=lambda: "show")
+        module._setting_registered = False
 
         module.register(ctx)
 
         self.assertEqual(
             set(commands.handlers),
-            {"ui.item_card_at_cursor", "item_browser.item_viewer"},
+            {"item_browser.item_viewer"},
         )
         self.assertEqual(
             commands.handlers["item_browser.item_viewer"],
             module._item_viewer.show,
         )
-        card_menu = [
-            callback
-            for _title, label, callback, _shortcut, _action in ui.menus
-            if label == "Открыть карточку предмета под курсором"
-        ]
-        self.assertEqual(len(card_menu), 1)
-        self.assertTrue(card_menu[0]())
-        self.assertEqual(
-            commands.calls,
-            [("ui.item_card_at_cursor", (), {})],
-        )
+        labels = [label for _title, label, _cb, _sc, _act in ui.menus]
+        self.assertEqual(labels, ["Просмотр игровых предметов"])
+        self.assertNotIn("ui.item_card_at_cursor", commands.handlers)
         self.assertNotIn("item_browser.open_item_card", commands.handlers)
+        self.assertEqual(
+            [item[0] for item in ui.editor_actions],
+            [ItemBrowserModule.OPEN_CARD_LABEL],
+        )
+        self.assertEqual(ui.editor_actions[0][2], "Ctrl+Shift+I")
+        self.assertIn("application/x-ace-item-section+json", ui.drop_mimes)
+        self.assertEqual(commands.calls, [])
+
+
+class DeathLootMenuCleanupTest(unittest.TestCase):
+    def test_death_loot_menu_is_named_configure(self):
+        commands = _RecordingCommands()
+        ui = _RecordingUi()
+        ctx = SimpleNamespace(commands=commands, ui=ui)
+        module = object.__new__(DeathLootModule)
+        module.ctx = ctx
+        module._feature = SimpleNamespace(show=lambda: "show")
+
+        module.register(ctx)
+
+        self.assertEqual(
+            ui.menus,
+            [
+                (
+                    "Инструменты",
+                    "Настроить лут из трупов",
+                    module._feature.show,
+                    "Ctrl+D",
+                    None,
+                )
+            ],
+        )
+        self.assertEqual(
+            commands.handlers,
+            {"death_loot.window": module._feature.show},
+        )
 
 
 if __name__ == "__main__":

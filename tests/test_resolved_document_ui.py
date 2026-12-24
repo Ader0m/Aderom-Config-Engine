@@ -6,7 +6,7 @@ import unittest
 from tests.support import SRC  # noqa: F401
 
 from tests.qt_support import qapp
-from app.documents import ResolvedDocumentSession
+from app.documents import ReplaceTextIntent, ResolvedDocumentSession
 from ui.editor import ResolvedView
 
 _app = qapp()
@@ -21,7 +21,14 @@ class ResolvedDocumentViewTest(unittest.TestCase):
             "[a]\nx = 1\n[b]\ny = 2\n",
             line_sources=(None, None, None, None, None),
         )
-        view = ResolvedView()
+        view = ResolvedView(
+            text_edit_handler=lambda text: document.apply(
+                ReplaceTextIntent(
+                    text,
+                    semantic_sections=document.provenance_sections(),
+                )
+            )
+        )
         view.set_content(
             document.current_text,
             document.line_sources,
@@ -77,13 +84,49 @@ class ResolvedDocumentViewTest(unittest.TestCase):
             view.editor.lines(),
         )
 
-    def test_section_under_cursor_produces_item_request(self):
+    def test_section_under_cursor_in_editor_context(self):
         _document, view = self._make()
         view.editor.setCursorPosition(2, 0)
-        seen = []
-        view.item_requested.connect(seen.append)
-        view.open_item_under_cursor()
-        self.assertEqual(seen, ["b"])
+        context = view.editor_section_context()
+        self.assertEqual(context.tab_id, "base.resolved:system.ltx")
+        self.assertEqual(context.section, "b")
+        self.assertEqual(context.line_number, 3)
+        self.assertEqual(context.document_format, "ltx")
+
+    def test_context_menu_runs_registered_section_action(self):
+        from unittest.mock import patch
+
+        from ui import editor as editor_module
+
+        _document, view = self._make()
+        view.editor.setCursorPosition(2, 0)
+        calls = []
+        view._section_actions_provider = lambda context: (
+            (
+                "Открыть карточку предмета",
+                lambda: calls.append(
+                    (
+                        context.tab_id,
+                        context.section,
+                        context.line_number,
+                    )
+                ),
+            ),
+        )
+
+        def choose_action(self, *_args):
+            for action in self.actions():
+                if action.text() == "Открыть карточку предмета":
+                    return action
+            return None
+
+        with patch.object(editor_module.QMenu, "exec_", choose_action):
+            view._on_editor_context_menu(view.editor.pos())
+
+        self.assertEqual(
+            calls,
+            [("base.resolved:system.ltx", "b", 3)],
+        )
 
     def test_undo_after_document_edit_restores_view(self):
         document, view = self._make()

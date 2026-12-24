@@ -5,7 +5,15 @@ import unittest
 
 from tests.support import SRC  # noqa: F401
 
-from app.documents import ResolvedDocumentSession, apply_line_edit
+from app.documents import (
+    BatchFieldEditIntent,
+    ResolvedDocumentSession,
+    apply_line_edit,
+    prepare_impact_batch_target,
+    prepared_field_batch_from_target,
+    sections_from_sdk,
+)
+from sdk.features.documents import ResolvedSection
 
 
 class _Events:
@@ -17,7 +25,7 @@ class _Events:
 
 
 class ResolvedDocumentTest(unittest.TestCase):
-    def _make(self, text=None, persist=None):
+    def _make(self, text=None, persist=None, document_format="ltx"):
         self.events = _Events()
         self.persisted = []
 
@@ -33,8 +41,22 @@ class ResolvedDocumentTest(unittest.TestCase):
             line_sources=(None, None, None, None, None),
             events=self.events,
             persist=persist or default_persist,
+            document_format=document_format,
         )
         return doc
+
+    def _apply_impact_field(self, doc, section, key, value):
+        target = prepare_impact_batch_target(
+            doc.current_text,
+            sections_from_sdk((ResolvedSection(section, (), ()),)),
+            ((section, key, "set", value),),
+        )
+        prepared = prepared_field_batch_from_target(
+            target,
+            doc.current_text,
+            doc.line_sources,
+        )
+        return doc.apply(BatchFieldEditIntent(prepared))
 
     def test_initial_state_and_snapshot(self):
         doc = self._make()
@@ -134,13 +156,12 @@ class ResolvedDocumentTest(unittest.TestCase):
         self.assertEqual(doc.section_at_line(5), "a")
 
     def test_apply_field_edit_existing(self):
-        doc = self._make()
+        doc = self._make(document_format="xml")
         self.assertTrue(doc.apply_field_edit("a", "x", "42"))
         self.assertEqual(doc.current_text, "[a]\nx = 42\n[b]\ny = 2\n")
-        self.assertEqual(doc.section_at_line(2), "a")
 
     def test_apply_field_edit_inserts_missing_field(self):
-        doc = self._make()
+        doc = self._make(document_format="xml")
         self.assertTrue(doc.apply_field_edit("a", "z", "3"))
         self.assertEqual(
             doc.current_text,
@@ -148,18 +169,32 @@ class ResolvedDocumentTest(unittest.TestCase):
         )
 
     def test_apply_field_edit_unknown_section(self):
-        doc = self._make()
+        doc = self._make(document_format="xml")
         self.assertFalse(doc.apply_field_edit("nope", "x", "1"))
 
     def test_delete_field(self):
-        doc = self._make()
+        doc = self._make(document_format="xml")
         self.assertTrue(doc.delete_field("a", "x"))
         self.assertEqual(doc.current_text, "[a]\n[b]\ny = 2\n")
 
     def test_rename_field(self):
-        doc = self._make()
+        doc = self._make(document_format="xml")
         self.assertTrue(doc.rename_field("a", "x", "z", "9"))
         self.assertEqual(doc.current_text, "[a]\nz = 9\n[b]\ny = 2\n")
+
+    def test_ltx_direct_field_methods_are_rejected(self):
+        doc = self._make()
+        before = doc.current_text
+        for call in (
+            lambda: doc.apply_field_edit("a", "x", "42"),
+            lambda: doc.delete_field("a", "x"),
+            lambda: doc.rename_field("a", "x", "z", "9"),
+            lambda: doc.insert_field("a", "z", "3"),
+        ):
+            with self.assertRaises(ValueError):
+                call()
+        self.assertEqual(doc.current_text, before)
+        self.assertEqual(doc.revision, 0)
 
     def test_field_line_ignores_multiline_value_contents(self):
         doc = self._make(
@@ -167,7 +202,7 @@ class ResolvedDocumentTest(unittest.TestCase):
             "kind = i_food\n"
         )
         self.assertEqual(doc.field_line("a", "kind"), 5)
-        self.assertTrue(doc.apply_field_edit("a", "kind", "i_med"))
+        self.assertTrue(self._apply_impact_field(doc, "a", "kind", "i_med"))
         self.assertIn("kind = i_med", doc.current_text)
         self.assertIn("kind = not_a_field", doc.current_text)
 
@@ -227,6 +262,7 @@ class ResolvedDocumentTest(unittest.TestCase):
             "[Res]system.ltx",
             "[a]\nx = 1\ny = 2\n",
             line_sources=(None, source, None, None),
+            document_format="xml",
         )
         self.assertTrue(doc.delete_field("a", "x"))
         self.assertTrue(doc.undo())

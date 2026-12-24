@@ -14,7 +14,6 @@
 
 import ctypes
 import os
-import shutil
 import sys
 import time
 import traceback
@@ -23,34 +22,6 @@ from pathlib import Path
 # Открытый файл диагностики держим на уровне модуля: faulthandler не
 # копирует дескриптор и должен иметь живой объект.
 _CRASH_LOG = None
-
-
-def _migrate_generated_dir(old_dir, new_dir):
-    """Один раз перенести старый ``src/generated`` в portable-корень."""
-    old_dir = Path(old_dir)
-    new_dir = Path(new_dir)
-    if old_dir == new_dir or not old_dir.is_dir() or new_dir.exists():
-        return
-    try:
-        new_dir.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(old_dir), str(new_dir))
-    except OSError:
-        pass
-
-
-def _remove_legacy_caches(generated_dir):
-    """Удалить кэши старого формата: миграции нет, только пересборка."""
-    removed = []
-    for name in ("resolved_cache", "item_cache"):
-        path = Path(generated_dir) / name
-        if not path.exists():
-            continue
-        try:
-            shutil.rmtree(str(path))
-            removed.append(name)
-        except OSError:
-            pass
-    return removed
 
 
 def _install_crash_log(generated_dir):
@@ -131,8 +102,8 @@ def _register_platform_actions(
     api.register_menu("Правка", "Повторить", api.request_editor_redo)
     api.register_menu("Правка", "Найти в файле", api.request_editor_find)
     api.register_menu(
-        "Правка",
-        "Найти в файлах VFS…",
+        "Инструменты",
+        "Поиск по файловой системе",
         vfs_search.show,
         "Ctrl+Shift+F",
     )
@@ -181,7 +152,108 @@ def _register_platform_actions(
     commands.register(vfs_search.COMMAND, vfs_search.show)
 
 
-def main():
+class ApplicationContext:
+    """????????? ??????????: ???, ??? ??????? composition root.
+
+    ``bootstrap`` ?????????? ????????, ?? ???????? ``app.exec_()`` ? ??
+    ??????? ``sys.exit``. ??? ????????? smoke/?????????????? ??????
+    ????????? ????????? ?????? ?????????? ?? ????????? ``app_root``,
+    ???????????? event loop ? ???????????????? ????????? ?? ?????
+    :meth:`shutdown`.
+    """
+
+    def __init__(
+        self,
+        *,
+        app,
+        window,
+        api,
+        services,
+        events,
+        commands,
+        operations,
+        tasks,
+        loader,
+        hints,
+        gc_scheduler,
+        window_service,
+        process_executor,
+        settings,
+        app_dir,
+        app_root,
+        generated_dir,
+        projects_dir,
+        paths,
+        snapshot_service,
+        cache_service,
+        workspace_actions,
+        common_actions,
+        vfs_search,
+    ):
+        self.app = app
+        self.window = window
+        self.api = api
+        self.services = services
+        self.events = events
+        self.commands = commands
+        self.operations = operations
+        self.tasks = tasks
+        self.loader = loader
+        self.hints = hints
+        self.gc_scheduler = gc_scheduler
+        self.window_service = window_service
+        self.process_executor = process_executor
+        self.settings = settings
+        self.app_dir = Path(app_dir)
+        self.app_root = Path(app_root)
+        self.generated_dir = Path(generated_dir)
+        self.projects_dir = Path(projects_dir)
+        self.paths = paths
+        self.snapshot_service = snapshot_service
+        self.cache_service = cache_service
+        self.workspace_actions = workspace_actions
+        self.common_actions = common_actions
+        self.vfs_search = vfs_search
+        self.exit_code = 0
+        self._shutdown_done = False
+
+    def shutdown(self):
+        """?????????? ??????? ??????? ? ??????? production-??????????."""
+        if self._shutdown_done:
+            return True
+        self._shutdown_done = True
+        self.services.prebuild.stop()
+        self.hints.close()
+        self.loader.deactivate_all(log=self.api.log)
+        finished = self.tasks.shutdown()
+        if not finished:
+            self.api.log(
+                "?? ??? ??????? ?????? ??????????? ?? ?????????? ?????"
+            )
+        self.process_executor.shutdown()
+        if self.gc_scheduler is not None:
+            self.gc_scheduler.close()
+        return bool(finished)
+
+
+def bootstrap(
+    app_dir=None,
+    app_root=None,
+    argv=None,
+    *,
+    config_dir=None,
+    install_crash_log=True,
+    strict_ui_thread=None,
+):
+    """??????? ?????????? ?? ????? ???????????, ?? ???????? event loop.
+
+    ``app_dir`` ? ??????? ? ?????/???????? (?? ????????? ``src/`` ????? ?
+    ``main.py``), ``app_root`` ? portable-?????? ??? ``config/``,
+    ``projects/`` ? ``generated/``. ? production ``app_root`` ???????????
+    ?? ``app_dir``; ????? ???????? ????????? ???????. ``config_dir``
+    ????????? ????? ?????? ??????? VFS (????? ?? ????????????
+    ??????????? ??? ????????????? ? ???????????? ??? ``APP_STARTED``).
+    """
     import multiprocessing as mp
 
     mp.freeze_support()
@@ -195,6 +267,7 @@ def main():
     from app.search import VfsSearchService
     from app.settings import AppSettings
     from app.workspace import SnapshotService
+    from core.api import localization as localization_ops
     from core.api.graph_jobs import build_section_graph_job
     from core.api.parallel import ProcessBudget
     from core.composition import CoreComposition
@@ -209,7 +282,6 @@ def main():
     from core.resolver.assembly import AssemblyService
     from core.xml.service import XmlResolveService
 
-    from app.features.items import ItemFeatureService
     from sdk import SDK_VERSION, AppPaths
     from ui.module_loader import ModuleLoader
     from ui.platform.common_actions import CommonActions
@@ -224,6 +296,7 @@ def main():
     from sdk.contracts.events import Events
     from ui.bus import CommandBus, EventBus
     from ui.hints.controller import create_controller
+    from ui.platform.gc_scheduler import MainThreadGcScheduler
     from ui.platform.hints import HintService
     from ui.platform.hints.providers import (
         ColorTagProvider,
@@ -242,10 +315,15 @@ def main():
     from ui.platform.theme import apply_theme, configure_cache_dir
     from ui.platform.window_service import WindowService
 
-    # Portable-раскладка: код может лежать в src/, но все данные
-    # приложения — generated/projects — находятся рядом с приложением.
-    app_dir = Path(__file__).resolve().parent
-    app_root = application_root(app_dir)
+    if app_dir is None:
+        app_dir = Path(__file__).resolve().parent
+    app_dir = Path(app_dir).resolve()
+    if app_root is None:
+        app_root = application_root(app_dir)
+    app_root = Path(app_root).resolve()
+    if argv is None:
+        argv = sys.argv
+
     generated_dir = app_root / "generated"
     projects_dir = app_root / "projects"
     settings = AppSettings(app_root / "config" / "app.json")
@@ -254,47 +332,54 @@ def main():
         settings=settings,
         budget=process_budget,
     )
-    _migrate_generated_dir(app_dir / "generated", generated_dir)
     generated_dir.mkdir(parents=True, exist_ok=True)
-    removed_caches = _remove_legacy_caches(generated_dir)
 
     from core.tools.vfs import configure_materialize_root
 
     configure_materialize_root(generated_dir / "assets")
     configure_cache_dir(generated_dir / "theme_icons")
 
-    app = QApplication(sys.argv)
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication(list(argv or []))
     app.setApplicationName("Aderom Config Editor")
     app.setApplicationVersion("0.4.0")
+    # Автоматический циклический GC может сработать в фоновом потоке
+    # TaskService и финализировать PyQt-циклы не в UI-потоке (access
+    # violation). Собираем поколения только таймером главного потока.
+    gc_scheduler = MainThreadGcScheduler(app)
 
-    # Тяжёлые операции не должны выполняться в UI-потоке: в strict-режиме
-    # вызов падает сразу, иначе пишется предупреждение. Отключение для
-    # отладки: ACE_STRICT_UI_THREAD=0.
+    # ??????? ???????? ?? ?????? ??????????? ? UI-??????: ? strict-??????
+    # ????? ?????? ?????, ????? ??????? ??????????????. ?????????? ???
+    # ???????: ACE_STRICT_UI_THREAD=0.
     from runtime_guard import configure_heavy_guard
 
+    if strict_ui_thread is None:
+        strict_ui_thread = os.environ.get("ACE_STRICT_UI_THREAD", "1") != "0"
     configure_heavy_guard(
         lambda: QThread.currentThread() is app.thread(),
-        strict=os.environ.get("ACE_STRICT_UI_THREAD", "1") != "0",
+        strict=bool(strict_ui_thread),
     )
     apply_theme(app)
 
-    _install_crash_log(generated_dir)
+    if install_crash_log:
+        _install_crash_log(generated_dir)
 
-    # 1) Сервисы ядра.
-     # --------------------------------------------------
-    # 1) Сервисы ядра (Композиционный корень создаёт их здесь)
+    # 1) ??????? ????.
+    # --------------------------------------------------
+    # 1) ??????? ???? (?????????????? ?????? ??????? ?? ?????)
     # --------------------------------------------------
 
-    # Общий кэш: CacheService — единственный владелец памяти, resolved и
-    # зарегистрированных namespace-бэкендов.
+    # ????? ???: CacheService ? ???????????? ???????? ??????, resolved ?
+    # ?????????????????? namespace-????????.
     snapshot_service = SnapshotService()
     cache_service = CacheService(
         cache_dir=generated_dir / "cache-v2" / "resolved",
         resolved_max_entries=128,
         resolved_max_chars=256_000_000,
-        # Один файл кэша — это один корень/XML. Рабочий набор большого
-        # VFS может быть больше тысяч файлов, поэтому ограничиваем не
-        # количество, а общий объём (с запасом; типичный кэш — десятки МБ).
+        # ???? ???? ???? ? ??? ???? ??????/XML. ??????? ????? ????????
+        # VFS ????? ???? ?????? ????? ??????, ??????? ???????????? ??
+        # ??????????, ? ????? ????? (? ???????; ???????? ??? ? ??????? ??).
         resolved_max_disk_bytes=1_000_000_000,
         format_version=CACHE_FORMAT_VERSION,
     )
@@ -312,10 +397,10 @@ def main():
     )
     tree_query = TreeQueryService()
 
-    # Граф связей: file/result cache через общий CacheService.
+    # ???? ??????: file/result cache ????? ????? CacheService.
     graph_builder = ReferenceGraphBuilder(cache_service=cache_service)
 
-    # Резолвер и сборка
+    # ???????? ? ??????
     resolver_service = ResolverService(
         cache_service=cache_service,
         process_executor=process_executor,
@@ -328,7 +413,7 @@ def main():
         generated_dir=generated_dir,
     )
 
-    # Фасад (тонкий, только агрегирует сервисы)
+    # ????? (??????, ?????? ?????????? ???????)
     services = CoreComposition(
         tree_builder=tree_builder,
         tree_query=tree_query,
@@ -344,16 +429,8 @@ def main():
     services.patch.patch_commit.audit = PatchAuditLog.for_session(
         generated_dir,
     )
-    item_features = ItemFeatureService(
-        cache_service=services.cache_service,
-        generated_dir=services.generated_dir,
-        localization=services.data.localization,
-        localization_index=services.data.localization_index,
-        resolver=services.resolve.resolver,
-        process_executor=process_executor,
-    )
 
-    # 2) Сервисы платформы.
+    # 2) ??????? ?????????.
     events = EventBus()
     commands = CommandBus()
     operations = OperationRegistry()
@@ -375,26 +452,20 @@ def main():
         snapshot_service=snapshot_service,
         operations=operations,
         window_service=window_service,
-        items=item_features,
         app_settings=settings,
         process_executor=process_executor,
     )
-    if removed_caches:
-        api.log(
-            "Кэш старого формата удалён: %s (пересборка при первом обращении)"
-            % ", ".join(removed_caches)
-        )
-    # Внешний редактор всегда открывает файлы только для чтения.
+    # ??????? ???????? ?????? ????????? ????? ?????? ??? ??????.
     services.resolve.set_project_active(api.can_edit_documents)
 
-    # Движок подсказок: провайдеры регистрируются в composition root,
-    # модули только подключают его к своим текстовым полям через SDK.
+    # ?????? ?????????: ?????????? ?????????????? ? composition root,
+    # ?????? ?????? ?????????? ??? ? ????? ????????? ????? ????? SDK.
     hints = HintService(
         services=services,
         events=events,
         tasks=tasks,
-        # Подсказкам нужен сырой лес: они работают внутри платформы,
-        # а не через публичный SDK-контракт.
+        # ?????????? ????? ????? ???: ??? ???????? ?????? ?????????,
+        # ? ?? ????? ????????? SDK-????????.
         forest_getter=lambda: api.workspace.forest,
         overlay_getter=api.project_overlay,
         log_fn=api.log,
@@ -410,22 +481,25 @@ def main():
         KeyProvider,
         DirectiveProvider,
     ):
-        # LTX-провайдеры регистрируются всегда, но временно отключены
-        # флагом LTX_HINTS_ENABLED (ui/hints/providers/flags.py).
+        # LTX-?????????? ?????????????? ??????, ?? ???????? ?????????
+        # ?????? LTX_HINTS_ENABLED (ui/hints/providers/flags.py).
         hints.register(provider_type(hints.catalogs))
     api.hints = hints
 
-    # 2.1) Платформенные workspace и общие действия (ADR-33).
+    # 2.1) ????????????? workspace ? ????? ???????? (ADR-33).
     workspace_actions = WorkspaceActions(api, services, tasks, events)
-    workspace_actions.config_dir = workspace_actions.detect_config_dir()
+    if config_dir is not None:
+        workspace_actions.config_dir = Path(config_dir)
+    else:
+        workspace_actions.config_dir = workspace_actions.detect_config_dir()
     if workspace_actions.config_dir:
         api.log(
-            "Каталог конфигов (VFS игры): %s"
+            "??????? ???????? (VFS ????): %s"
             % workspace_actions.config_dir
         )
     else:
         api.log(
-            "Каталог конфигов не найден — будет запрошен при запуске."
+            "??????? ???????? ?? ?????? ? ????? ???????? ??? ???????."
         )
 
     common_actions = CommonActions(api, services, tasks)
@@ -443,7 +517,7 @@ def main():
         vfs_search,
     )
 
-    # 3) Загрузка модулей (до построения окна, чтобы регистрации попали в меню).
+    # 3) ???????? ??????? (?? ?????????? ????, ????? ??????????? ?????? ? ????).
     def make_context(manifest):
         return build_module_context(
             manifest,
@@ -454,7 +528,13 @@ def main():
             tasks=tasks,
             services=services,
             paths=paths,
-            items=item_features,
+            cache=services.cache_service,
+            assets=services.tree,
+            localization=services.data.localization,
+            localization_index=services.data.localization_index,
+            localization_ops=localization_ops,
+            textures=services.graphics,
+            cache_root=generated_dir / "cache-v2",
             process_executor=process_executor,
             graph_worker=build_section_graph_job,
         )
@@ -468,6 +548,7 @@ def main():
             log=api.log,
         ),
     )
+    api.bind_module_loader(loader)
     loader.discover_and_load(log=api.log)
     for module_id, info in sorted(loader.describe().items()):
         details = info["state"]
@@ -477,33 +558,58 @@ def main():
             details += ": %s" % info["error"]
         elif info["skipped"]:
             details += ": %s" % ", ".join(info["skipped"])
-        api.log("Модуль %s: %s" % (module_id, details))
+        api.log("?????? %s: %s" % (module_id, details))
 
-    # 4) Главное окно. Сразу разворачиваем: рабочая среда рассчитана
-    # на широкий экран (дерево + редактор + диагностика).
+    # 4) ??????? ????. ????? ?????????????: ??????? ????? ??????????
+    # ?? ??????? ????? (?????? + ???????? + ???????????).
     window = MainWindow(api)
     if window.layout_restored:
         window.show()
     else:
         window.showMaximized()
 
-    # 5) Активация модулей и старт.
+    # 5) ????????? ??????? ? ?????.
     loader.activate_all(log=api.log)
     events.publish(Events.APP_STARTED)
 
-    code = app.exec_()
+    return ApplicationContext(
+        app=app,
+        window=window,
+        api=api,
+        services=services,
+        events=events,
+        commands=commands,
+        operations=operations,
+        tasks=tasks,
+        loader=loader,
+        hints=hints,
+        gc_scheduler=gc_scheduler,
+        window_service=window_service,
+        process_executor=process_executor,
+        settings=settings,
+        app_dir=app_dir,
+        app_root=app_root,
+        generated_dir=generated_dir,
+        projects_dir=projects_dir,
+        paths=paths,
+        snapshot_service=snapshot_service,
+        cache_service=cache_service,
+        workspace_actions=workspace_actions,
+        common_actions=common_actions,
+        vfs_search=vfs_search,
+    )
 
-    services.prebuild.stop()
-    hints.close()
-    loader.deactivate_all(log=api.log)
-    if not tasks.shutdown():
-        api.log(
-            "Не все фоновые задачи завершились за отведённое время"
-        )
-    process_executor.shutdown()
-    sys.exit(code)
+
+def main():
+    """Python-????? ?????: DPI, event loop, ??????? ??????????."""
+    _dpi()
+    context = bootstrap(
+        app_dir=Path(__file__).resolve().parent,
+    )
+    context.exit_code = int(context.app.exec_())
+    context.shutdown()
+    sys.exit(context.exit_code)
 
 
 if __name__ == "__main__":
-    _dpi()
     main()

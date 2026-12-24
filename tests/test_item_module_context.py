@@ -11,10 +11,12 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from tests.support import SRC  # noqa: F401
+from tests.item_domain_support import make_viewer_feature
 
 from sdk.contracts import ProjectOverlay
 from sdk.features.documents import EffectiveText, ResolvedDraftInfo
-from sdk.features.items import ItemEntry, LocalizationString
+from sdk.features.items import ItemEntry
+from sdk.features.localization import LocalizationEntry
 from sdk.kernel import ModuleManifest
 from core.localization import edit_localization_text
 from app.projects import ProjectService
@@ -40,7 +42,7 @@ class _Platform:
             section="item",
             fields=(),
             name_text="Старое имя",
-            name_source=LocalizationString(
+            name_source=LocalizationEntry(
                 "st_name",
                 "Старое имя",
                 self.path,
@@ -143,6 +145,9 @@ class _Platform:
         value,
         on_done=None,
         owner=None,
+        *,
+        inheritance_mode=None,
+        blocking_value="",
     ):
         self.field_edits.append((tab_id, section, key, value))
         if on_done is not None:
@@ -158,6 +163,9 @@ class _Platform:
         value,
         on_done=None,
         owner=None,
+        *,
+        inheritance_mode=None,
+        blocking_value="",
     ):
         self.field_edits.append((tab_id, section, new_key, value))
         if on_done is not None:
@@ -189,31 +197,6 @@ class _Platform:
         owner=None,
     ):
         return SimpleNamespace(unsubscribe=lambda: None)
-
-
-class _ItemsProvider:
-    def __init__(self, platform):
-        self._platform = platform
-
-    def item_entry(self, tab_id, section):
-        return self._platform.entry
-
-    def build_item_entry(self, forest, text, section, log=None, overlay=None):
-        return self._platform.entry
-
-    def build_item_entry_from_block(
-        self,
-        forest,
-        block_text,
-        section,
-        offset=0,
-        log=None,
-        overlay=None,
-    ):
-        return self._platform.entry
-
-    def edit_localization_text(self, text, key, value):
-        return edit_localization_text(text, key, value)
 
 
 class _Tasks:
@@ -257,9 +240,14 @@ class ItemViewerContextBoundaryTest(unittest.TestCase):
                     str(Path(left)).lower() == str(Path(right)).lower()
                 ),
             ),
-            items=_ItemsProvider(self.platform),
         )
-        self.feature = ItemViewerFeature(self.ctx, session=None)
+        from tests.item_domain_support import FakeItemDomain
+
+        self.feature = make_viewer_feature(
+            self.ctx,
+            session=None,
+            domain=FakeItemDomain(self.platform.entry),
+        )
         self.feature._tab_id = "base.resolved:system.ltx"
         self.feature._root_path = Path("system.ltx")
         self.feature._title = "[Res]system.ltx"
@@ -326,9 +314,14 @@ class ItemTextToProjectDraftTest(unittest.TestCase):
                     str(Path(left)).lower() == str(Path(right)).lower()
                 ),
             ),
-            items=_ItemsProvider(self.platform),
         )
-        self.feature = ItemViewerFeature(self.ctx, session=None)
+        from tests.item_domain_support import FakeItemDomain
+
+        self.feature = make_viewer_feature(
+            self.ctx,
+            session=None,
+            domain=FakeItemDomain(self.platform.entry),
+        )
         self.feature._tab_id = "base.resolved:system.ltx"
         self.feature._root_path = Path("system.ltx")
         self.feature._title = "[Res]system.ltx"

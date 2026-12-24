@@ -10,8 +10,9 @@ from pathlib import Path
 from tests.support import SRC  # noqa: F401
 
 from app.documents import (
-    prepare_field_edit_job,
+    prepare_impact_batch_target_job,
     prepare_line_edit_target_job,
+    sections_from_sdk,
 )
 from app.patching.preview import (
     ProjectPreviewBuilder,
@@ -26,6 +27,7 @@ from core.api.parallel import ProcessBudget, can_spawn_processes
 from core.api.patch_jobs import plan_ltx_patch_job, plan_xml_patch_job
 from core.api.patches import PatchOptions
 from core.tree.graph import GraphBuildCancelled
+from sdk.features.documents import ResolvedSection, ResolvedSectionValue
 
 
 class _PatchForest:
@@ -194,23 +196,45 @@ class ProcessExecutorTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             executor.map(_fail, [1])
 
-    def test_prepare_field_edit_job_roundtrips_parsed_document(self):
+    def test_prepare_impact_batch_target_job_roundtrips_provenance(self):
         if not can_spawn_processes():
             self.skipTest("spawn недоступен в этом окружении")
         text = "[section]\nkey = 1\n" + ("\n" * 400_000)
-        parsed = parse_ltx_document(text)
+        sections = sections_from_sdk(
+            (
+                ResolvedSection(
+                    "section",
+                    (),
+                    (
+                        ResolvedSectionValue(
+                            "key",
+                            "1",
+                            "section",
+                            "",
+                            ("section",),
+                        ),
+                    ),
+                ),
+            )
+        )
         executor = ProcessExecutor(workers=2)
         self.addCleanup(executor.shutdown)
 
         result = executor.map(
-            prepare_field_edit_job,
-            [(text, (), "section", "key", "2", None, parsed)],
+            prepare_impact_batch_target_job,
+            [(
+                text,
+                sections,
+                (("section", "key", "set", "2"),),
+                "preserve_children",
+                None,
+            )],
             chunksize=1,
         )[0]
 
-        self.assertEqual(result.action, "replace")
+        self.assertEqual(result.mode, "preserve_children")
         self.assertIn("key = 2", result.new_text)
-        self.assertIsNotNone(result.parsed)
+        self.assertIn("key", {str(entry.key) for entry in result.edits})
 
     def test_line_target_job_does_not_transfer_source_map(self):
         if not can_spawn_processes():

@@ -2,6 +2,7 @@
 """UI-контракты SDK: протокол платформы, файлы, подсказки."""
 
 from .api import UiApi
+from .actions import EditorSectionActionContext
 from .files import FileOpenHandler, FileReader, RawTextMetadata
 from .windows import DockSpec, TabSpec, WindowSpec
 from .hints import (
@@ -35,6 +36,7 @@ from .hints import (
 
 __all__ = [
     "UiApi",
+    "EditorSectionActionContext",
     "WindowSpec",
     "DockSpec",
     "TabSpec",

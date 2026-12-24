@@ -40,6 +40,10 @@ from sdk.features.projects import SavedDraft
 
 from app.documents import collapse_duplicated_text
 from app.json_io import write_json_atomic
+from app.resolved_owners import (
+    OwnerResolvedDraftSnapshot,
+    OwnerTextSnapshot,
+)
 
 from .assets import ProjectAssetRegistry
 from .change_ranges import line_numbers_to_ranges
@@ -113,6 +117,13 @@ def _serialized_lifecycle(method):
 
 _SEMANTIC_PROCESS_THRESHOLD = 2 * 1024 * 1024
 _LINE_DIFF_PROCESS_THRESHOLD = 256 * 1024
+
+
+def _original_file_text(path: Path) -> str:
+    """Исходный текст физического файла по правилам чтения проекта."""
+    if Path(path).suffix.lower() == ".xml":
+        return read_xml_text(path)
+    return read_text_safe(path)
 
 
 def _semantic_ranges_impl(original, current, line_sources=()):
@@ -974,6 +985,14 @@ class ProjectService:
             draft.current_text,
         ) or ()
 
+    def line_change_ranges(self, original, current):
+        """Карта изменённых строк между двумя текстами.
+
+        Вызывается из фоновой задачи: крупный diff уходит в
+        ``ProcessExecutor`` через единый :meth:`_changed_line_ranges`.
+        """
+        return self._changed_line_ranges(original, current)
+
     def _changed_line_ranges(self, original, current):
         """Diff строк: крупный текст считается в ProcessExecutor.
 
@@ -1090,11 +1109,7 @@ class ProjectService:
             if original_text is not None:
                 original = str(original_text)
             elif path.is_file():
-                original = (
-                    read_xml_text(path)
-                    if path.suffix.lower() == ".xml"
-                    else read_text_safe(path)
-                )
+                original = _original_file_text(path)
             else:
                 original = ""
             draft = ProjectDraft(
@@ -1119,6 +1134,188 @@ class ProjectService:
             self._invalidate_preview_cache(path)
 
         return draft
+
+    def apply_owner_draft_updates(
+        self,
+        updates,
+        remove_resolved=(),
+    ) -> bool:
+        """Атомарно записать подготовленные правки файлов-владельцев.
+
+        Все черновики одной пользовательской правки обновляются в памяти
+        проекта одной транзакцией: при ошибке или устаревшем ожидаемом
+        тексте не применяется ни одна правка. Перенесённые field-only
+        resolved-черновики удаляются в той же транзакции. Запись JSON на
+        диск остаётся общей очереди сохранения проекта.
+        """
+        items = list(updates or ())
+        removals = list(remove_resolved or ())
+        if not items and not removals:
+            return True
+        removed_targets = []
+        with self._state_lock:
+            project = self._require_active()
+            prepared = []
+            seen = set()
+            for update in items:
+                path = Path(update.path)
+                key = self.path_key(path)
+                if key in seen:
+                    return False
+                seen.add(key)
+                draft = project.drafts.get(key)
+                if (
+                    draft is not None
+                    and str(draft.current_text) != str(update.expected_text)
+                ):
+                    return False
+                prepared.append((path, key, update, draft))
+            removed_drafts = []
+            for resolved_key_value, resolved_revision in removals:
+                key = str(resolved_key_value or "")
+                if not key:
+                    continue
+                resolved = project.resolved_drafts.get(key)
+                if resolved is None:
+                    continue
+                if int(getattr(resolved, "revision", 0) or 0) != int(
+                    resolved_revision or 0
+                ):
+                    return False
+                removed_drafts.append((key, resolved))
+            originals = []
+            try:
+                for key, resolved in removed_drafts:
+                    project.resolved_drafts.pop(key, None)
+                    self._invalidate_preview_cache(
+                        Path(resolved.root_path)
+                    )
+                    removed_targets.append(
+                        self.draft_store.resolved_target(
+                            project.root_dir,
+                            resolved,
+                        )
+                    )
+                for path, key, update, draft in prepared:
+                    originals.append(
+                        (key, draft, None if draft is None else copy.copy(draft))
+                    )
+                    self._update_draft_locked(
+                        path,
+                        update.new_text,
+                        original_text=update.original_text,
+                    )
+                if removed_drafts:
+                    self._bump_content_revision()
+                    self._clear_overlay_cache()
+            except Exception:
+                log.exception(
+                    "Проект: не удалось атомарно обновить черновики-владельцы"
+                )
+                for key, resolved in removed_drafts:
+                    project.resolved_drafts[key] = resolved
+                for key, _draft, old in reversed(originals):
+                    if old is None:
+                        project.drafts.pop(key, None)
+                    else:
+                        project.drafts[key] = old
+                self._bump_content_revision()
+                self._clear_overlay_cache()
+                for update in items:
+                    self._invalidate_preview_cache(Path(update.path))
+                for _key, resolved in removed_drafts:
+                    self._invalidate_preview_cache(Path(resolved.root_path))
+                return False
+        if removed_targets:
+            if self._write_lock.acquire(blocking=False):
+                try:
+                    for target in removed_targets:
+                        self.draft_store.delete_target(target)
+                finally:
+                    self._write_lock.release()
+            else:
+                for target in removed_targets:
+                    self._queue_deferred_delete(target)
+        return True
+
+    def changed_resolved_draft_snapshots(self):
+        """Снимки изменённых resolved-черновиков для переноса владельцам."""
+        with self._state_lock:
+            project = self.active
+            if project is None:
+                return ()
+            result = []
+            for key, draft in sorted(
+                project.resolved_drafts.items(),
+                key=lambda item: (
+                    self.path_key(item[1].root_path),
+                    str(item[0]),
+                ),
+            ):
+                if not draft.has_changes:
+                    continue
+                result.append(
+                    OwnerResolvedDraftSnapshot(
+                        key=str(key),
+                        tab_id=str(draft.tab_id or ""),
+                        root_path=Path(draft.root_path),
+                        original_text=str(draft.original_text or ""),
+                        current_text=str(draft.current_text or ""),
+                        line_sources=tuple(draft.line_sources or ()),
+                        sections=tuple(draft.sections or ()),
+                        revision=int(getattr(draft, "revision", 0) or 0),
+                    )
+                )
+            return tuple(result)
+
+    def draft_text_snapshot(self, path) -> Optional[OwnerTextSnapshot]:
+        """Текущий и исходный текст файла для подготовки owner-правки.
+
+        Чтение оригинала выполняется вне блокировки состояния; если
+        черновик появился параллельно, возвращается его актуальный текст.
+        ``None`` означает, что файла нет ни в черновиках, ни на диске.
+        """
+        path = Path(path)
+        key = self.path_key(path)
+        with self._state_lock:
+            project = self.active
+            if project is None:
+                return None
+            draft = project.drafts.get(key)
+            if draft is not None:
+                return OwnerTextSnapshot(
+                    current_text=str(draft.current_text or ""),
+                    original_text=str(draft.original_text or ""),
+                    is_new=bool(draft.is_new),
+                    has_draft=True,
+                    revision=int(draft.revision),
+                )
+        if not path.is_file():
+            return None
+        try:
+            original = _original_file_text(path)
+        except OSError:
+            return None
+        with self._state_lock:
+            current = self.active
+            if current is not project:
+                return None
+            draft = project.drafts.get(key)
+            if draft is not None:
+                return OwnerTextSnapshot(
+                    current_text=str(draft.current_text or ""),
+                    original_text=str(draft.original_text or ""),
+                    is_new=bool(draft.is_new),
+                    has_draft=True,
+                    revision=int(draft.revision),
+                )
+            return OwnerTextSnapshot(
+                current_text=str(original or ""),
+                original_text=str(original or ""),
+                is_new=False,
+                has_draft=False,
+                revision=0,
+            )
 
     def save_draft(
         self,
@@ -2049,6 +2246,7 @@ class ProjectService:
         current_text,
         line_sources=None,
         sources_edit=None,
+        sections=None,
     ) -> ProjectResolvedDraft:
         project = self._require_active()
         key = resolved_key(tab_id, root_path)
@@ -2081,6 +2279,7 @@ class ProjectService:
                     saved_text=original_text,
                     tab_id=str(tab_id or ""),
                     line_sources=tuple(line_sources or ()),
+                    sections=tuple(sections or ()),
                     revision=1,
                     updated_at=time.time(),
                 )
@@ -2094,6 +2293,12 @@ class ProjectService:
                 self._bump_content_revision()
             else:
                 content_changed = draft.current_text != current_text
+                sections_changed = False
+                if sections is not None:
+                    new_sections = tuple(sections or ())
+                    if tuple(draft.sections or ()) != new_sections:
+                        draft.sections = new_sections
+                        sections_changed = True
                 if line_sources is not None:
                     # Не сравниваем миллион источников в UI-потоке:
                     # новая последовательность считается изменением.
@@ -2109,6 +2314,7 @@ class ProjectService:
                 draft.title = str(title or draft.title)
                 if content_changed:
                     draft.change_ranges = None
+                if content_changed or sections_changed:
                     self._bump_content_revision()
                     draft.revision += 1
                     draft.updated_at = time.time()

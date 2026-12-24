@@ -1,10 +1,9 @@
 # -*- coding: utf-8 -*-
 """Общие операции с LTX-файлами-победителями.
 
-Модуль вынесен из ``ltx_override``/``ltx_in_place``: оба режима одинаково
-ищут физический файл строки, номер строки в нём и применяют замены. Здесь
-только чтение/поиск/замена; планирование и предупреждения остаются в
-сервисах.
+Модуль вынесен из ``ltx_override``: режим override ищет физический файл
+строки, номер строки в нём и применяет замены. Здесь только
+чтение/поиск/замена; планирование и предупреждения остаются в сервисах.
 """
 
 from __future__ import annotations
@@ -183,107 +182,7 @@ def split_line_ending(line: str) -> Tuple[str, str]:
     return line, ""
 
 
-def _comparable_key_line(line: str):
-    """Сравнимое представление LTX-строки без пробелов и комментариев."""
-    clean = strip_comments(str(line or "")).strip()
-    if not clean:
-        return None
-    parsed = parse_key_line(clean)
-    if parsed is None:
-        return None
-    operation, key, raw_value, has_value = parsed
-    if not has_value:
-        return (operation, key.casefold(), None)
-    value, _inside = parse_value(raw_value)
-    return (operation, key.casefold(), value)
 
-
-def find_winner_line(
-    path: Path,
-    old_line: str,
-    used: Optional[set] = None,
-) -> int:
-    """Найти номер строки в файле-победителе по её тексту.
-
-    Resolved-текст нормализует пробелы, поэтому физическая строка может
-    отличаться табами или числом пробелов. Сначала ищем точное
-    совпадение, затем совпадение без учёта пробелов и разбора LTX.
-    """
-    text, _encoding = read_ltx(path)
-    needle = str(old_line or "").strip()
-    if not needle:
-        return 0
-    used = used or set()
-    flat = " ".join(needle.split())
-    lines = text.splitlines()
-    fallback = 0
-    for number, line in enumerate(lines, 1):
-        if number in used:
-            continue
-        stripped = line.strip()
-        if stripped == needle:
-            return number
-        if not fallback and " ".join(stripped.split()) == flat:
-            fallback = number
-    if fallback:
-        return fallback
-
-    comparable = _comparable_key_line(needle)
-    if comparable is None:
-        return 0
-    for number, line in enumerate(lines, 1):
-        if number in used:
-            continue
-        if _comparable_key_line(line) == comparable:
-            return number
-    return 0
-
-
-def find_section_key_line(
-    path: Path,
-    section: Optional[str],
-    key: Optional[str],
-    used: Optional[set] = None,
-) -> int:
-    """Найти строку ключа по секции и имени.
-
-    Нужен, когда resolved-строка не совпадает с физической строкой
-    победителя (например, из-за уже применённого DLTX-патча).
-    """
-    if not section or not key:
-        return 0
-
-    text, _encoding = read_ltx(path)
-    used = used or set()
-    current = None
-    wanted_section = str(section).lower()
-    wanted_key = str(key).lower()
-
-    for number, line in enumerate(text.splitlines(), 1):
-        clean = strip_comments(line).strip()
-        if not clean:
-            continue
-
-        header = parse_section_header(clean)
-        if header is not None:
-            current = header[1]
-            continue
-
-        parsed = parse_key_line(clean)
-        if parsed is None:
-            continue
-
-        operation, found_key, _raw, has_value = parsed
-        if (
-            operation == "set"
-            and has_value
-            and current == wanted_section
-            and found_key.lower() == wanted_key
-            and number not in used
-        ):
-            return number
-
-    return 0
 
 
 def apply_replacements(

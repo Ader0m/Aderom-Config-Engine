@@ -59,11 +59,9 @@ from .domain import (
     LootEntry,
     LootSearchResult,
     LootSection,
-    affected_inheritors,
     item_base_section,
     item_key_for_uses,
     parse_chance,
-    add_sections_plan,
     section_exists_for_item,
     split_item_uses,
     validate_chance,
@@ -72,7 +70,6 @@ from .domain import (
 )
 
 WINDOW_KEY = "death_loot.window"
-PARENT_EDIT_KEY = "death_loot.parent_edit"
 PICKER_KEY = "death_loot.item_picker"
 FILTER_DELAY_MS = 200
 
@@ -177,113 +174,6 @@ class DropScrollArea(QScrollArea):
                 event.acceptProposedAction()
                 return
         super().dropEvent(event)
-
-
-class ParentEditDialog(QDialog):
-    """«Редактирование родителя»: значения наследников и их применение."""
-
-    def __init__(
-        self,
-        parent,
-        section_name,
-        item_id,
-        parent_value,
-        inheritors,
-        theme_color=None,
-    ):
-        super().__init__(parent)
-        self._theme_color = theme_color or (
-            lambda name, fallback=None: fallback
-        )
-        self._parent_value = str(parent_value)
-        self._not_apply_mode = False
-        self.setWindowTitle("Редактирование родителя")
-        self.setModal(True)
-        self._inheritors = tuple(inheritors or ())
-        self._rows = []
-        layout = QVBoxLayout(self)
-
-        header = QLabel(
-            "Секция <b>[%s]</b>, предмет <b>%s</b><br>"
-            "Новое значение родителя: <b>%s</b>"
-            % (section_name, item_id, parent_value)
-        )
-        header.setTextFormat(Qt.RichText)
-        header.setWordWrap(True)
-        layout.addWidget(header)
-
-        hint = QLabel(
-            "Справа показан конечный результат для наследников. По "
-            "умолчанию новое значение применяется ко всем; «НЕ применять "
-            "к наследникам» вернёт старые значения (в наследниках будет "
-            "создано переопределение), ручные правки сохраняются."
-        )
-        hint.setWordWrap(True)
-        layout.addWidget(hint)
-
-        self.scroll = QScrollArea()
-        self.scroll.setWidgetResizable(True)
-        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        grid_host = QWidget()
-        grid = QGridLayout(grid_host)
-        grid.setContentsMargins(0, 0, 0, 0)
-        grid.setAlignment(Qt.AlignTop)
-        grid.addWidget(QLabel("Секция"), 0, 0)
-        grid.addWidget(QLabel("Было"), 0, 1)
-        grid.addWidget(QLabel("Станет"), 0, 2)
-        for row_index, (name, old_value) in enumerate(self._inheritors, 1):
-            name_label = QLabel("[%s]" % name)
-            old_label = QLabel(str(old_value))
-            edit = QLineEdit(str(parent_value))
-            edit._manual = False
-            edit.textEdited.connect(
-                lambda _text, field=edit: setattr(field, "_manual", True)
-            )
-            grid.addWidget(name_label, row_index, 0)
-            grid.addWidget(old_label, row_index, 1)
-            grid.addWidget(edit, row_index, 2)
-            self._rows.append((name, str(old_value), edit))
-        self.scroll.setWidget(grid_host)
-        layout.addWidget(self.scroll, 1)
-
-        controls = QHBoxLayout()
-        self.not_apply_btn = QPushButton("НЕ применять к наследникам")
-        self.not_apply_btn.setCheckable(True)
-        self.not_apply_btn.clicked.connect(self._on_not_apply_toggled)
-        _style_action_button(self.not_apply_btn, "accent", self._theme_color)
-        controls.addWidget(self.not_apply_btn)
-        controls.addStretch(1)
-        self.cancel_btn = QPushButton("Отмена")
-        self.cancel_btn.clicked.connect(self.reject)
-        controls.addWidget(self.cancel_btn)
-        self.apply_btn = QPushButton("Применить")
-        self.apply_btn.clicked.connect(self.accept)
-        controls.addWidget(self.apply_btn)
-        self._update_apply_button()
-        layout.addLayout(controls)
-        self.resize(640, 460)
-
-    def _update_apply_button(self):
-        token = "accent" if self._not_apply_mode else "accent_red"
-        _style_action_button(self.apply_btn, token, self._theme_color)
-
-    def _on_not_apply_toggled(self, checked):
-        self._not_apply_mode = bool(checked)
-        for _name, old_value, edit in self._rows:
-            if not edit._manual:
-                edit.setText(
-                    old_value
-                    if self._not_apply_mode
-                    else self._parent_value
-                )
-        self._update_apply_button()
-
-    def values(self):
-        return [
-            (name, old_value, edit.text().strip())
-            for name, old_value, edit in self._rows
-        ]
 
 
 class SearchResultsModel(QAbstractTableModel):
@@ -458,6 +348,7 @@ class AddItemDialog(QDialog):
         model,
         images=None,
         theme_color=None,
+        preview_add_item=None,
     ):
         super().__init__(parent)
         self._item = item
@@ -468,6 +359,10 @@ class AddItemDialog(QDialog):
         self._theme_color = theme_color or (
             lambda name, fallback=None: fallback
         )
+        self._preview_add_item = preview_add_item
+        self._preview_seq = 0
+        self._preview_pending = False
+        self._closed = False
         self._result = None
         self._excluded = set()
         self._candidates = ()
@@ -682,56 +577,129 @@ class AddItemDialog(QDialog):
             self.preview_list.addItem(entry)
         self.preview_list.verticalScrollBar().setValue(scroll)
 
-    def _update_preview(self, *_args):
-        self.error_label.setText("")
-        key, key_error = self._current_key()
-        if key_error:
-            self._candidates = ()
-            self._included_values = {}
-            self.preview_title.setText("Предмет появится в секциях:")
-            self._sync_no_others_button()
-            self.preview_list.clear()
-            entry = QListWidgetItem(key_error)
-            entry.setFlags(Qt.NoItemFlags)
-            self.preview_list.addItem(entry)
+    def _set_preview_error(self, message):
+        self._candidates = ()
+        self._included_values = {}
+        self.preview_title.setText("Предмет появится в секциях:")
+        self._sync_no_others_button()
+        self.preview_list.clear()
+        entry = QListWidgetItem(str(message or "Ошибка анализа."))
+        entry.setFlags(Qt.NoItemFlags)
+        self.preview_list.addItem(entry)
+
+    def _apply_impact_report(self, report, error, chance_text):
+        if error:
+            self._set_preview_error(error)
             return
-        chance_text = str(self.chance_edit.text() or "").strip()
-        if parse_chance(chance_text) is None:
-            self._candidates = ()
-            self._included_values = {}
-            self.preview_title.setText("Предмет появится в секциях:")
-            self._sync_no_others_button()
-            self.preview_list.clear()
-            entry = QListWidgetItem("Укажите корректный шанс.")
-            entry.setFlags(Qt.NoItemFlags)
-            self.preview_list.addItem(entry)
+        if report is None:
+            self._set_preview_error("Анализ изменений недоступен.")
             return
-        plan = add_sections_plan(
-            self._model,
-            self._section_name,
-            key or "",
-            chance_text,
-            tuple(self._excluded),
+        report_error = str(getattr(report, "error", "") or "")
+        if report_error:
+            self._set_preview_error(report_error)
+            return
+        entries = tuple(getattr(report, "entries", ()) or ())
+        ordered = sorted(
+            entries,
+            key=lambda entry: (
+                0 if getattr(entry, "target", False) else 1
+            ),
         )
-        self._candidates = plan.candidates
+        candidates = []
+        seen = set()
+        for entry in ordered:
+            is_target = bool(getattr(entry, "target", False))
+            kind = str(getattr(entry, "kind", "") or "")
+            if not is_target and kind not in ("new_inherited", "inherited"):
+                continue
+            section = str(getattr(entry, "section", "") or "")
+            if not section:
+                continue
+            low = section.lower()
+            if low in seen:
+                continue
+            seen.add(low)
+            new_value = getattr(entry, "new_value", None)
+            value = (
+                str(new_value)
+                if new_value is not None
+                else str(chance_text)
+            )
+            candidates.append((section, value))
+        self._candidates = tuple(candidates)
         candidate_lows = set(self._candidate_lows())
         self._excluded &= candidate_lows
+        self._excluded.discard(self._target_low)
         self._included_values = {
-            name.lower(): value for name, value in plan.sections
+            name.lower(): value for name, value in self._candidates
         }
-        hidden = len(plan.candidates) - len(plan.sections)
-        if hidden:
+        total = len(self._candidates)
+        excluded_count = sum(
+            1
+            for low in self._candidate_lows()
+            if low in self._excluded and low != self._target_low
+        )
+        included = total - excluded_count
+        if excluded_count:
             self.preview_title.setText(
                 "Предмет появится в секциях (%d из %d, исключено %d):"
-                % (len(plan.sections), len(plan.candidates), hidden)
+                % (included, total, excluded_count)
             )
         else:
             self.preview_title.setText(
-                "Предмет появится в секциях (%d):"
-                % len(plan.sections)
+                "Предмет появится в секциях (%d):" % included
             )
         self._sync_no_others_button()
         self._render_sections()
+
+    def _update_preview(self, *_args):
+        self.error_label.setText("")
+        self._preview_seq += 1
+        token = self._preview_seq
+        self._preview_pending = True
+        key, key_error = self._current_key()
+        if key_error:
+            self._preview_pending = False
+            self._set_preview_error(key_error)
+            return
+        chance_text = str(self.chance_edit.text() or "").strip()
+        if parse_chance(chance_text) is None:
+            self._preview_pending = False
+            self._set_preview_error("Укажите корректный шанс.")
+            return
+        provider = self._preview_add_item
+        if not callable(provider):
+            self._preview_pending = False
+            self._set_preview_error("Анализ изменений недоступен.")
+            return
+
+        def on_report(report, error):
+            if self._closed or token != self._preview_seq:
+                return
+            self._preview_pending = False
+            self._apply_impact_report(report, error, chance_text)
+
+        try:
+            provider(
+                self._section_name,
+                key or "",
+                chance_text,
+                on_report,
+            )
+        except Exception as exc:
+            if not self._closed and token == self._preview_seq:
+                self._preview_pending = False
+                self._apply_impact_report(None, str(exc), chance_text)
+
+    def closeEvent(self, event):
+        self._closed = True
+        self._preview_seq += 1
+        super().closeEvent(event)
+
+    def reject(self):
+        self._closed = True
+        self._preview_seq += 1
+        super().reject()
 
     def _excluded_names(self):
         return tuple(
@@ -793,6 +761,7 @@ class DeathLootWindow(QDialog):
         on_uses_edit=None,
         on_delete_item=None,
         on_add_item=None,
+        preview_add_item=None,
         on_global_search=None,
         on_window_closed=None,
         on_copy_text=None,
@@ -809,6 +778,7 @@ class DeathLootWindow(QDialog):
         self._on_uses_edit = on_uses_edit
         self._on_delete_item = on_delete_item
         self._on_add_item = on_add_item
+        self._preview_add_item = preview_add_item
         self._on_global_search = on_global_search
         self._on_window_closed = on_window_closed
         self._on_copy_text = on_copy_text
@@ -1907,6 +1877,7 @@ class DeathLootWindow(QDialog):
             self._model,
             images=self._images,
             theme_color=self._theme_color,
+            preview_add_item=self._preview_add_item,
         )
         if dialog.exec_() == QDialog.Accepted:
             values = dialog.values()
@@ -1952,26 +1923,6 @@ class DeathLootWindow(QDialog):
         if section is None or section.group == "service":
             return
         self._open_add_dialog(str(data.section))
-
-    # -------------------------------------------------- диалог родителя
-    def prompt_parent_edit(
-        self,
-        section_name,
-        item_id,
-        parent_value,
-        inheritors,
-    ):
-        dialog = ParentEditDialog(
-            self,
-            section_name,
-            item_id,
-            parent_value,
-            inheritors,
-            theme_color=self._theme_color,
-        )
-        if dialog.exec_() != QDialog.Accepted:
-            return None
-        return dialog.values()
 
     def closeEvent(self, event):
         if self._on_window_closed is not None:

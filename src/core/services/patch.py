@@ -19,7 +19,6 @@ from core.patching.xml.verifier import (
 )
 from core.patching.xml.fork import XmlForkService
 from core.patching.ltx.override import LtxOverrideService
-from core.patching.ltx.in_place import LtxInPlaceService
 from core.patching.ltx.service import LtxPatchService
 from core.patching.xml.service import XmlPatchService
 from core.patching.commit import PatchCommitService
@@ -43,7 +42,6 @@ class PatchServices:
         self.xml_resolver_patch_verifier = XmlResolverPatchVerifier(xml)
         self.xml_fork = XmlForkService(self)
         self.ltx_override = LtxOverrideService()
-        self.ltx_in_place = LtxInPlaceService(self)
         self._patch_writer = PatchWriter(
             require_verification=True,
             require_resolver=True,
@@ -73,46 +71,6 @@ class PatchServices:
             draft_text,
             forest,
             options=options,
-        )
-
-    def plan_xml_document_patch(
-        self,
-        source_path,
-        baseline_text,
-        draft_text,
-        forest,
-        options=None,
-        overlay=None,
-    ):
-        """Построить план изменения сырого XML-файла."""
-        return self.patch.plan_xml_document_change(
-            source_path,
-            baseline_text,
-            draft_text,
-            forest,
-            options=options,
-            overlay=overlay,
-        )
-
-    def plan_xml_resolved_patch(
-        self,
-        source_path,
-        baseline_text,
-        edited_text,
-        line_sources=(),
-        forest=None,
-        options=None,
-        overlay=None,
-    ):
-        """Построить план правки resolved-вида XML."""
-        return self.patch.plan_xml_resolved_edit(
-            source_path,
-            baseline_text,
-            edited_text,
-            line_sources=line_sources,
-            forest=forest,
-            options=options,
-            overlay=overlay,
         )
 
     def plan_xml_fork(
@@ -146,27 +104,6 @@ class PatchServices:
     ):
         """DLTX Override: полная копия LTX-файла-победителя."""
         return self.ltx_override.plan(
-            source_path,
-            baseline_text,
-            edited_text,
-            line_sources=line_sources,
-            forest=forest,
-            options=options,
-            resolved=resolved,
-        )
-
-    def plan_ltx_in_place(
-        self,
-        source_path,
-        baseline_text,
-        edited_text,
-        line_sources=(),
-        forest=None,
-        options=None,
-        resolved=False,
-    ):
-        """Устаревший In-place: оставлен только для совместимости."""
-        return self.ltx_in_place.plan(
             source_path,
             baseline_text,
             edited_text,

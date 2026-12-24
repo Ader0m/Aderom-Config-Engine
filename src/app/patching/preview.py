@@ -24,7 +24,7 @@ from runtime_guard import heavy_operation
 
 from sdk.contracts import ProjectOverlay
 
-from core.api.cache import CacheService, ObjectCache
+from core.api.cache import CacheService
 from core.api.documents import analyze_multiline_edit
 from core.api.patches import (
     AssetPatchEngine,
@@ -267,13 +267,12 @@ class ProjectPreviewBuilder:
         self.file_readers = file_readers
         self._process_executor = process_executor
         self._cache_service = cache_service or CacheService()
-        self._cache_service.register_backend(
+        self._cache_service.configure_namespace(
             self.PREVIEW_CACHE_NAMESPACE,
-            ObjectCache(
-                max_entries=self.PREVIEW_CACHE_SIZE,
-                max_bytes=self.PREVIEW_CACHE_MAX_CHARS,
-                size_fn=self._preview_items_size,
-            ),
+            storage="memory",
+            max_entries=self.PREVIEW_CACHE_SIZE,
+            max_bytes=self.PREVIEW_CACHE_MAX_CHARS,
+            size_fn=self._preview_items_size,
         )
         # Предпросмотр asset/new-file не требует CoreComposition: движки
         # собирают план и патч из уже разрешённых данных проекта.

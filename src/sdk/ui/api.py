@@ -9,6 +9,7 @@ from typing import Callable, Optional, Protocol
 from sdk.contracts.forest import ForestRef
 from sdk.contracts.models import ProjectOverlay, TreeReady
 from sdk.kernel.registrations import RegistrationHandle
+from sdk.ui.actions import EditorSectionActionContext
 from sdk.ui.windows import DockSpec, TabSpec, WindowSpec
 
 
@@ -52,6 +53,31 @@ class UiApi(Protocol):
 
         ``handler(path)`` вызывается платформой. ``predicate(path)``
         необязателен и решает, показывать ли действие для файла.
+        """
+
+    def register_editor_section_action(
+        self,
+        label: str,
+        handler: Callable,
+        shortcut: Optional[str] = None,
+        predicate: Optional[Callable[[EditorSectionActionContext], bool]] = None,
+    ) -> RegistrationHandle:
+        """Добавить действие для секции под курсором в редакторе.
+
+        Платформа добавляет пункт ``label`` в контекстное меню редактора и
+        (если задан ``shortcut``) регистрирует горячую клавишу в области
+        редактора. ``predicate(context)`` необязателен и скрывает действие
+        для неподходящего документа/секции. ``handler(context)`` получает
+        общий контекст :class:`EditorSectionActionContext` с полями
+        ``tab_id``, ``section``, ``line_number`` и ``document_format``.
+        """
+
+    def register_drop_mime(self, mime_type: str) -> RegistrationHandle:
+        """Разрешить drag-and-drop указанного MIME-типа в главном окне.
+
+        Платформа не знает доменных форматов: модуль-получатель или
+        источник регистрирует свой MIME, и главное окно принимает такие
+        переносы без собственных предметных констант.
         """
 
     def register_open_handler(self, handler) -> RegistrationHandle:

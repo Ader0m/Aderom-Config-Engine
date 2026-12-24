@@ -21,12 +21,13 @@ from app.documents import (
 )
 
 
-def _document(root: Path, **kwargs) -> ResolvedDocumentSession:
+def _document(root: Path, document_format="ltx", **kwargs):
     return ResolvedDocumentSession(
         "tab",
         root,
         "ROOT",
         "[a]\nx = 1\n",
+        document_format=document_format,
         **kwargs,
     )
 
@@ -46,7 +47,7 @@ class DocumentIntentTest(unittest.TestCase):
 
     def test_field_edit_intent(self):
         with tempfile.TemporaryDirectory() as d:
-            document = _document(Path(d))
+            document = _document(Path(d), document_format="xml")
 
             changed = document.apply(
                 FieldEditIntent("a", "x", "3")
@@ -57,7 +58,7 @@ class DocumentIntentTest(unittest.TestCase):
 
     def test_rename_field_intent(self):
         with tempfile.TemporaryDirectory() as d:
-            document = _document(Path(d))
+            document = _document(Path(d), document_format="xml")
 
             changed = document.apply(
                 RenameFieldIntent("a", "x", "y", "3")
@@ -68,7 +69,7 @@ class DocumentIntentTest(unittest.TestCase):
 
     def test_delete_and_insert_field_intents(self):
         with tempfile.TemporaryDirectory() as d:
-            document = _document(Path(d))
+            document = _document(Path(d), document_format="xml")
 
             self.assertTrue(
                 document.apply(DeleteFieldIntent("a", "x"))
@@ -79,6 +80,29 @@ class DocumentIntentTest(unittest.TestCase):
                 document.apply(InsertFieldIntent("a", "z", "4"))
             )
             self.assertIn("z = 4", document.current_text)
+
+    def test_ltx_direct_field_intents_are_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            document = _document(Path(d))
+            before = document.current_text
+            for intent in (
+                FieldEditIntent("a", "x", "3"),
+                RenameFieldIntent("a", "x", "y", "3"),
+                DeleteFieldIntent("a", "x"),
+                InsertFieldIntent("a", "z", "4"),
+            ):
+                with self.assertRaises(ValueError):
+                    document.apply(intent)
+            with self.assertRaises(ValueError):
+                document.apply_field_edit("a", "x", "3")
+            with self.assertRaises(ValueError):
+                document.delete_field("a", "x")
+            with self.assertRaises(ValueError):
+                document.rename_field("a", "x", "y", "3")
+            with self.assertRaises(ValueError):
+                document.insert_field("a", "z", "4")
+            self.assertEqual(document.current_text, before)
+            self.assertEqual(document.revision, 0)
 
     def test_replace_text_intent(self):
         with tempfile.TemporaryDirectory() as d:
@@ -116,7 +140,7 @@ class DocumentIntentTest(unittest.TestCase):
 
     def test_undo_and_redo_intents(self):
         with tempfile.TemporaryDirectory() as d:
-            document = _document(Path(d))
+            document = _document(Path(d), document_format="xml")
             document.apply(FieldEditIntent("a", "x", "2"))
 
             self.assertTrue(document.apply(UndoIntent()))
@@ -126,7 +150,7 @@ class DocumentIntentTest(unittest.TestCase):
 
     def test_reset_intent(self):
         with tempfile.TemporaryDirectory() as d:
-            document = _document(Path(d))
+            document = _document(Path(d), document_format="xml")
             document.apply(FieldEditIntent("a", "x", "2"))
 
             changed = document.apply(
@@ -147,6 +171,7 @@ class DocumentSaveTest(unittest.TestCase):
             calls = []
             document = _document(
                 Path(d),
+                document_format="xml",
                 save=lambda current: calls.append(current) or True,
             )
 
@@ -160,7 +185,7 @@ class DocumentSaveTest(unittest.TestCase):
 
     def test_subscription_receives_changes(self):
         with tempfile.TemporaryDirectory() as d:
-            document = _document(Path(d))
+            document = _document(Path(d), document_format="xml")
             seen = []
             subscription = document.subscribe(
                 lambda sections, **kwargs: seen.append(sections)

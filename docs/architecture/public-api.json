@@ -1,7 +1,7 @@
 {
   "version": 1,
   "description": "?????? ?????????? API ACE ??? ???????? API-003. ????????? ??????? ADR/?????? SDK ? ??????????? ?????????? ??????.",
-  "sdk_version": "0.28.0",
+  "sdk_version": "0.32.0",
   "sdk_all": [
     "ApiLevel",
     "AppPaths",
@@ -15,6 +15,7 @@
     "CoreApi",
     "DEFAULT_SEARCH_DELAY_MS",
     "DockSpec",
+    "EditorSectionActionContext",
     "EventApi",
     "Events",
     "FileOpenFailed",
@@ -69,6 +70,7 @@
     "SnapshotChanged",
     "TabSpec",
     "TaskApi",
+    "TaskCancelled",
     "TreeReady",
     "TreeSummary",
     "UiApi",
@@ -92,7 +94,10 @@
     "read_project_asset",
     "document_text",
     "DocumentViewerApi",
-    "optional_requires"
+    "optional_requires",
+    "ItemCardRequest",
+    "ITEM_CARD_REQUESTED",
+    "LocalizationString"
   ],
   "classes": {
     "src/sdk/ui/api.py:UiApi": {
@@ -139,7 +144,9 @@
       "undo": "self",
       "redo": "self",
       "find_in_editor": "self",
-      "sort_file_tree_by_files_desc": "self"
+      "sort_file_tree_by_files_desc": "self",
+      "register_editor_section_action": "self, label: str, handler: Callable, shortcut: Optional[str]=None, predicate: Optional[Callable[[EditorSectionActionContext], bool]]=None",
+      "register_drop_mime": "self, mime_type: str"
     },
     "src/sdk/features/documents/api.py:DocumentApi": {
       "read_effective_text": "self, path: Path",
@@ -150,19 +157,20 @@
       "resolved_document_title": "self, tab_id: str",
       "apply_resolved_line_edit": "self, tab_id: str, action: str, line_number: int, text: str=''",
       "apply_resolved_line_edit_async": "self, tab_id: str, action: str, line_number: int, text: str='', section: str='', on_done=None",
-      "apply_resolved_field_edit": "self, tab_id: str, section: str, key: str, value: str",
-      "rename_resolved_field": "self, tab_id: str, section: str, old_key: str, new_key: str, value: str",
-      "apply_resolved_field_edit_async": "self, tab_id: str, section: str, key: str, value: str, on_done=None",
-      "rename_resolved_field_async": "self, tab_id: str, section: str, old_key: str, new_key: str, value: str, on_done=None",
+      "apply_resolved_field_edit": "self, tab_id: str, section: str, key: str, value: str, *, inheritance_mode: Optional[str]=None, blocking_value: str=''",
+      "rename_resolved_field": "self, tab_id: str, section: str, old_key: str, new_key: str, value: str, *, inheritance_mode: Optional[str]=None, blocking_value: str=''",
+      "apply_resolved_field_edit_async": "self, tab_id: str, section: str, key: str, value: str, on_done=None, *, inheritance_mode: Optional[str]=None, blocking_value: str=''",
+      "rename_resolved_field_async": "self, tab_id: str, section: str, old_key: str, new_key: str, value: str, on_done=None, *, inheritance_mode: Optional[str]=None, blocking_value: str=''",
       "apply_resolved_edits_async": "self, tab_id: str, edits: Sequence[ResolvedFieldEdit], *, on_done: Optional[Callable[[bool, Optional[str]], None]]=None, on_progress: Optional[Callable[[int, int, str], None]]=None",
+      "analyze_resolved_edits_async": "self, tab_id: str, edits: Sequence[ResolvedFieldEdit], *, on_done=None",
       "undo_resolved_document": "self, tab_id: str",
       "redo_resolved_document": "self, tab_id: str",
       "resolved_section_at_line": "self, tab_id: str, line_number: int",
       "retain_resolved_document": "self, tab_id: str",
       "release_resolved_document": "self, tab_id: str",
-      "update_resolved_draft": "self, tab_id: str, root_path: Path, title: str, original_text: str, current_text: str, line_sources: Sequence[Optional[LineSource]]=(), line_edit: Optional[ResolvedLineEdit]=None",
+      "update_resolved_draft": "self, tab_id: str, root_path: Path, title: str, original_text: str, current_text: str, line_sources: Sequence[Optional[LineSource]]=(), line_edit: Optional[ResolvedLineEdit]=None, sections: Sequence[ResolvedSection]=()",
       "sync_resolved_tab": "self, tab_id: str, text: str, line_sources: Sequence[Optional[LineSource]], root_path: Path",
-      "open_resolved_tab": "self, tab_id: str, title: str, text: str, line_sources: Sequence[Optional[LineSource]], root_path: Path, line_number: Optional[int]=None, request_id: Optional[int]=None, document_format: Optional[str]=None",
+      "open_resolved_tab": "self, tab_id: str, title: str, text: str, line_sources: Sequence[Optional[LineSource]], root_path: Path, line_number: Optional[int]=None, request_id: Optional[int]=None, document_format: Optional[str]=None, sections: Sequence[ResolvedSection]=()",
       "open_resolved_document": "self, tab_id: str, line_number: Optional[int]=None",
       "apply": "self, tab_id: str, edit: ResolvedLineEdit",
       "subscribe": "self, handler: Callable"
@@ -171,7 +179,10 @@
       "run": "self, fn: Callable, on_done: Optional[Callable]=None, on_log: Optional[Callable]=None, operation_key: Optional[str]=None, title: Optional[str]=None, depends_on=(), priority: int=0",
       "run_process": "self, fn: Callable, *args, on_done: Optional[Callable]=None, on_log: Optional[Callable]=None, operation_key: Optional[str]=None, title: Optional[str]=None, depends_on=(), priority: int=0",
       "progress": "self, done: Optional[int]=None, total: Optional[int]=None, message: Optional[str]=None",
-      "operation_active": "self, operation_key: str"
+      "operation_active": "self, operation_key: str",
+      "can_spawn_processes": "self",
+      "process_workers": "self",
+      "process_map": "self, fn: Callable, args: Sequence, *, chunksize: int=1, progress: Optional[Callable[[int, int, str], None]]=None"
     },
     "src/sdk/kernel/api.py:EventApi": {
       "subscribe": "self, name: str, handler: Callable, priority: int=0",
@@ -225,6 +236,43 @@
       "has": "self, name: str, min_version: str=''",
       "version": "self, name: str",
       "provider": "self, name: str"
+    },
+    "src/sdk/features/cache/api.py:CacheApi": {
+      "configure_namespace": "self, namespace: str, *, storage: str='memory', max_entries: Optional[int]=None, max_bytes: Optional[int]=None, max_disk_bytes: Optional[int]=None, size_fn: Optional[Callable[[object], int]]=None",
+      "fingerprint": "self, *, version: str='', key=(), deps: Optional[CacheDeps]=None",
+      "get": "self, namespace: str, key, *, version: str='', deps: Optional[CacheDeps]=None",
+      "set": "self, namespace: str, key, value, *, version: str='', deps: Optional[CacheDeps]=None",
+      "get_or_compute": "self, namespace: str, key, compute: Callable[[], object], *, version: str='', deps: Optional[CacheDeps]=None, cacheable: Optional[Callable[[object], bool]]=None",
+      "clear_namespace": "self, namespace: str"
+    },
+    "src/sdk/features/assets/api.py:AssetsApi": {
+      "resolve_asset_path": "self, scan_dir: Optional[Path], kind: str, raw_ref",
+      "file_exists": "self, path: Path",
+      "safe_filename_component": "self, value, fallback: str='', *, allow_spaces: bool=False",
+      "forest_files": "self, forest: ForestRef"
+    },
+    "src/sdk/features/localization/api.py:LocalizationApi": {
+      "version": "self",
+      "load": "self, forest: Optional[ForestRef]=None, *, config_dir: Optional[Path]=None, log: Optional[Callable[[str], None]]=None, overlay: Optional[ProjectOverlay]=None",
+      "signature": "self, forest: Optional[ForestRef]=None, *, config_dir: Optional[Path]=None, overlay: Optional[ProjectOverlay]=None",
+      "build_index": "self, table: Optional[LocalizationTable], signature: str=''",
+      "lookup": "self, table: Optional[LocalizationTable]",
+      "index_text": "self, index: Optional[LocalizationSet], key: str",
+      "index_entry": "self, index: Optional[LocalizationSet], key: str",
+      "index_prefix": "self, index: Optional[LocalizationSet], prefix: str, limit: int=100",
+      "edit_localization_text": "self, text: str, key: str, value: str",
+      "append_localization_strings": "self, text: str, entries, *, newline: str='\\n', create_document: bool=False, allow_fragment_append: bool=False, multiline: bool=False",
+      "localization_string_ids": "self, text: str"
+    },
+    "src/sdk/features/localization/api.py:LocalizationLookup": {
+      "translate": "self, value",
+      "has": "self, value",
+      "entry": "self, value"
+    },
+    "src/sdk/features/textures/api.py:TextureApi": {
+      "read_region": "self, path: Path, x: int, y: int, width: int, height: int",
+      "read_info": "self, path: Path",
+      "decode_region_worker": "self"
     }
   }
 }

@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 from tests.support import SRC  # noqa: F401
+from tests.item_domain_support import FakeItemDomain, make_viewer_feature
 
 from tests.qt_support import qapp
 from core.api.documents import (
@@ -62,12 +63,74 @@ class _Documents:
     def __init__(self):
         self.files = {}
         self.resolved = None
+        self.field_edits = []
+        self.batch_edits = []
 
     def resolved_draft(self, tab_id):
         return self.resolved
 
     def has_resolved_document(self, tab_id):
         return self.resolved is not None
+
+    def apply_resolved_field_edit_async(
+        self,
+        tab_id,
+        section,
+        key,
+        value,
+        on_done=None,
+        owner=None,
+        *,
+        inheritance_mode=None,
+        blocking_value="",
+    ):
+        from core.api.documents import edit_ltx_field
+
+        self.field_edits.append((tab_id, section, key, value))
+        ok = False
+        for path, owner_text in list(self.files.items()):
+            try:
+                updated = edit_ltx_field(
+                    owner_text,
+                    (),
+                    section,
+                    key,
+                    value,
+                ).new_text
+            except ValueError:
+                continue
+            self.files[path] = updated
+            ok = True
+            break
+        if ok and self.resolved is not None:
+            try:
+                self.resolved.text = edit_ltx_field(
+                    self.resolved.text,
+                    (),
+                    section,
+                    key,
+                    value,
+                ).new_text
+            except ValueError:
+                pass
+        if on_done is not None:
+            on_done(ok, None if ok else "edit failed")
+        return True
+
+    def apply_resolved_edits_async(
+        self,
+        tab_id,
+        edits,
+        *,
+        on_done=None,
+        on_progress=None,
+        owner=None,
+    ):
+        edits = tuple(edits)
+        self.batch_edits.append((tab_id, edits))
+        if on_done is not None:
+            on_done(True, None)
+        return object()
 
     def read_effective_text(self, path):
         key = Path(path)
@@ -94,28 +157,6 @@ class _Documents:
         if on_done is not None:
             on_done(True, None)
         return True
-
-
-class _Items:
-    def project_tag(self, name):
-        from app.features.items.creation import project_tag
-
-        return project_tag(name)
-
-    def creation_paths(self, scan_dir, project_name):
-        from app.features.items.creation import creation_paths
-
-        return creation_paths(scan_dir, project_name)
-
-    def parent_fields(self, catalog, parent):
-        from app.features.items.creation import parent_fields
-
-        return parent_fields(catalog, parent)
-
-    def plan_item_creation(self, *args, **kwargs):
-        from app.features.items.creation import plan_item_creation
-
-        return plan_item_creation(*args, **kwargs)
 
 
 class _Services:
@@ -182,7 +223,7 @@ class _Ctx:
         self.events = EventBus()
         self.services = _Services(scan_dir)
         self.documents = _Documents()
-        self.items = _Items()
+        self.items = FakeItemDomain()
         self.projects = self.ui
         self.tasks = _Tasks()
         self.paths = SimpleNamespace(
@@ -319,7 +360,7 @@ class NewItemFileEditTest(unittest.TestCase):
                 source_files={path: file_text},
                 new_files=frozenset({path}),
             )
-            feature = ItemViewerFeature(
+            feature = make_viewer_feature(
                 ctx,
                 _Session(_Forest(cfg)),
             )
@@ -347,19 +388,28 @@ class NewItemFileEditTest(unittest.TestCase):
             feature.show = lambda: None
 
             self.assertTrue(
-                feature._replace_line(
+                feature._apply_field(
                     feature._tab_id,
-                    5,
-                    "kind = i_med",
+                    "new_item",
+                    "kind",
+                    "i_med",
                 )
             )
 
             self.assertIn("kind = i_med", ctx.documents.files[path])
+            self.assertIn("kind = i_med", ctx.documents.resolved.text)
             self.assertEqual(
-                ctx.documents.resolved.text,
-                "[base_item]\nkind = i_food\n\n"
-                "[new_item]\nkind =\ncost =\n",
+                ctx.documents.field_edits,
+                [
+                    (
+                        feature._tab_id,
+                        "new_item",
+                        "kind",
+                        "i_med",
+                    ),
+                ],
             )
+            self.assertNotIn("_replace_line", dir(feature))
 
 
 class ItemCreationTest(unittest.TestCase):
@@ -370,7 +420,7 @@ class ItemCreationTest(unittest.TestCase):
         self.scan_dir.mkdir(parents=True)
 
         self.ctx = _Ctx(self.scan_dir)
-        self.feature = ItemViewerFeature(
+        self.feature = make_viewer_feature(
             self.ctx,
             _Session(_Forest(self.scan_dir)),
         )

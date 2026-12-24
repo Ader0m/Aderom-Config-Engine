@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from core.api import graphics as graphics_api
 from core.cache.service import CacheService
 from core.localization import LocalizationService
 from core.semantic.query import SectionQueryService
@@ -83,6 +84,7 @@ class CoreComposition:
             localization,
             cache_service=cache_service,
         )
+        self.graphics = graphics_api
         self.prebuild = PrebuildServices(
             resolver_service,
             xml_resolve_service,

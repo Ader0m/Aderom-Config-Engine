@@ -128,8 +128,7 @@ class _Controller(ProjectControllerMixin):
         self.services = services
         self.window = None
         self.project = SimpleNamespace(active=project)
-        self.workspace = SimpleNamespace(snapshot_id="SNAP")
-        self._forest = forest
+        self.workspace = SimpleNamespace(snapshot_id="SNAP", forest=forest)
         self.asset_types = _AssetTypes()
         self.app_settings = AppSettings()
         self._patch_preview_stale = False
@@ -307,6 +306,7 @@ class PatchWriteAsyncTest(unittest.TestCase):
             # для снимка леса (forest.cache_id).
             controller.workspace = SimpleNamespace(
                 snapshot_id="OVERLAY-REVISION",
+                forest=forest,
             )
             result = SimpleNamespace(
                 mod_dir=Path(d) / "ACE Patch - Demo",
@@ -336,7 +336,7 @@ class PatchWriteAsyncTest(unittest.TestCase):
             self.assertEqual(provider(), forest.cache_id)
             # Пересборка VFS во время записи видна провайдеру: он читает
             # текущий лес, а не тот объект, что собран в предпросмотре.
-            controller._forest = SimpleNamespace(
+            controller.workspace.forest = SimpleNamespace(
                 scan_dir=forest.scan_dir,
                 cache_id="SNAP-REBUILT",
             )

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from sdk.contracts.events import PLATFORM_OWNER
 from sdk.contracts.forest import forest_ref
+from sdk.kernel.registrations import RegistrationHandle
 from sdk.ui.windows import DockSpec, TabSpec, WindowSpec
 
 from .common import _SDK_API_MARKER
@@ -67,6 +68,29 @@ class UiApiAdapter:
             label,
             handler,
             predicate,
+            owner=self._owner,
+        )
+        return self._track(handle)
+
+    def register_editor_section_action(
+        self,
+        label,
+        handler,
+        shortcut=None,
+        predicate=None,
+    ):
+        handle = self._platform.register_editor_section_action(
+            label,
+            handler,
+            shortcut=shortcut,
+            predicate=predicate,
+            owner=self._owner,
+        )
+        return self._track(handle)
+
+    def register_drop_mime(self, mime_type):
+        handle = self._platform.register_drop_mime(
+            mime_type,
             owner=self._owner,
         )
         return self._track(handle)

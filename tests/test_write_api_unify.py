@@ -14,7 +14,11 @@ from tests.support import SRC  # noqa: F401
 from tests.qt_support import qapp
 
 from sdk.contracts.events import Events
-from sdk.features.documents import DocumentApi
+from sdk.features.documents import (
+    DocumentApi,
+    ResolvedSection,
+    ResolvedSectionValue,
+)
 from sdk.features.projects import (
     ProjectApi,
     ProjectAssetsApi,
@@ -136,7 +140,7 @@ class _ApiCase(unittest.TestCase):
         self.window = _Window(self.events)
         self.api.window = self.window
         self.project = self.api.project.create("write", save_mode="root")
-        self.api._forest = object()
+        self.api.workspace.set_forest(object())
         self.saved_events = []
         self.events.subscribe(Events.PROJECT_SAVED, self.saved_events.append)
 
@@ -164,7 +168,7 @@ class PublicWriteContractTest(unittest.TestCase):
         self.assertTrue(
             hasattr(ProjectApiAdapter, "save_project_asset")
         )
-        self.assertEqual(SDK_VERSION, "0.28.0")
+        self.assertEqual(SDK_VERSION, "0.32.0")
 
     def test_modules_have_no_local_save_queues_or_old_writers(self):
         forbidden_text = (
@@ -194,7 +198,7 @@ class PublicWriteContractTest(unittest.TestCase):
             )
             self.assertEqual(
                 manifest["sdk"]["min"],
-                "0.28.0",
+                "0.32.0",
                 name,
             )
 
@@ -344,17 +348,29 @@ class ResolvedWriterQueueTest(_ApiCase):
                 "[a]\nx = 1\n",
                 (None, None, None),
                 root_path,
+                sections=(
+                    ResolvedSection(
+                        "a",
+                        (),
+                        (
+                            ResolvedSectionValue(
+                                "x", "1", "a", "", ("a",)
+                            ),
+                        ),
+                    ),
+                ),
             )
         )
         self.document = self.api.resolved_document(self.tab_id)
         self.assertTrue(
             self.api.apply_resolved_line_edit(
                 self.tab_id,
-                "replace",
+                "insert",
                 2,
-                "x = 2",
+                "; note",
             )
         )
+        self.edited_text = self.document.current_text
 
     def test_session_and_platform_save_use_single_queued_writer(self):
         with patch.object(
@@ -389,7 +405,7 @@ class ResolvedWriterQueueTest(_ApiCase):
         )
         self.assertEqual(
             resolved_events[0].size,
-            len("[a]\nx = 2\n"),
+            len(self.edited_text),
         )
 
 

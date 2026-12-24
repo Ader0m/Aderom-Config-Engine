@@ -43,7 +43,6 @@ from PyQt5.QtWidgets import (
     QStyleOptionSlider,
 )
 
-from app.documents import ReplaceTextIntent
 from app.lexing import (
     can_use_process_tokenizer,
     split_ltx_chunks,
@@ -53,6 +52,7 @@ from app.projects.change_ranges import expand_change_ranges
 
 from PyQt5.Qsci import QsciScintilla
 
+from sdk.ui.actions import EditorSectionActionContext
 from sdk.ui.hints import (
     HintTargetInfo,
     LANGUAGE_LTX,
@@ -860,6 +860,7 @@ class CodeEditor(QWidget, _FindBarHost):
     content_changed = pyqtSignal(str)
     save_requested = pyqtSignal()
     dirty_changed = pyqtSignal(bool)
+    editable_changed = pyqtSignal(bool)
     lexer_status = pyqtSignal(str)
 
     def __init__(self, parent=None, hint_attach=None, text_reader=None,
@@ -1096,6 +1097,7 @@ class CodeEditor(QWidget, _FindBarHost):
         self.flush_pending()
         self._set_hints_enabled(False)
 
+        was_editable = self.is_editable
         text = str(text or "")
         self._loading = True
         self._readonly_content = bool(readonly)
@@ -1152,6 +1154,8 @@ class CodeEditor(QWidget, _FindBarHost):
         # (undo/redo/копирование/поиск) "не работает" для пользователя.
         self.editor.setFocus(Qt.OtherFocusReason)
         self._set_hints_enabled(True)
+        if self.is_editable != was_editable:
+            self.editable_changed.emit(self.is_editable)
 
     def open_file(self, file_path, text=None, baseline_text=None,
                   change_ranges=None):
@@ -1178,11 +1182,14 @@ class CodeEditor(QWidget, _FindBarHost):
     # -------------------------------------------------- проект
     def set_editable(self, editable):
         """Разрешить или запретить редактирование текущего содержимого."""
+        was_editable = self.is_editable
         self._editable = bool(editable)
         self.editor.setReadOnly(
             self._readonly_content or not self._editable
         )
         self.refresh_hints()
+        if self.is_editable != was_editable:
+            self.editable_changed.emit(self.is_editable)
 
     @property
     def is_editable(self):
@@ -1293,6 +1300,10 @@ class CodeEditor(QWidget, _FindBarHost):
     @property
     def change_baseline_text(self):
         return self._change_baseline_text
+
+    @property
+    def change_ranges(self):
+        return self._change_ranges_hint
 
     def set_change_baseline(self, text):
         self._change_baseline_text = str(text or "")
@@ -1562,15 +1573,18 @@ class ResolvedView(QWidget, _FindBarHost):
     source_raw_activated = pyqtSignal(object, str)  # сырой файл (XML/script)
     diagnostic = pyqtSignal(str)
     content_changed = pyqtSignal(str)
-    item_requested = pyqtSignal(str)  # секция под курсором
     section_card_requested = pyqtSignal(str)
     save_requested = pyqtSignal()
     dirty_changed = pyqtSignal(bool)
+    editable_changed = pyqtSignal(bool)
     lexer_status = pyqtSignal(str)
 
     def __init__(self, parent=None, hint_attach=None, lexer_operation=None,
-                 process_executor=None):
+                 process_executor=None, section_actions_provider=None,
+                 text_edit_handler=None):
         super().__init__(parent)
+        self._section_actions_provider = section_actions_provider
+        self._text_edit_handler = text_edit_handler
         self._root_path = None
         self._line_sources = []
         self._lexer = None
@@ -1643,6 +1657,12 @@ class ResolvedView(QWidget, _FindBarHost):
                 bg=theme_service().palette.bg_titlebar, fg=theme_service().palette.text
             )
         )
+        self.notice_label.setStyleSheet(
+            "padding: 6px 8px; background-color: {bg}; color: {fg};".format(
+                bg=theme_service().palette.bg_panel,
+                fg=theme_service().palette.syn_comment,
+            )
+        )
         self.source_header.setStyleSheet(
             "padding: 4px; background-color: {bg}; color: {fg};".format(
                 bg=theme_service().palette.bg_titlebar, fg=theme_service().palette.text
@@ -1670,6 +1690,16 @@ class ResolvedView(QWidget, _FindBarHost):
         )
         top_layout.addWidget(self.file_label, 1)
 
+        self.notice_label = QLabel()
+        self.notice_label.setWordWrap(True)
+        self.notice_label.setStyleSheet(
+            "padding: 6px 8px; background-color: {bg}; color: {fg};".format(
+                bg=theme_service().palette.bg_panel,
+                fg=theme_service().palette.syn_comment,
+            )
+        )
+        self.notice_label.hide()
+
         # Заголовок панели источников сидит в ТОЙ ЖЕ полосе, что и
         # file_label, поэтому список начинается строго с первой строки
         # редактора и пиксельной рассинхронизации по вертикали нет.
@@ -1683,6 +1713,7 @@ class ResolvedView(QWidget, _FindBarHost):
         top_layout.addWidget(self.source_header, 0)
 
         main_layout.addWidget(top_bar)
+        main_layout.addWidget(self.notice_label)
 
         # --- содержимое: редактор слева, панель источников справа ---
         self.splitter = QSplitter(Qt.Horizontal)
@@ -1754,12 +1785,6 @@ class ResolvedView(QWidget, _FindBarHost):
             self,
             context=Qt.WidgetWithChildrenShortcut,
             activated=self._request_save,
-        )
-        QShortcut(
-            QKeySequence("Ctrl+Shift+I"),
-            self,
-            context=Qt.WidgetWithChildrenShortcut,
-            activated=self.open_item_under_cursor,
         )
 
     def _setup_editor(self):
@@ -1850,10 +1875,24 @@ class ResolvedView(QWidget, _FindBarHost):
             return None
         return self._document.section_at_line(self.cursor_line())
 
-    def open_item_under_cursor(self):
-        section = self.section_at_cursor()
-        if section:
-            self.item_requested.emit(section)
+    def editor_section_context(self):
+        """Общий контекст секции под курсором для модульных действий."""
+        if self._document is None:
+            return None
+        tab_id = str(getattr(self._document, "tab_id", "") or "")
+        if not tab_id:
+            return None
+        document_format = str(
+            getattr(self._document, "document_format", "") or ""
+        )
+        if not document_format:
+            document_format = "xml" if self._document.is_xml else "ltx"
+        return EditorSectionActionContext(
+            tab_id=tab_id,
+            section=self.section_at_cursor() or "",
+            line_number=self.cursor_line(),
+            document_format=document_format,
+        )
 
     # -------------------------------------------------- публичные API
     @property
@@ -1888,17 +1927,46 @@ class ResolvedView(QWidget, _FindBarHost):
     def text(self):
         return self.editor.text()
 
+    def _update_readonly_notice(self):
+        """Показать режим только для чтения и его причину."""
+        if self._editable:
+            text = ""
+        elif not self._editing_supported:
+            text = (
+                "Только чтение: вкладка не привязана к активному проекту. "
+                "Файл вне проекта правке недоступен."
+            )
+        else:
+            text = (
+                "Только чтение: создайте или откройте проект, "
+                "чтобы редактировать файл."
+            )
+        self.notice_label.setText(text)
+        self.notice_label.setVisible(bool(text))
+
+    @property
+    def is_editable(self):
+        return self._editable
+
     def set_editing_supported(self, supported):
         """Разрешить или запретить правку этого вида в принципе."""
+        was_editable = self.is_editable
         self._editing_supported = bool(supported)
         if not self._editing_supported:
             self._editable = False
             self.editor.setReadOnly(True)
+        self._update_readonly_notice()
+        if self.is_editable != was_editable:
+            self.editable_changed.emit(self.is_editable)
 
     def set_editable(self, editable):
+        was_editable = self.is_editable
         self._editable = bool(editable) and self._editing_supported
         self.editor.setReadOnly(not self._editable)
+        self._update_readonly_notice()
         self.refresh_hints()
+        if self.is_editable != was_editable:
+            self.editable_changed.emit(self.is_editable)
 
     def set_change_ranges(self, ranges):
         """Применить готовую карту, не копируя весь текст в UI-потоке."""
@@ -1989,17 +2057,19 @@ class ResolvedView(QWidget, _FindBarHost):
                 return False
 
             self.content_changed.emit(text)
-            self._document.apply(
-                ReplaceTextIntent(
-                    text,
-                    origin=self,
-                    focus_line=self.cursor_line(),
-                )
+            handler = self._text_edit_handler
+            if callable(handler):
+                if not handler(text):
+                    self._pending_text = True
+                    return False
+                self._refresh_change_markers(text)
+                return True
+            self.diagnostic.emit(
+                "Resolved-вкладка не привязана к платформе: "
+                "правка текста не применена"
             )
-            if len(self._line_sources) != self._document.line_count:
-                self._line_sources = list(self._document.line_sources)
-                self.source_list.set_sources(self._line_sources)
-            self._set_dirty(self._document.is_dirty)
+            self._pending_text = True
+            return False
         else:
             self.content_changed.emit(text)
             self._set_dirty(text != self._baseline_text)
@@ -2026,8 +2096,18 @@ class ResolvedView(QWidget, _FindBarHost):
 
         section = self.section_at_cursor()
         is_xml = bool(self._document is not None and self._document.is_xml)
-        item_action = menu.addAction("Открыть карточку предмета")
-        item_action.setEnabled(section is not None)
+        module_action_items = []
+        context = self.editor_section_context()
+        provider = self._section_actions_provider
+        if context is not None and provider is not None:
+            try:
+                registered_actions = tuple(provider(context) or ())
+            except Exception:
+                registered_actions = ()
+            for label, callback in registered_actions:
+                module_action = menu.addAction(str(label))
+                module_action.setEnabled(section is not None)
+                module_action_items.append((module_action, callback))
         section_action = menu.addAction("Открыть карточку секции")
         section_action.setEnabled(section is not None and not is_xml)
 
@@ -2044,10 +2124,13 @@ class ResolvedView(QWidget, _FindBarHost):
             self.editor.paste()
         elif chosen is select_action:
             self.editor.selectAll()
-        elif chosen is item_action:
-            self.open_item_under_cursor()
         elif chosen is section_action:
             self.section_card_requested.emit(section)
+        else:
+            for action, callback in module_action_items:
+                if chosen is action:
+                    callback()
+                    break
 
     def _mark_edited_line(self, action, line_number):
         tracker = getattr(self, "_change_margin", None)

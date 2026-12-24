@@ -8,12 +8,13 @@ from types import SimpleNamespace
 
 from tests.support import SRC  # noqa: F401
 
-from app.features.items.catalog import ItemCatalogService
-from app.features.items.scope_variants import (
+from modules.item_browser.domain.catalog import ItemCatalogService
+from modules.item_browser.domain.scope_variants import (
     build_weapon_scope_groups,
     build_weapon_scope_model,
     build_weapon_scope_variant,
 )
+from tests.item_domain_support import make_domain_ctx
 from core.cache.service import CacheService
 from sdk.features.items import ItemEntry, ItemField
 
@@ -252,10 +253,12 @@ inv_weight = 3.400
             resolver = SimpleNamespace(
                 assemble_resolved=lambda *args, **kwargs: (text, []),
             )
-            service = ItemCatalogService(
-                resolver,
+            ctx = make_domain_ctx(
+                root_dir,
                 cache_service=CacheService(),
+                resolver=resolver,
             )
+            service = ItemCatalogService(ctx)
             forest = SimpleNamespace(
                 scan_dir=str(configs),
                 files=[root],

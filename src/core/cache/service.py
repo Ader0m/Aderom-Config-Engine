@@ -9,15 +9,21 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
 import threading
 from collections import OrderedDict, defaultdict
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from core.tools.cache import (
     CACHE_FORMAT_VERSION,
     DiskBackedLRUCache,
     ObjectCache,
     ResolvedCache,
+    file_stamp as _file_stamp,
+    file_subtree_signature as _file_subtree_signature,
+    project_overlay_signature as _project_overlay_signature,
 )
 from core.tools.paths import path_key
 
@@ -36,6 +42,74 @@ class _Flight:
     value: object = None
     error: BaseException | None = None
     cancelled: bool = False
+
+
+def _fingerprint_bytes(value) -> bytes:
+    """Каноническое детерминированное кодирование части отпечатка."""
+    if value is None:
+        return b"n"
+    if isinstance(value, bool):
+        return b"t" if value else b"f"
+    if isinstance(value, int):
+        return b"i" + str(value).encode("ascii") + b";"
+    if isinstance(value, float):
+        return b"d" + repr(value).encode("ascii") + b";"
+    if isinstance(value, str):
+        data = value.encode("utf-8")
+        return b"s" + str(len(data)).encode("ascii") + b":" + data
+    if isinstance(value, (bytes, bytearray)):
+        data = bytes(value)
+        return b"b" + str(len(data)).encode("ascii") + b":" + data
+    if isinstance(value, os.PathLike):
+        key = path_key(value).encode("utf-8")
+        return b"p" + str(len(key)).encode("ascii") + b":" + key
+    if isinstance(value, (list, tuple)):
+        prefix = b"l" if isinstance(value, list) else b"t"
+        parts = [_fingerprint_bytes(item) for item in value]
+        inner = b"".join(
+            str(len(part)).encode("ascii") + b":" + part for part in parts
+        )
+        return prefix + str(len(parts)).encode("ascii") + b":" + inner
+    if isinstance(value, dict):
+        items = []
+        for item_key, item_value in value.items():
+            encoded_key = _fingerprint_bytes(item_key)
+            items.append(
+                (encoded_key, _fingerprint_bytes(item_value))
+            )
+        items.sort(key=lambda item: item[0])
+        inner = b"".join(
+            str(len(encoded_key)).encode("ascii")
+            + b":"
+            + encoded_key
+            + str(len(encoded_value)).encode("ascii")
+            + b":"
+            + encoded_value
+            for encoded_key, encoded_value in items
+        )
+        return b"m" + str(len(items)).encode("ascii") + b":" + inner
+    if isinstance(value, (set, frozenset)):
+        parts = sorted(_fingerprint_bytes(item) for item in value)
+        inner = b"".join(
+            str(len(part)).encode("ascii") + b":" + part for part in parts
+        )
+        return b"S" + str(len(parts)).encode("ascii") + b":" + inner
+    raise TypeError(
+        "cache fingerprint: неподдерживаемый тип значения %r"
+        % type(value).__name__
+    )
+
+
+def _feed_fingerprint(digest, tag: str, value) -> None:
+    digest.update(tag.encode("ascii"))
+    digest.update(b"=")
+    if isinstance(value, str):
+        data = value.encode("utf-8")
+        digest.update(b"s" + str(len(data)).encode("ascii") + b":")
+        digest.update(data)
+    else:
+        digest.update(_fingerprint_bytes(value))
+    digest.update(b"\0")
 
 
 class CacheService:
@@ -93,16 +167,124 @@ class CacheService:
         """Каталог дискового resolved-кэша (для дочернего процесса)."""
         return getattr(self._resolved, "_cache_dir", None)
 
-    # -------------------------------------------------- backend'ы
-    def register_backend(self, namespace, backend):
-        """Назначить бэкенд пространству имён явно.
+    # -------------------------------------------------- namespace-политика
+    def configure_namespace(
+        self,
+        namespace,
+        *,
+        storage="memory",
+        cache_dir=None,
+        max_entries=None,
+        max_bytes=None,
+        max_disk_bytes=None,
+        size_fn=None,
+        format_version=None,
+    ):
+        """Создать backend namespace с политикой хранения.
 
-        Backend должен поддерживать ``get``/``set``/``delete``/``clear``,
-        ``clear_disk`` и ``stats``: ``CacheService`` делегирует ему
-        глобальные операции очистки и диагностику.
+        Единственный канонический вход создания namespace-бэкендов для
+        модулей (через ``ctx.cache``) и внутренних сервисов ядра/app:
+        ``CacheService`` владеет ``ObjectCache``, дисковыми путями, LRU и
+        лимитами. Имя namespace, режим ``memory``/``disk`` и политика
+        хранения задаются только здесь; сервисы используют namespace через
+        ``get``/``get_or_compute``/``set``/``clear_namespace`` и общую
+        диагностику.
+
+        Повторный вызов идемпотентен и не заменяет уже настроенный
+        backend. Возвращает ``True``, если backend создан этим вызовом.
         """
+        namespace = str(namespace or "")
+        if not namespace:
+            raise ValueError("configure_namespace: пустой namespace")
+        storage = str(storage or "memory").lower()
+        if storage not in ("memory", "disk"):
+            raise ValueError(
+                "configure_namespace: неизвестное хранилище %r" % storage
+            )
         with self._lock:
-            self._backends[str(namespace)] = backend
+            if namespace in self._backends:
+                return False
+            if storage == "disk":
+                if cache_dir is None:
+                    raise ValueError(
+                        "configure_namespace: для disk нужен cache_dir"
+                    )
+                version = (
+                    self._format_version
+                    if format_version is None
+                    else int(format_version)
+                )
+                backend = ObjectCache(
+                    cache_dir=Path(cache_dir),
+                    max_entries=max_entries,
+                    max_bytes=max_bytes,
+                    size_fn=size_fn,
+                    max_disk_bytes=max_disk_bytes,
+                    format_version=version,
+                )
+            else:
+                backend = ObjectCache(
+                    max_entries=max_entries,
+                    max_bytes=max_bytes,
+                    size_fn=size_fn,
+                )
+            self._backends[namespace] = backend
+            return True
+
+    # -------------------------------------------------- отпечатки
+    def fingerprint(
+        self,
+        *,
+        version="",
+        key=(),
+        paths=(),
+        forest=None,
+        subtree_root=None,
+        overlay=None,
+        values=(),
+    ):
+        """Непрозрачный отпечаток версии, ключа и зависимостей кэша.
+
+        Единственное место, где платформа смешивает метки файлов,
+        подпись поддерева include/DLTX и ревизию overlay в ключ/снимок.
+        Модули передают только логические значения и объявленные
+        зависимости.
+        """
+        if (forest is None) != (subtree_root is None):
+            raise ValueError(
+                "cache fingerprint: forest и subtree_root задаются вместе"
+            )
+        digest = hashlib.sha1()
+        _feed_fingerprint(digest, "version", version)
+        _feed_fingerprint(digest, "key", key)
+        unique_paths = {}
+        for raw_path in paths or ():
+            path = Path(raw_path)
+            unique_paths[path_key(path)] = path
+        for pkey in sorted(unique_paths):
+            _feed_fingerprint(digest, "path.key", pkey)
+            _feed_fingerprint(
+                digest,
+                "path.stamp",
+                _file_stamp(unique_paths[pkey]),
+            )
+        if forest is not None:
+            root = Path(subtree_root)
+            _feed_fingerprint(digest, "subtree.root", root)
+            _feed_fingerprint(
+                digest,
+                "subtree.signature",
+                _file_subtree_signature(forest, root),
+            )
+        if overlay is not None:
+            _feed_fingerprint(
+                digest,
+                "overlay",
+                _project_overlay_signature(overlay),
+            )
+        for value in values or ():
+            _feed_fingerprint(digest, "value", value)
+        return digest.hexdigest()
 
     def _backend(self, namespace):
         with self._lock:

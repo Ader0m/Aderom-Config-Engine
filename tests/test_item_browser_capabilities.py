@@ -8,7 +8,52 @@ from tests.support import SRC  # noqa: F401
 
 from sdk.features.items import ItemSectionData
 from modules.item_browser.item_viewer import ItemViewerFeature
-from modules.item_browser.module import _ItemSectionDropProvider
+from modules.item_browser.module import (
+    ItemBrowserModule,
+    _ItemCatalogProvider,
+    _ItemSectionDropProvider,
+)
+from sdk.ui import EditorSectionActionContext
+
+
+class ItemCatalogProviderTest(unittest.TestCase):
+    def test_provider_delegates_item_entry_to_module_domain(self):
+        calls = []
+
+        class Domain:
+            def item_entry(self, tab_id, section):
+                calls.append((tab_id, section))
+                return "entry"
+
+        provider = _ItemCatalogProvider(Domain())
+        self.assertEqual(provider.item_entry("tab", "sec"), "entry")
+        self.assertEqual(calls, [("tab", "sec")])
+
+    def test_module_editor_action_opens_card_only_for_ltx_context(self):
+        cards = []
+        module = object.__new__(ItemBrowserModule)
+        module._item_viewer = SimpleNamespace(
+            open_card=lambda tab_id, section: cards.append(
+                (tab_id, section)
+            )
+        )
+        ltx = EditorSectionActionContext(
+            tab_id="tab",
+            section="wpn_ak74",
+            line_number=4,
+            document_format="ltx",
+        )
+        xml = EditorSectionActionContext(
+            tab_id="tab",
+            section="item",
+            line_number=2,
+            document_format="xml",
+        )
+
+        self.assertTrue(module._can_open_item_card(ltx))
+        self.assertFalse(module._can_open_item_card(xml))
+        self.assertTrue(module._open_item_card_at_cursor(ltx))
+        self.assertEqual(cards, [("tab", "wpn_ak74")])
 
 
 class ItemSectionDropCapabilityTest(unittest.TestCase):

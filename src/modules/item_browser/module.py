@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
 """Модуль просмотра предметов.
 
-Предоставляет capability ``items.catalog`` и ``item.section.dragdrop``.
-Доменная сборка каталога остаётся в платформенном ``ctx.items``;
-модуль владеет только UI каталога, карточек и drag-and-drop.
+Модуль владеет доменом (каталог, иконки, локализация предметов,
+создание, правка текста, прицельные варианты) и UI. Наружу доступны
+capability ``items.catalog`` и ``item.section.dragdrop``; действие
+«Открыть карточку предмета» регистрируется общим механизмом действий
+редактора для секции под курсором.
 """
 
 from __future__ import annotations
@@ -12,8 +14,10 @@ from pathlib import Path
 
 from sdk import ModuleBase
 from sdk.contracts.events import Events
+from sdk.features.items import ITEM_SECTION_MIME
 from sdk.features.projects import ProjectSetting, ProjectSettingChoice
 
+from .domain import ItemDomainService
 from .item_viewer import (
     ITEM_BROWSER_COLUMNS_SETTING_KEY,
     ItemViewerFeature,
@@ -47,13 +51,13 @@ ITEM_BROWSER_COLUMNS_SETTING = ProjectSetting(
 
 
 class _ItemCatalogProvider:
-    """Реализация ``ItemCatalogApi`` поверх платформенного каталога."""
+    """Реализация ``ItemCatalogApi`` поверх домена модуля."""
 
-    def __init__(self, api):
-        self._api = api
+    def __init__(self, domain):
+        self._domain = domain
 
     def item_catalog_root(self, forest):
-        return self._api.item_catalog_root(forest)
+        return self._domain.item_catalog_root(forest)
 
     def build_item_catalog(
         self,
@@ -63,7 +67,7 @@ class _ItemCatalogProvider:
         reuse_snapshot_cache=False,
         overlay=None,
     ):
-        return self._api.build_item_catalog(
+        return self._domain.build_item_catalog(
             forest,
             log=log,
             resolved_text=resolved_text,
@@ -79,7 +83,7 @@ class _ItemCatalogProvider:
         log=None,
         overlay=None,
     ):
-        return self._api.build_item_entry(
+        return self._domain.build_item_entry(
             forest,
             resolved_text,
             section,
@@ -96,7 +100,7 @@ class _ItemCatalogProvider:
         log=None,
         overlay=None,
     ):
-        return self._api.build_item_entry_from_block(
+        return self._domain.build_item_entry_from_block(
             forest,
             block_text,
             section,
@@ -106,20 +110,20 @@ class _ItemCatalogProvider:
         )
 
     def edit_localization_text(self, text, key, value):
-        return self._api.edit_localization_text(text, key, value)
+        return self._domain.edit_localization_text(text, key, value)
 
     def read_texture_region(self, path, x, y, width, height):
-        return self._api.read_texture_region(path, x, y, width, height)
+        return self._domain.read_texture_region(path, x, y, width, height)
 
     def load_item_icons(self, catalog, log=None, progress=None):
-        return self._api.load_item_icons(
+        return self._domain.load_item_icons(
             catalog,
             log=log,
             progress=progress,
         )
 
     def item_entry(self, tab_id, section):
-        return self._api.item_entry(tab_id, section)
+        return self._domain.item_entry(tab_id, section)
 
     def plan_item_creation(
         self,
@@ -131,7 +135,7 @@ class _ItemCatalogProvider:
         parent_fields,
         project_name,
     ):
-        return self._api.plan_item_creation(
+        return self._domain.plan_item_creation(
             item_text,
             xml_text,
             known_sections,
@@ -142,7 +146,7 @@ class _ItemCatalogProvider:
         )
 
     def creation_paths(self, scan_dir, project_name):
-        return self._api.creation_paths(scan_dir, project_name)
+        return self._domain.creation_paths(scan_dir, project_name)
 
     def item_text_edit_path(
         self,
@@ -151,7 +155,7 @@ class _ItemCatalogProvider:
         project_name,
         scan_dir,
     ):
-        return self._api.item_text_edit_path(
+        return self._domain.item_text_edit_path(
             entry,
             field,
             project_name,
@@ -167,7 +171,7 @@ class _ItemCatalogProvider:
         xml_path,
         xml_text,
     ):
-        return self._api.plan_item_text_edit(
+        return self._domain.plan_item_text_edit(
             entry,
             field,
             value,
@@ -177,7 +181,7 @@ class _ItemCatalogProvider:
         )
 
     def parent_fields(self, catalog, parent):
-        return self._api.parent_fields(catalog, parent)
+        return self._domain.parent_fields(catalog, parent)
 
     def build_weapon_scope_variant(
         self,
@@ -186,7 +190,7 @@ class _ItemCatalogProvider:
         scope_section,
         field_keys=(),
     ):
-        return self._api.build_weapon_scope_variant(
+        return self._domain.build_weapon_scope_variant(
             base_entry,
             variant_entry,
             scope_section,
@@ -208,14 +212,17 @@ class ItemBrowserModule(ModuleBase):
     ITEM_VIEWER_COMMAND = "item_browser.item_viewer"
     ITEMS_CATALOG_VERSION = "1.2.0"
     ITEM_SECTION_DRAGDROP_VERSION = "1.0.0"
+    OPEN_CARD_LABEL = "Открыть карточку предмета"
 
     def init(self, ctx):
         super().init(ctx)
         self.session = ItemSession(ctx)
+        self._domain = ItemDomainService(ctx)
         self._item_viewer = ItemViewerFeature(
             ctx,
             self.session,
             attach_hints=ctx.ui.attach_text_hints,
+            domain=self._domain,
         )
         self._setting_registered = False
         self._subs = [
@@ -239,6 +246,21 @@ class ItemBrowserModule(ModuleBase):
         except Exception:
             self.ctx.log("item_browser: не удалось обновить тему")
 
+    def _can_open_item_card(self, context):
+        return bool(
+            getattr(context, "tab_id", "")
+            and getattr(context, "section", "")
+            and getattr(context, "document_format", "") != "xml"
+        )
+
+    def _open_item_card_at_cursor(self, context):
+        tab_id = str(getattr(context, "tab_id", "") or "")
+        section = str(getattr(context, "section", "") or "")
+        if not tab_id or not section:
+            return False
+        self._item_viewer.open_card(tab_id, section)
+        return True
+
     def register(self, ctx):
         try:
             self._setting_registered = bool(
@@ -251,7 +273,7 @@ class ItemBrowserModule(ModuleBase):
         ctx.capabilities.provide(
             "items.catalog",
             self.ITEMS_CATALOG_VERSION,
-            _ItemCatalogProvider(ctx.items),
+            _ItemCatalogProvider(self._domain),
         )
         ctx.capabilities.provide(
             "item.section.dragdrop",
@@ -264,16 +286,17 @@ class ItemBrowserModule(ModuleBase):
             self._item_viewer.show,
             "Ctrl+I",
         )
-        ctx.ui.register_menu(
-            "Инструменты",
-            "Открыть карточку предмета под курсором",
-            self._open_item_card_at_cursor,
-            "Ctrl+Shift+I",
-        )
         ctx.commands.register(
             self.ITEM_VIEWER_COMMAND,
             self._item_viewer.show,
         )
+        ctx.ui.register_editor_section_action(
+            self.OPEN_CARD_LABEL,
+            self._open_item_card_at_cursor,
+            shortcut="Ctrl+Shift+I",
+            predicate=self._can_open_item_card,
+        )
+        ctx.ui.register_drop_mime(ITEM_SECTION_MIME)
 
     def activate(self, ctx):
         ctx.log("Модуль просмотра предметов активирован.")
@@ -295,11 +318,6 @@ class ItemBrowserModule(ModuleBase):
         self._subs.clear()
         self._item_viewer.close()
         ctx.log("Модуль просмотра предметов деактивирован.")
-
-    def _open_item_card_at_cursor(self):
-        return bool(
-            self.ctx.commands.execute("ui.item_card_at_cursor")
-        )
 
 
 MODULE = ItemBrowserModule()

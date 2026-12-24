@@ -60,6 +60,10 @@ class ProcessExecutor:
             return self._settings.process_workers()
         return default_workers("ACE_PROCESS_WORKERS")
 
+    def can_spawn_processes(self) -> bool:
+        """Можно ли безопасно поднять spawn-пул процессов."""
+        return bool(can_spawn_processes())
+
     def reconfigure(self):
         """Применить новое число процессов при следующем запуске."""
         with self._lock:

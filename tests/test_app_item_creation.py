@@ -1,16 +1,31 @@
 # -*- coding: utf-8 -*-
-"""Доменные правила создания предметов в app/features/items."""
+"""Доменные правила создания предметов в modules/item_browser."""
 
 import unittest
 
 from tests.support import SRC  # noqa: F401
+from tests.item_domain_support import FakeLocalizationService
 
-from app.features.items.creation import plan_item_creation, project_tag
+from core.services.tree import TreeServices
+from modules.item_browser.domain.creation import plan_item_creation, project_tag
+from ui.platform.sdk_bridge import AssetsApiAdapter
 
 
 class ItemCreationPlanTest(unittest.TestCase):
+    def setUp(self):
+        self.localization = FakeLocalizationService()
+        self.assets = AssetsApiAdapter(TreeServices(None, None))
+
+    def _plan(self, *args, **kwargs):
+        return plan_item_creation(
+            *args,
+            localization=self.localization,
+            assets=self.assets,
+            **kwargs,
+        )
+
     def test_plan_builds_section_and_localization(self):
-        plan = plan_item_creation(
+        plan = self._plan(
             "",
             "",
             (),
@@ -31,7 +46,7 @@ class ItemCreationPlanTest(unittest.TestCase):
 
     def test_existing_section_is_rejected(self):
         with self.assertRaises(ValueError):
-            plan_item_creation(
+            self._plan(
                 "",
                 "",
                 ("New_Item",),
@@ -43,7 +58,7 @@ class ItemCreationPlanTest(unittest.TestCase):
 
     def test_invalid_section_name_is_rejected(self):
         with self.assertRaises(ValueError):
-            plan_item_creation(
+            self._plan(
                 "",
                 "",
                 (),
@@ -60,7 +75,7 @@ class ItemCreationPlanTest(unittest.TestCase):
             '<string id="st_ace_project_descr"><text></text></string>\n'
             "</string_table>\n"
         )
-        plan = plan_item_creation(
+        plan = self._plan(
             "",
             xml_text,
             (),
@@ -74,8 +89,11 @@ class ItemCreationPlanTest(unittest.TestCase):
         self.assertEqual(plan.description_key, "st_ace_project_2_descr")
 
     def test_project_tag_is_safe(self):
-        self.assertEqual(project_tag("Мой проект!"), "мой_проект")
-        self.assertEqual(project_tag(""), "project")
+        self.assertEqual(
+            project_tag("Мой проект!", self.assets),
+            "мой_проект",
+        )
+        self.assertEqual(project_tag("", self.assets), "project")
 
 
 if __name__ == "__main__":

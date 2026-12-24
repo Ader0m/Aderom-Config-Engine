@@ -15,8 +15,8 @@ from sdk.features.items.models import (
     ItemIcon,
     ItemTextEditPlan,
     ItemWeaponScopeVariant,
-    TextureRegion,
 )
+from sdk.features.textures.models import TextureRegion
 
 
 class ItemCatalogApi(Protocol):
@@ -89,10 +89,14 @@ class ItemCatalogApi(Protocol):
         width: int,
         height: int,
     ) -> TextureRegion:
-        """Декодировать прямоугольник DDS-текстуры в RGBA.
+        """Кэшированный регион иконки предмета из DDS-атласа (RGBA).
 
-        Используется для вырезания иконки из атласа по ``inv_grid_*``.
-        Поддерживаются несжатые DDS и DXT1/DXT3/DXT5.
+        Доменная политика ``item_browser``: регион ищется в namespace-кэше
+        иконок по пути/прямоугольнику и отпечатку источника, затем
+        декодируется общим ``ctx.textures.read_region``. Это не второй
+        декодер: общее декодирование DDS без кэша иконок —
+        ``TextureApi.read_region``. Возвращает SDK-``TextureRegion``;
+        ошибки декодирования поднимаются как ``TextureError``.
         """
 
     def load_item_icons(

@@ -6,15 +6,56 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from tests.support import SRC  # noqa: F401
+from tests.item_domain_support import make_viewer_feature
 
 from tests.qt_support import qapp
 from sdk.contracts.events import Events
-from sdk.features.documents import make_tab_id
+from sdk.features.documents import (
+    ResolvedSection,
+    ResolvedSectionValue,
+    make_tab_id,
+)
 from sdk.features.items import ItemEntry, ItemField
 from ui.bus import EventBus
-from app.documents import ResolvedDocumentSession
+from app.documents import (
+    BatchFieldEditIntent,
+    ResolvedDocumentSession,
+    prepare_impact_batch_target,
+    prepared_field_batch_from_target,
+)
 from ui.editor_tabs import EditorTabs
 from modules.item_browser.item_viewer import ItemCardView, ItemViewerFeature
+
+
+def _item_sections(kind="i_food", cost="10"):
+    return (
+        ResolvedSection(
+            "item",
+            (),
+            (
+                ResolvedSectionValue(
+                    "kind", kind, "item", "", ("item",)
+                ),
+                ResolvedSectionValue(
+                    "cost", cost, "item", "", ("item",)
+                ),
+            ),
+        ),
+    )
+
+
+def _apply_impact_field(document, section, key, value):
+    target = prepare_impact_batch_target(
+        document.current_text,
+        document.provenance_sections(),
+        ((section, key, "set", value),),
+    )
+    prepared = prepared_field_batch_from_target(
+        target,
+        document.current_text,
+        document.line_sources,
+    )
+    return document.apply(BatchFieldEditIntent(prepared))
 
 _app = qapp()
 
@@ -83,7 +124,7 @@ class _Documents:
     def apply_resolved_field_edit(self, tab_id, section, key, value):
         if tab_id != self.document.tab_id:
             return False
-        return self.document.apply_field_edit(section, key, value)
+        return _apply_impact_field(self.document, section, key, value)
 
     def apply_resolved_line_edit(self, tab_id, action, line_number, text=""):
         if tab_id != self.document.tab_id:
@@ -192,10 +233,11 @@ class ItemCardTabTest(unittest.TestCase):
             "[item]\nkind = i_food\ncost = 10\n",
             line_sources=(None, None, None),
             events=self.bus,
+            sections=_item_sections(),
         )
         self.ui = _Ui(self.tabs, self.bus)
         self.documents = _Documents(self.document)
-        self.feature = ItemViewerFeature(
+        self.feature = make_viewer_feature(
             _Ctx(
                 self.bus,
                 self.ui,
@@ -257,7 +299,9 @@ class ItemCardTabTest(unittest.TestCase):
         card.refresh()
         self.assertEqual(card.fields_table.item(0, 1).text(), "i_food")
 
-        self.document.apply_field_edit("item", "kind", "i_med")
+        self.assertTrue(
+            _apply_impact_field(self.document, "item", "kind", "i_med")
+        )
         self.feature._flush_refresh()
 
         self.assertEqual(card.fields_table.item(0, 1).text(), "i_med")
@@ -287,7 +331,9 @@ class ItemCardTabTest(unittest.TestCase):
 
     def test_tab_undo_routes_to_document(self):
         self.feature.open_card(self.document.tab_id, "item")
-        self.document.apply_field_edit("item", "kind", "i_med")
+        self.assertTrue(
+            _apply_impact_field(self.document, "item", "kind", "i_med")
+        )
         self.assertIn("kind = i_med", self.document.current_text)
         self.tabs.undo()
         self.assertIn("kind = i_food", self.document.current_text)

@@ -10,16 +10,66 @@ from PyQt5.QtCore import QSize, Qt
 from PyQt5.QtGui import QPalette
 from PyQt5.QtWidgets import QLabel, QLineEdit, QPushButton, QWidget
 
-from sdk.features.documents import ResolvedSection, ResolvedSectionValue
+from sdk.features.documents import (
+    ResolvedImpactEntry,
+    ResolvedImpactReport,
+    ResolvedSection,
+    ResolvedSectionValue,
+)
 from modules.death_loot.domain import build_loot_model
 from modules.death_loot.window import (
     AddItemDialog,
     DeathLootWindow,
-    ParentEditDialog,
     PickerItem,
 )
 
 _app = qapp()
+
+
+def _preview_provider(
+    candidate_names=None,
+    *,
+    entries=None,
+    error=None,
+    report_error="",
+):
+    calls = []
+
+    def provider(section_name, key, chance_text, callback):
+        calls.append((section_name, key, chance_text))
+        if error is not None:
+            callback(None, error)
+            return True
+        if entries is not None:
+            built = tuple(entries)
+        else:
+            names = candidate_names or (section_name,)
+            built = []
+            for name in names:
+                is_target = name.lower() == section_name.lower()
+                built.append(
+                    ResolvedImpactEntry(
+                        section=name,
+                        key=key,
+                        action="set",
+                        old_value=None,
+                        new_value=None if is_target else chance_text,
+                        kind="direct" if is_target else "new_inherited",
+                        target=is_target,
+                    )
+                )
+        report = ResolvedImpactReport(
+            tab_id="test",
+            mode="propagate_children",
+            entries=built,
+            needs_decision=False,
+            error=report_error,
+        )
+        callback(report, None)
+        return True
+
+    provider.calls = calls
+    return provider
 
 
 class DeathLootMissingSectionColorTest(unittest.TestCase):
@@ -342,6 +392,7 @@ class AddItemDialogTest(unittest.TestCase):
                 ResolvedSection(name="clean_body", values=()),
             )
         )
+        provider = _preview_provider(("base", "army"))
         dialog = AddItemDialog(
             None,
             PickerItem(
@@ -352,6 +403,7 @@ class AddItemDialogTest(unittest.TestCase):
             ),
             "base",
             model,
+            preview_add_item=provider,
         )
         preview_texts = [
             dialog.preview_list.item(index).text()
@@ -363,6 +415,7 @@ class AddItemDialogTest(unittest.TestCase):
         dialog.chance_edit.setText("0.5")
         dialog.uses_edit.setText("3")
         dialog._update_preview()
+        self.assertEqual(provider.calls[-1], ("base", "drug_coagulant__3", "0.5"))
         preview_texts = [
             dialog.preview_list.item(index).text()
             for index in range(dialog.preview_list.count())
@@ -420,11 +473,13 @@ class AddItemDialogTest(unittest.TestCase):
                 ResolvedSection(name="clean_body", values=()),
             )
         )
+        provider = _preview_provider(("base", "army", "stalker"))
         dialog = AddItemDialog(
             None,
             PickerItem("new_item", "Новый предмет", "i_medical"),
             "base",
             model,
+            preview_add_item=provider,
         )
         self.assertEqual(dialog.preview_list.count(), 3)
         dialog.section_search.setText("army")
@@ -496,6 +551,162 @@ class AddItemDialogTest(unittest.TestCase):
             },
         )
         dialog.close()
+
+    def test_add_dialog_filters_report_entries_and_target_first(self):
+        model = build_loot_model(
+            (
+                ResolvedSection(name="base", values=()),
+                ResolvedSection(name="army", parents=("base",), values=()),
+                ResolvedSection(name="stalker", parents=("base",), values=()),
+            )
+        )
+        key = "new_item"
+        entries = (
+            ResolvedImpactEntry(
+                section="army",
+                key=key,
+                action="set",
+                old_value="0.2",
+                new_value="0.2",
+                kind="local_override",
+            ),
+            ResolvedImpactEntry(
+                section="stalker",
+                key=key,
+                action="set",
+                old_value="0.1",
+                new_value="0.1",
+                kind="unchanged",
+            ),
+            ResolvedImpactEntry(
+                section="other",
+                key=key,
+                action="set",
+                old_value=None,
+                new_value="0.5",
+                kind="inherited",
+            ),
+            ResolvedImpactEntry(
+                section="base",
+                key=key,
+                action="set",
+                old_value=None,
+                new_value="0.5",
+                kind="direct",
+                target=True,
+            ),
+        )
+        provider = _preview_provider(entries=entries)
+        dialog = AddItemDialog(
+            None,
+            PickerItem("new_item", "Новый предмет", "i_medical"),
+            "base",
+            model,
+            preview_add_item=provider,
+        )
+        names = [
+            dialog.preview_list.item(index).data(Qt.UserRole)
+            for index in range(dialog.preview_list.count())
+        ]
+        self.assertEqual(names, ["base", "other"])
+        self.assertIn(
+            "[base] — 0.5",
+            dialog.preview_list.item(0).text(),
+        )
+        dialog.close()
+
+    def test_add_dialog_reports_platform_error_without_cascade(self):
+        model = build_loot_model(
+            (
+                ResolvedSection(name="base", values=()),
+                ResolvedSection(name="army", parents=("base",), values=()),
+            )
+        )
+        dialog = AddItemDialog(
+            None,
+            PickerItem("new_item", "Новый предмет", "i_medical"),
+            "base",
+            model,
+            preview_add_item=_preview_provider(
+                report_error="Модель секций недоступна",
+            ),
+        )
+        self.assertEqual(dialog.preview_list.count(), 1)
+        self.assertIn(
+            "Модель секций недоступна",
+            dialog.preview_list.item(0).text(),
+        )
+        self.assertEqual(dialog._candidates, ())
+        dialog.close()
+
+        dialog = AddItemDialog(
+            None,
+            PickerItem("new_item", "Новый предмет", "i_medical"),
+            "base",
+            model,
+            preview_add_item=_preview_provider(error="Ошибка анализа"),
+        )
+        self.assertEqual(dialog.preview_list.count(), 1)
+        self.assertIn("Ошибка анализа", dialog.preview_list.item(0).text())
+        self.assertEqual(dialog._candidates, ())
+        dialog.close()
+
+    def test_add_dialog_ignores_stale_callbacks_and_close(self):
+        model = build_loot_model(
+            (
+                ResolvedSection(name="base", values=()),
+                ResolvedSection(name="army", parents=("base",), values=()),
+            )
+        )
+        callbacks = []
+
+        def provider(section_name, key, chance_text, callback):
+            callbacks.append((chance_text, callback))
+            return True
+
+        dialog = AddItemDialog(
+            None,
+            PickerItem("new_item", "Новый предмет", "i_medical"),
+            "base",
+            model,
+            preview_add_item=provider,
+        )
+        dialog.chance_edit.setText("0.5")
+        self.assertEqual([text for text, _cb in callbacks], ["1.0", "0.5"])
+
+        def report(value):
+            return ResolvedImpactReport(
+                tab_id="test",
+                mode="propagate_children",
+                entries=(
+                    ResolvedImpactEntry(
+                        section="base",
+                        key="new_item",
+                        action="set",
+                        old_value=None,
+                        new_value=value,
+                        kind="direct",
+                        target=True,
+                    ),
+                ),
+                error="",
+            )
+
+        callbacks[0][1](report("0.1"), None)
+        texts = [
+            dialog.preview_list.item(index).text()
+            for index in range(dialog.preview_list.count())
+        ]
+        self.assertFalse(any("0.1" in text for text in texts))
+        callbacks[1][1](report("0.5"), None)
+        texts = [
+            dialog.preview_list.item(index).text()
+            for index in range(dialog.preview_list.count())
+        ]
+        self.assertIn("[base] — 0.5", texts)
+        dialog.close()
+        callbacks[0][1](report("0.1"), None)
+        callbacks[1][1](report("0.5"), None)
 
     def test_icon_tiles_have_equal_height(self):
         model = build_loot_model(
@@ -716,79 +927,6 @@ class DeathLootBadgeOriginTest(unittest.TestCase):
             "base_experienced",
         )
         window.close()
-
-
-class ParentEditDialogTest(unittest.TestCase):
-    def test_final_values_and_button_state_toggle(self):
-        colors = {
-            "accent": "#3592E4",
-            "accent_hover": "#4C9FE8",
-            "accent_red": "#F14C4C",
-            "text_bright": "#FFFFFF",
-        }
-        dialog = ParentEditDialog(
-            None,
-            "parent",
-            "item",
-            "0.7",
-            [
-                ("child_a", "0.1"),
-                ("child_b", "0.2"),
-            ],
-            theme_color=lambda name, fallback=None: colors.get(
-                name,
-                fallback,
-            ),
-        )
-        self.assertEqual(
-            [edit.text() for _n, _o, edit in dialog._rows],
-            ["0.7", "0.7"],
-        )
-        self.assertEqual(
-            dialog.not_apply_btn.text(),
-            "НЕ применять к наследникам",
-        )
-        self.assertIn("#3592E4", dialog.not_apply_btn.styleSheet())
-        self.assertIn("#F14C4C", dialog.apply_btn.styleSheet())
-
-        # Ручная правка не должна перетираться кнопкой.
-        dialog._rows[1][2].setText("0.3")
-        dialog._rows[1][2].textEdited.emit("0.3")
-        dialog.not_apply_btn.click()
-        self.assertEqual(
-            [edit.text() for _n, _o, edit in dialog._rows],
-            ["0.1", "0.3"],
-        )
-        self.assertIn("#3592E4", dialog.apply_btn.styleSheet())
-        self.assertNotIn("#F14C4C", dialog.apply_btn.styleSheet())
-
-        dialog.not_apply_btn.click()
-        self.assertEqual(
-            [edit.text() for _n, _o, edit in dialog._rows],
-            ["0.7", "0.3"],
-        )
-        self.assertIn("#F14C4C", dialog.apply_btn.styleSheet())
-        dialog.close()
-
-    def test_many_inheritors_are_scrollable(self):
-        inheritors = [
-            ("section_%02d" % index, "0.001")
-            for index in range(40)
-        ]
-        dialog = ParentEditDialog(
-            None,
-            "base",
-            "item",
-            "0.002",
-            inheritors,
-        )
-        dialog.show()
-        _app.processEvents()
-        scrollbar = dialog.scroll.verticalScrollBar()
-        self.assertTrue(dialog.scroll.widgetResizable())
-        self.assertGreater(scrollbar.maximum(), 0)
-        self.assertGreaterEqual(len(dialog._rows), 40)
-        dialog.close()
 
 
 class DeathLootCopySectionMenuTest(unittest.TestCase):

@@ -255,7 +255,7 @@ class ChangeMapSchedulerTest(unittest.TestCase):
         )
         self.api.window = _Window(self.editor)
         self.project = self.api.project.create("maps")
-        self.api._forest = object()
+        self.api.workspace.set_forest(object())
         self.source = self.root / "configs" / "a.ltx"
         self.source.parent.mkdir(parents=True)
         self.source.write_text("[a]\nx = 0\n", encoding="cp1251")

@@ -10,6 +10,7 @@ from unittest.mock import patch
 from tests.support import SRC  # noqa: F401
 
 from tests.qt_support import qapp
+from sdk.features.documents import ResolvedSection, ResolvedSectionValue
 from ui.bus import EventBus
 from ui.editor import _CHANGE_MARKER
 from ui.editor_tabs import EditorTabs
@@ -111,12 +112,28 @@ class ResolvedReloadTest(unittest.TestCase):
         self.window = _Window(self.events)
         self.api.window = self.window
         self.api.project.create("reload", save_mode="root")
-        self.api._forest = object()
+        self.api.workspace.set_forest(object())
 
     def tearDown(self):
         for _tab_id, view in self.window.editor.resolved_tabs():
             view.hide()
         self.window.editor.close()
+
+    def _item_sections(self, kind="i_food", cost="10"):
+        return (
+            ResolvedSection(
+                "item",
+                (),
+                (
+                    ResolvedSectionValue(
+                        "kind", kind, "item", "", ("item",)
+                    ),
+                    ResolvedSectionValue(
+                        "cost", cost, "item", "", ("item",)
+                    ),
+                ),
+            ),
+        )
 
     def _sources(self, text):
         return (None,) * (text.count("\n") + 1)
@@ -304,6 +321,81 @@ class ResolvedReloadTest(unittest.TestCase):
             first_line=viewport[0],
             cursor=viewport[1],
         )
+
+    def test_project_reload_restores_provenance_sections(self):
+        text = _make_text()
+        root_path = self.root / "system.ltx"
+        root_path.write_bytes(
+            text.replace("\n", "\r\n").encode("cp1251")
+        )
+        owner = SimpleNamespace(path=root_path)
+        sources = (owner,) * (text.count("\n") + 1)
+        sections = self._item_sections()
+        self.api.project.update_resolved_draft(
+            _TAB_ID,
+            root_path,
+            _TITLE,
+            text,
+            text,
+            sources,
+            sections=sections,
+        )
+        self.assertTrue(self.api.open_resolved_document(_TAB_ID))
+        document = self.api.resolved_document(_TAB_ID)
+        self.assertTrue(document.provenance_sections())
+
+        self.api._resolved_documents.clear()
+        self.api._reload_open_documents()
+        restored = self.api.resolved_document(_TAB_ID)
+        self.assertIsNotNone(restored)
+        self.assertEqual(restored.snapshot().sections, sections)
+
+        done = []
+        self.assertTrue(
+            self.api.apply_resolved_field_edit_async(
+                _TAB_ID,
+                "item",
+                "kind",
+                "i_med",
+                on_done=lambda ok, error: done.append((ok, error)),
+            )
+        )
+        self.assertEqual(done, [(True, None)])
+        self.assertIn("kind = i_med", restored.current_text)
+        self.assertIn(
+            "kind = i_med",
+            self.api.project.get_draft(root_path).current_text,
+        )
+
+    def test_project_reload_applies_draft_sections_to_live_document(self):
+        text = _make_text()
+        root_path = self.root / "system.ltx"
+        sections = self._item_sections()
+        self.api.project.update_resolved_draft(
+            _TAB_ID,
+            root_path,
+            _TITLE,
+            text,
+            text,
+            self._sources(text),
+            sections=sections,
+        )
+        self.assertTrue(self.api.open_resolved_document(_TAB_ID))
+        document = self.api.resolved_document(_TAB_ID)
+        self.assertTrue(document.provenance_sections())
+        self.api.project.update_resolved_draft(
+            _TAB_ID,
+            root_path,
+            _TITLE,
+            text,
+            text,
+            self._sources(text),
+            sections=(),
+        )
+        self.api._reload_open_documents()
+        self.assertIs(self.api.resolved_document(_TAB_ID), document)
+        self.assertEqual(document.provenance_sections(), ())
+        self.assertEqual(document.snapshot().sections, ())
 
     def test_project_load_restores_resolved_tab_once(self):
         text = _make_text()

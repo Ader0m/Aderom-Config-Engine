@@ -75,9 +75,6 @@ def is_excluded_field(key) -> bool:
     return field_key(key) in EXCLUDED_FIELDS
 
 
-def is_editable_field(key) -> bool:
-    return not is_protected_field(key) and not is_excluded_field(key)
-
 
 def summary_text(pending_count: int, item_count: int) -> str:
     return "%d полей × %d предметов" % (
@@ -158,13 +155,6 @@ class ItemMultiEditSet:
     def discard(self, section) -> bool:
         key = str(section or "").strip().lower()
         return self._items.pop(key, None) is not None
-
-    def toggle(self, section) -> bool:
-        if self.contains(section):
-            self.discard(section)
-            return False
-        self.add(section)
-        return True
 
     def contains(self, section) -> bool:
         return (

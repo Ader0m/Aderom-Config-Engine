@@ -13,12 +13,31 @@ from sdk import FileOpenHandler, ForestRef
 from sdk.features.documents import EffectiveText
 from sdk.features.projects import ProjectSetting, ProjectSettingChoice
 from sdk.contracts.events import Events
+from sdk.features.documents import ResolvedSection, ResolvedSectionValue
 from ui.bus import EventBus
 from ui.file_open_router import TextEditorHandler
 from ui.platform.operations import DONE, FAILED, RUNNING, OperationRegistry
 from ui.platform_api import PlatformApi
 from app.patching.models import PreviewItem
 from app.projects import ProjectService
+
+
+def _field_sections(section, key, value):
+    return (
+        ResolvedSection(
+            str(section),
+            (),
+            (
+                ResolvedSectionValue(
+                    str(key),
+                    str(value),
+                    str(section),
+                    "",
+                    (str(section),),
+                ),
+            ),
+        ),
+    )
 
 
 class FakeEvents:
@@ -875,6 +894,27 @@ class ProjectSettingPlatformTest(unittest.TestCase):
                 api.unregister_project_setting(setting.key)
             )
 
+    def test_module_title_uses_loader_manifest_name(self):
+        with tempfile.TemporaryDirectory() as d:
+            api = PlatformApi(
+                FakeEvents(),
+                FakeCommands(),
+                None,
+                None,
+                SimpleNamespace(
+                    projects_dir=Path(d) / "projects",
+                    app_dir=Path(d),
+                ),
+            )
+            record = SimpleNamespace(
+                manifest=SimpleNamespace(name="Демо-модуль")
+            )
+            loader = SimpleNamespace(records={"demo": record})
+            api.bind_module_loader(loader)
+
+            self.assertEqual(api.module_title("demo"), "Демо-модуль")
+            self.assertEqual(api.module_title("missing"), "missing")
+
 
 class _RestoreResolver:
     def __init__(self):
@@ -937,7 +977,7 @@ class TreeReadyPayloadTest(unittest.TestCase):
             ref = api.workspace_forest()
             self.assertIsInstance(ref, ForestRef)
             self.assertEqual(ref.cache_id, "forest-1")
-            self.assertIs(api._forest, forest)
+            self.assertIs(api.workspace.forest, forest)
             self.assertIsInstance(payload, TreeReady)
             self.assertEqual(payload.cache_id, "forest-1")
             self.assertIsNotNone(payload.summary)
@@ -1036,7 +1076,7 @@ class ProjectVfsRestoreTest(unittest.TestCase):
             api = PlatformApi(events, commands, None, None, None)
             api.window = FakeWindow()
             api.services = _RestoreServices()
-            api._forest = _RestoreForest()
+            api.workspace.set_forest(_RestoreForest())
             api.project = ProjectService(Path(d) / "projects")
             api.project.create("Proj")
 
@@ -1052,27 +1092,27 @@ class ProjectVfsRestoreTest(unittest.TestCase):
             # снимок, для которых он актуален, чтобы проверить именно
             # механизм добавления/удаления виртуальных файлов.
             api.project_overlay()
-            api._forest.overlay_revision = str(
+            api.workspace.forest.overlay_revision = str(
                 api.project.content_revision
             )
-            api._forest.cache_id = api.workspace.snapshot_id
+            api.workspace.forest.cache_id = api.workspace.snapshot_id
 
             added, removed = api._restore_project_virtual_files()
 
             self.assertEqual((added, removed), (1, 0))
-            self.assertIn(path, api._forest.files)
+            self.assertIn(path, api.workspace.forest.files)
             self.assertEqual(api.services.resolver.invalidations, 1)
 
             api.project.remove_draft(path)
             api.project_overlay()
-            api._forest.overlay_revision = str(
+            api.workspace.forest.overlay_revision = str(
                 api.project.content_revision
             )
-            api._forest.cache_id = api.workspace.snapshot_id
+            api.workspace.forest.cache_id = api.workspace.snapshot_id
             added, removed = api._restore_project_virtual_files()
 
             self.assertEqual((added, removed), (0, 1))
-            self.assertNotIn(path, api._forest.files)
+            self.assertNotIn(path, api.workspace.forest.files)
             self.assertEqual(api.services.resolver.invalidations, 2)
 
 
@@ -1120,23 +1160,29 @@ class ResolvedDocumentPlatformTest(unittest.TestCase):
         )
         api.window = FakeWindow()
         api.project.create("documents", save_mode="root")
-        api.services = _FakeServices()
-        api.items = api.services
-        api._forest = object()
+        api.workspace.set_forest(object())
         return api, events
 
     def test_line_edit_updates_document_and_project_draft(self):
         with tempfile.TemporaryDirectory() as d:
             api, _events = self._api(d)
             tab_id = "base.resolved:system.ltx"
-
-            api.update_resolved_draft(
-                tab_id,
-                Path(d) / "system.ltx",
-                "[Res]system.ltx",
+            root_path = Path(d) / "system.ltx"
+            root_path.write_text(
                 "[sec]\nx = 1\n",
-                "[sec]\nx = 1\n",
-                (None, None, None),
+                encoding="cp1251",
+            )
+            owner = SimpleNamespace(path=root_path)
+            self.assertTrue(
+                api.update_resolved_draft(
+                    tab_id,
+                    root_path,
+                    "[Res]system.ltx",
+                    "[sec]\nx = 1\n",
+                    "[sec]\nx = 1\n",
+                    (owner, owner, owner),
+                    sections=_field_sections("sec", "x", "1"),
+                )
             )
             self.assertTrue(
                 api.apply_resolved_line_edit(
@@ -1150,8 +1196,9 @@ class ResolvedDocumentPlatformTest(unittest.TestCase):
             document = api.resolved_document(tab_id)
             self.assertEqual(document.current_text, "[sec]\nx = 9\n")
             self.assertTrue(document.is_dirty)
+            self.assertEqual(api.project.active.resolved_drafts, {})
             self.assertEqual(
-                api.project.get_resolved_draft(tab_id).current_text,
+                api.project.get_draft(root_path).current_text,
                 "[sec]\nx = 9\n",
             )
 
@@ -1172,12 +1219,13 @@ class ResolvedDocumentPlatformTest(unittest.TestCase):
                 "[sec]\nx = 1\n",
                 "[sec]\nx = 1\n",
                 (None, None, None),
+                sections=_field_sections("sec", "x", "1"),
             )
             api.apply_resolved_line_edit(
                 tab_id,
-                "replace",
+                "insert",
                 2,
-                "x = 9",
+                "; note",
             )
 
             self.assertTrue(api._patch_preview_stale)
@@ -1195,6 +1243,7 @@ class ResolvedDocumentPlatformTest(unittest.TestCase):
                 "[sec]\nx = 1\n",
                 "[sec]\nx = 1\n",
                 (None, None, None),
+                sections=_field_sections("sec", "x", "1"),
             )
             # Карточка присылает устаревший полный текст, но актуальную
             # строчную правку — должна примениться только она.
@@ -1209,15 +1258,16 @@ class ResolvedDocumentPlatformTest(unittest.TestCase):
                     "[sec]\nx = 999\n",
                     (None, None, None),
                     line_edit=ResolvedLineEdit(
-                        action="replace",
+                        action="insert",
                         line_number=2,
-                        text="x = 5",
+                        text="; note",
                     ),
+                    sections=_field_sections("sec", "x", "1"),
                 )
             )
             self.assertEqual(
                 api.resolved_document(tab_id).current_text,
-                "[sec]\nx = 5\n",
+                "[sec]\nx = 1\n; note\n",
             )
 
     def test_document_change_is_published(self):
@@ -1231,33 +1281,212 @@ class ResolvedDocumentPlatformTest(unittest.TestCase):
                 "[sec]\nx = 1\n",
                 "[sec]\nx = 1\n",
                 (None, None, None),
+                sections=_field_sections("sec", "x", "1"),
             )
             seen = []
             events.subscribe(
                 Events.RESOLVED_DOCUMENT_CHANGED,
                 lambda change: seen.append(change),
             )
-            api.apply_resolved_line_edit(tab_id, "replace", 2, "x = 7")
+            api.apply_resolved_line_edit(
+                tab_id,
+                "insert",
+                2,
+                "; note",
+            )
             self.assertEqual(len(seen), 1)
             self.assertEqual(seen[0].tab_id, tab_id)
             self.assertIn("sec", seen[0].sections)
 
-    def test_item_entry_projection(self):
+    def test_platform_has_no_item_domain_hooks(self):
         with tempfile.TemporaryDirectory() as d:
             api, _events = self._api(d)
-            tab_id = "base.resolved:system.ltx"
-            api.update_resolved_draft(
-                tab_id,
-                Path(d) / "system.ltx",
-                "[Res]system.ltx",
-                "[sec]\nkind = i_food\n",
-                "[sec]\nkind = i_food\n",
-                (None, None, None),
+            self.assertFalse(hasattr(api, "items"))
+            self.assertFalse(hasattr(api, "item_entry"))
+            self.assertFalse(
+                hasattr(api, "open_item_card_at_cursor")
             )
-            api.services = object()
-            entry = api.item_entry(tab_id, "sec")
-            self.assertIsNotNone(entry)
-            self.assertEqual(entry.section, "sec")
+            self.assertFalse(
+                hasattr(api, "request_item_card_at_cursor")
+            )
+
+    def test_generic_editor_section_action_and_drop_mime(self):
+        from sdk.ui import EditorSectionActionContext
+
+        events = FakeEvents()
+        commands = FakeCommands()
+        api = PlatformApi(
+            events,
+            commands,
+            None,
+            None,
+            None,
+        )
+        seen = []
+        handle = api.register_editor_section_action(
+            "Demo action",
+            lambda context: seen.append(context) or True,
+            shortcut="Ctrl+Shift+J",
+            predicate=lambda context: context.section == "sec",
+        )
+        mime_handle = api.register_drop_mime(
+            "application/x-demo+json"
+        )
+        self.assertTrue(api.accepts_drop_mime("application/x-demo+json"))
+        self.assertIn(
+            "application/x-demo+json",
+            api.drop_mime_types,
+        )
+
+        visible = api.editor_section_actions_for(
+            EditorSectionActionContext(
+                tab_id="tab",
+                section="sec",
+                line_number=3,
+                document_format="ltx",
+            )
+        )
+        self.assertEqual([item[0] for item in visible], ["Demo action"])
+        self.assertEqual(
+            api.editor_section_actions_for(
+                EditorSectionActionContext(
+                    tab_id="tab",
+                    section="other",
+                )
+            ),
+            (),
+        )
+        self.assertTrue(visible[0][1]())
+        self.assertEqual(
+            [(item.tab_id, item.section, item.line_number)
+             for item in seen],
+            [("tab", "sec", 3)],
+        )
+        self.assertEqual(
+            [item["key"] for item in api._shortcut_manager._registrations],
+            ["Ctrl+Shift+J"],
+        )
+
+        self.assertTrue(handle.unsubscribe())
+        self.assertTrue(mime_handle.unsubscribe())
+        self.assertEqual(api.editor_section_actions_for(
+            EditorSectionActionContext(tab_id="tab", section="sec")
+        ), ())
+        self.assertEqual(api._shortcut_manager._registrations, [])
+        self.assertEqual(api.drop_mime_types, ())
+
+    def test_editor_section_actions_isolate_predicate_and_handler_errors(self):
+        from sdk.ui import EditorSectionActionContext
+
+        api = PlatformApi(FakeEvents(), FakeCommands(), None, None, None)
+        seen = []
+        api.register_editor_section_action(
+            "Broken predicate",
+            lambda context: seen.append("broken") or True,
+            predicate=lambda context: 1 / 0,
+        )
+        api.register_editor_section_action(
+            "Broken handler",
+            lambda context: 1 / 0,
+        )
+        api.register_editor_section_action(
+            "Working",
+            lambda context: seen.append(context.section) or True,
+        )
+        context = EditorSectionActionContext(tab_id="tab", section="sec")
+
+        visible = api.editor_section_actions_for(context)
+        self.assertEqual(
+            [label for label, _callback in visible],
+            ["Broken handler", "Working"],
+        )
+        self.assertFalse(
+            api.run_editor_section_action("Broken handler", context)
+        )
+        self.assertIn("Ошибка действия редактора", api._log_buffer[-1])
+        self.assertFalse(
+            api.run_editor_section_action("Broken predicate", context)
+        )
+        self.assertTrue(api.run_editor_section_action("Working", context))
+        self.assertEqual(seen, ["sec"])
+        self.assertFalse(
+            api.run_editor_section_action(
+                "Working",
+                EditorSectionActionContext(tab_id="tab", section=""),
+            )
+        )
+
+    def test_editor_section_action_shortcut_runs_through_shortcut_manager(self):
+        from sdk.ui import EditorSectionActionContext
+
+        api = PlatformApi(FakeEvents(), FakeCommands(), None, None, None)
+        context = EditorSectionActionContext(tab_id="tab", section="sec")
+        seen = []
+        registered = []
+        original_register_shortcut = api.register_shortcut
+
+        def spy_register_shortcut(*args, **kwargs):
+            registered.append((args, kwargs))
+            return original_register_shortcut(*args, **kwargs)
+
+        api.register_shortcut = spy_register_shortcut
+        handle = api.register_editor_section_action(
+            "Shortcut action",
+            lambda ctx: seen.append(ctx) or True,
+            shortcut="Ctrl+Shift+K",
+            predicate=lambda ctx: ctx.section == "sec",
+            owner="demo",
+        )
+
+        self.assertEqual(len(registered), 1)
+        self.assertEqual(registered[0][0][0], "Ctrl+Shift+K")
+        self.assertEqual(registered[0][1]["scope"], "editor")
+        self.assertEqual(registered[0][1]["owner"], "demo")
+        registration = api._shortcut_manager._registrations[0]
+        self.assertEqual(registration["key"], "Ctrl+Shift+K")
+        self.assertEqual(registration["scope"], "editor")
+        self.assertEqual(registration["owner"], "demo")
+
+        payload = {
+            "key": registration["key"],
+            "scope": registration["scope"],
+        }
+        with patch.object(
+            api,
+            "_current_editor_section_context",
+            return_value=context,
+        ):
+            self.assertTrue(
+                api._shortcut_manager._trigger(
+                    registration["action"],
+                    registration["callback"],
+                    payload,
+                    Events.UI_SHORTCUT,
+                )
+            )
+        self.assertEqual(seen, [context])
+
+        with patch.object(
+            api,
+            "_current_editor_section_context",
+            return_value=EditorSectionActionContext(
+                tab_id="tab",
+                section="other",
+            ),
+        ):
+            self.assertFalse(
+                api._shortcut_manager._trigger(
+                    registration["action"],
+                    registration["callback"],
+                    payload,
+                    Events.UI_SHORTCUT,
+                )
+            )
+        self.assertEqual(seen, [context])
+
+        self.assertTrue(handle.unsubscribe())
+        self.assertEqual(api._shortcut_manager._registrations, [])
+        self.assertEqual(api.registrations.editor_section_actions, [])
 
     def test_save_resolved_without_live_document_does_not_raise(self):
         """Ctrl+S в осиротевшей resolved-вкладке не должен ронять приложение."""
@@ -1376,6 +1605,7 @@ class ResolvedDocumentPlatformTest(unittest.TestCase):
                     "[a]\nx = 1\n",
                     "[a]\nx = 1\n",
                     (None, None, None),
+                    sections=_field_sections("a", "x", "1"),
                 )
             )
             document = api.resolved_document(tab_id)
@@ -1389,6 +1619,7 @@ class ResolvedDocumentPlatformTest(unittest.TestCase):
                     "[a]\nx = 1\n",
                     "[a]\nx = 1\n",
                     (None, None, None),
+                    sections=_field_sections("a", "x", "1"),
                 )
             )
             self.assertEqual(document.revision, revision)
@@ -1405,10 +1636,17 @@ class ResolvedDocumentPlatformTest(unittest.TestCase):
                     "[a]\nx = 1\n",
                     "[a]\nx = 1\n",
                     (None, None, None),
+                    sections=_field_sections("a", "x", "1"),
                 )
             )
-            api.apply_resolved_line_edit(tab_id, "replace", 2, "x = 5")
+            api.apply_resolved_line_edit(
+                tab_id,
+                "insert",
+                2,
+                "; note",
+            )
             snapshot = api.resolved_draft(tab_id)
+            edited_text = snapshot.text
             self.assertTrue(
                 api.update_resolved_draft(
                     tab_id,
@@ -1417,36 +1655,13 @@ class ResolvedDocumentPlatformTest(unittest.TestCase):
                     snapshot.original_text,
                     snapshot.text,
                     snapshot.line_sources,
+                    sections=snapshot.sections,
                 )
             )
             self.assertEqual(
                 api.resolved_document(tab_id).current_text,
-                "[a]\nx = 5\n",
+                edited_text,
             )
-
-
-class _FakeServices:
-    def invalidate_resolver_cache(self):
-        return None
-
-    def build_item_entry_from_block(self, forest, block_text, section,
-                                    offset=0, log=None, overlay=None):
-        return self.build_item_entry(
-            forest,
-            block_text,
-            section,
-            log=log,
-            overlay=overlay,
-        )
-
-    def build_item_entry(self, forest, resolved_text, section, log=None,
-                         overlay=None):
-        from sdk.features.items import ItemEntry, ItemField
-
-        return ItemEntry(
-            section=str(section),
-            fields=(ItemField("kind", "i_food", 2),),
-        )
 
 
 class _InlineTasks:
@@ -1525,7 +1740,7 @@ class ProjectAutosaveTest(unittest.TestCase):
             api = self._api(tasks)
             # Старый forest уже есть, но идёт пересборка: dependency
             # всё равно обязательна.
-            api._forest = object()
+            api.workspace.set_forest(object())
             api.operations.upsert_external(
                 "vfs.rebuild",
                 owner="<platform>",
@@ -1577,7 +1792,7 @@ class ProjectAutosaveTest(unittest.TestCase):
             tasks = _DeferredTasks()
             api = self._api(tasks)
             project = api.project.create("existing")
-            api._forest = object()
+            api.workspace.set_forest(object())
             api.operations.upsert_external(
                 "vfs.rebuild",
                 owner="<platform>",
@@ -1621,7 +1836,7 @@ class ProjectAutosaveTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             tasks = _DeferredTasks()
             api = self._api(tasks)
-            api._forest = object()
+            api.workspace.set_forest(object())
             calls = []
 
             def list_projects(should_stop=None):
@@ -1968,7 +2183,7 @@ class ProjectAutosaveTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             tasks = _DeferredTasks()
             api = self._api(tasks)
-            api._forest = object()
+            api.workspace.set_forest(object())
             first = api.project.create("first")
             api.project.create("second")
 
@@ -2084,10 +2299,10 @@ class PatchPreviewVfsDependencyTest(unittest.TestCase):
     def test_build_patch_preview_waits_for_vfs_rebuild(self):
         tasks = _DeferredTasks()
         api, _project = self._api(tasks)
-        api._forest = SimpleNamespace(
+        api.workspace.set_forest(SimpleNamespace(
             cache_id="OLD",
             scan_dir=Path("gamedata"),
-        )
+        ))
         self._mark_rebuild(api)
 
         api.build_patch_preview()
@@ -2105,10 +2320,10 @@ class PatchPreviewVfsDependencyTest(unittest.TestCase):
     def test_build_patch_preview_waits_for_prebuild(self):
         tasks = _DeferredTasks()
         api, _project = self._api(tasks)
-        api._forest = SimpleNamespace(
+        api.workspace.set_forest(SimpleNamespace(
             cache_id="SNAP",
             scan_dir=Path("gamedata"),
-        )
+        ))
         api.operations.upsert_external(
             "vfs.prebuild",
             owner="<platform>",
@@ -2127,10 +2342,10 @@ class PatchPreviewVfsDependencyTest(unittest.TestCase):
     def test_build_patch_preview_does_not_reuse_dialog_during_rebuild(self):
         tasks = _DeferredTasks()
         api, project = self._api(tasks)
-        api._forest = SimpleNamespace(
+        api.workspace.set_forest(SimpleNamespace(
             cache_id="OLD",
             scan_dir=Path("gamedata"),
-        )
+        ))
         api._patch_preview_dialog = SimpleNamespace(
             preview=SimpleNamespace(project=project),
             set_log_lines=lambda _lines: None,
@@ -2160,7 +2375,7 @@ class PatchPreviewVfsDependencyTest(unittest.TestCase):
             cache_id="NEW",
             scan_dir=Path("gamedata"),
         )
-        api._forest = old_forest
+        api.workspace.set_forest(old_forest)
         self._mark_rebuild(api)
         seen = []
         preview = SimpleNamespace(project=project)
@@ -2178,7 +2393,7 @@ class PatchPreviewVfsDependencyTest(unittest.TestCase):
 
         api.build_patch_preview()
         work, _on_done = tasks.calls[-1]
-        api._forest = new_forest
+        api.workspace.set_forest(new_forest)
         result = work(lambda _message: None)
 
         self.assertIs(result, preview)
@@ -2190,7 +2405,7 @@ class PatchPreviewVfsDependencyTest(unittest.TestCase):
     def test_build_patch_preview_requires_tree_without_rebuild(self):
         tasks = _DeferredTasks()
         api, _project = self._api(tasks)
-        api._forest = None
+        api.workspace.set_forest(None)
 
         api.build_patch_preview()
 
@@ -2200,10 +2415,10 @@ class PatchPreviewVfsDependencyTest(unittest.TestCase):
 
     def _patch_ready_api(self, tasks):
         api, project = self._api(tasks)
-        api._forest = SimpleNamespace(
+        api.workspace.set_forest(SimpleNamespace(
             cache_id="SNAP",
             scan_dir=Path("gamedata"),
-        )
+        ))
         saves = []
         api.request_project_save = lambda reason="manual": (
             saves.append(reason) or 0

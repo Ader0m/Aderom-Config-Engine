@@ -233,13 +233,6 @@ class TaskHandle:
         if self.state == QUEUED:
             self.service._cancel_queued(self)
 
-    # Совместимость с прежним QThread-подобным результатом run().
-    def requestInterruption(self):
-        self.cancel()
-
-    def isInterruptionRequested(self):
-        return self._cancel.is_set()
-
     def wait(self, timeout_ms=5000):
         """Дождаться финального состояния и ``on_done``.
 

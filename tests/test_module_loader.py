@@ -1156,6 +1156,76 @@ class RequiredModuleTest(unittest.TestCase):
 
 
 class ModuleLoaderTest(unittest.TestCase):
+    @staticmethod
+    def _builtin_ctx(manifest):
+        from sdk.kernel.registrations import RegistrationHandle
+
+        def handle():
+            return RegistrationHandle(lambda: True, manifest.id)
+
+        class _Events:
+            def subscribe(self, *_args, **_kwargs):
+                return handle()
+
+        class _Ui:
+            def log(self, *_args, **_kwargs):
+                pass
+
+            def theme_color(self, *_args, **_kwargs):
+                return ""
+
+            def workspace_forest(self):
+                return None
+
+            def register_menu(self, *_args, **_kwargs):
+                return handle()
+
+            def register_editor_section_action(self, *_args, **_kwargs):
+                return handle()
+
+            def register_drop_mime(self, *_args, **_kwargs):
+                return handle()
+
+            def register_open_handler(self, *_args, **_kwargs):
+                return handle()
+
+            def register_tree_context_action(self, *_args, **_kwargs):
+                return handle()
+
+            def register_file_action(self, *_args, **_kwargs):
+                return handle()
+
+            def attach_text_hints(self, *_args, **_kwargs):
+                return None
+
+        class _Commands:
+            def register(self, *_args, **_kwargs):
+                return None
+
+        class _Projects:
+            def register_project_asset_type(self, *_args, **_kwargs):
+                return True
+
+            def register_project_setting(self, *_args, **_kwargs):
+                return True
+
+            def register_file_reader(self, *_args, **_kwargs):
+                return handle()
+
+        class _Services:
+            def register_section_graph_contributor(self, *_args, **_kwargs):
+                return handle()
+
+        return SimpleNamespace(
+            module_id=manifest.id,
+            events=_Events(),
+            commands=_Commands(),
+            ui=_Ui(),
+            projects=_Projects(),
+            services=_Services(),
+            log=lambda *_args, **_kwargs: None,
+        )
+
     def test_builtin_discovery_reads_all_shipped_manifests(self):
         loader = ModuleLoader(lambda manifest: None)
 
@@ -1202,11 +1272,42 @@ class ModuleLoaderTest(unittest.TestCase):
         candidates = loader.discover(log=lambda message: None)
 
         self.assertIn("base", candidates)
+        self.assertIn("death_loot", candidates)
         self.assertNotIn("item_browser", candidates)
         self.assertEqual(
             loader.records["item_browser"].state,
             ModuleState.DISABLED,
         )
+
+    def test_disabled_item_browser_skips_death_loot_via_needs(self):
+        package = _TempModules(self)
+        config_path = package.root / "config" / "modules.json"
+        ModuleConfigStore(config_path).set_enabled("item_browser", False)
+        loader = ModuleLoader(
+            self._builtin_ctx,
+            trusted_ids=SHIPPED_MODULE_IDS,
+            required_ids=REQUIRED_MODULE_IDS,
+            config=ModuleConfigStore(config_path),
+        )
+
+        loader.discover_and_load(log=lambda message: None)
+
+        self.assertEqual(
+            loader.records["item_browser"].state,
+            ModuleState.DISABLED,
+        )
+        self.assertEqual(
+            loader.records["death_loot"].state,
+            ModuleState.SKIPPED,
+        )
+        self.assertIn(
+            "missing_capability",
+            [skip.kind for skip in loader.skipped["death_loot"]],
+        )
+        self.assertNotIn("death_loot", loader.records["base"].dependents)
+        self.assertEqual(loader.records["base"].state, ModuleState.REGISTERED)
+        self.assertNotIn("item_browser", loader._order)
+        self.assertIn("base", loader._order)
 
     def test_discover_passes_manifest_to_context_factory(self):
         manifests = []

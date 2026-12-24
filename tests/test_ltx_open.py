@@ -144,8 +144,10 @@ class LtxRawMetadataTest(unittest.TestCase):
         metadata, ctx = self._metadata("items.ltx")
         self.assertEqual(metadata.title, "[Raw]items.ltx")
         self.assertEqual(metadata.tab_id, "base.raw:items.ltx")
-        self.assertIn("СЫРОЙ ФАЙЛ", metadata.notice)
-        self.assertTrue(metadata.readonly)
+        self.assertIn("СЫРОЙ ФАЙЛ (РЕДАКТИРУЕМЫЙ)", metadata.notice)
+        self.assertIn("двойным кликом", metadata.notice)
+        self.assertNotIn("Только чтение:", metadata.notice)
+        self.assertFalse(metadata.readonly)
         # Метаданные не читают файл и не показывают вкладку: это делает
         # платформенный raw-presenter.
         self.assertEqual(ctx.services.reads, [])

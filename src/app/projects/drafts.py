@@ -26,6 +26,7 @@ from typing import Dict, List, Optional, Tuple
 
 from core.api.documents import LineSource
 from core.api.paths import path_key
+from sdk.features.documents import ResolvedSection, ResolvedSectionValue
 
 from app.documents import collapse_duplicated_text
 from app.json_io import write_json_atomic
@@ -66,8 +67,8 @@ TEXT_DRAFT_FORMAT = "line-delta-v1"
 TEXT_DRAFT_VERSION = 2
 
 # resolved-черновик: уникальные LineSource + сжатый массив индексов на
-# строку и zlib-сжатие крупных текстовых полей.
-RESOLVED_DRAFT_VERSION = 4
+# строку, zlib-сжатие крупных текстовых полей и provenance-секции.
+RESOLVED_DRAFT_VERSION = 5
 BASE_FILE_VERSION = 1
 LINE_SOURCE_IDS_VERSION = 2
 
@@ -341,6 +342,84 @@ def _deserialize_line_sources_v2(values) -> tuple:
         0 < index <= len(parsed) and parsed[index - 1] or None
         for index in ids
     )
+
+
+def _serialize_resolved_sections(sections) -> list:
+    """Детерминированно представить provenance-секции для JSON."""
+    result = []
+    for section in tuple(sections or ()):
+        values = []
+        for value in tuple(section.values or ()):
+            raw = value.value
+            values.append(
+                {
+                    "key": str(value.key),
+                    "value": "" if raw is None else str(raw),
+                    "source_section": str(value.source_section or ""),
+                    "parent": str(value.parent or ""),
+                    "chain": [
+                        str(item) for item in tuple(value.chain or ())
+                    ],
+                }
+            )
+        result.append(
+            {
+                "name": str(section.name),
+                "parents": [
+                    str(parent)
+                    for parent in tuple(section.parents or ())
+                ],
+                "values": values,
+            }
+        )
+    return result
+
+
+def _deserialize_resolved_sections(raw) -> tuple:
+    """Восстановить SDK-секции provenance из текущего JSON-формата."""
+    if not isinstance(raw, list):
+        raise ValueError("Некорректные секции resolved-черновика")
+    result = []
+    for section in raw:
+        if not isinstance(section, dict):
+            raise ValueError("Некорректная секция resolved-черновика")
+        name = str(section.get("name") or "")
+        if not name:
+            raise ValueError("Секция resolved-черновика без имени")
+        parents_raw = section.get("parents", ())
+        if not isinstance(parents_raw, list):
+            raise ValueError("Некорректные родители секции черновика")
+        values_raw = section.get("values", ())
+        if not isinstance(values_raw, list):
+            raise ValueError("Некорректные значения секции черновика")
+        values = []
+        for value in values_raw:
+            if not isinstance(value, dict):
+                raise ValueError(
+                    "Некорректное значение секции resolved-черновика"
+                )
+            chain_raw = value.get("chain", ())
+            if not isinstance(chain_raw, list):
+                raise ValueError(
+                    "Некорректная цепочка значения resolved-черновика"
+                )
+            values.append(
+                ResolvedSectionValue(
+                    key=str(value.get("key") or ""),
+                    value=str(value.get("value") or ""),
+                    source_section=str(value.get("source_section") or ""),
+                    parent=str(value.get("parent") or ""),
+                    chain=tuple(str(item) for item in chain_raw),
+                )
+            )
+        result.append(
+            ResolvedSection(
+                name=name,
+                parents=tuple(str(parent) for parent in parents_raw),
+                values=tuple(values),
+            )
+        )
+    return tuple(result)
 
 
 def _unlink(path) -> None:
@@ -747,6 +826,9 @@ class DraftStore:
                 compute_line_edits(original, current)
             ),
             "line_sources": line_sources_payload,
+            "sections": _serialize_resolved_sections(
+                getattr(draft, "sections", ())
+            ),
             "revision": effective_revision,
             "updated_at": draft.updated_at,
             "saved_at": (
@@ -795,6 +877,11 @@ class DraftStore:
                 raise ValueError(
                     "Неподдерживаемая версия resolved-черновика"
                 )
+            if "sections" not in data:
+                raise ValueError(
+                    "Resolved-черновик не содержит provenance-секций"
+                )
+            sections = _deserialize_resolved_sections(data.get("sections"))
             original_text = _read_base_text(
                 draft_path.parent,
                 data.get("base_file"),
@@ -833,6 +920,7 @@ class DraftStore:
                 saved_text=saved_text,
                 tab_id=str(data.get("tab_id") or ""),
                 line_sources=line_sources,
+                sections=sections,
                 revision=revision,
                 updated_at=float(data.get("updated_at") or 0.0),
                 saved_at=float(data.get("saved_at") or 0.0),

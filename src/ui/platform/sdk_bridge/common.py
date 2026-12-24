@@ -12,17 +12,6 @@ from sdk.contracts.models import (
     SectionGraph,
     SectionGraphContribution,
 )
-from sdk.features.items.models import (
-    ItemCatalog,
-    ItemEntry,
-    ItemField,
-    ItemIcon,
-    ItemSection,
-    ItemWeaponScopeGroup,
-    ItemWeaponScopeVariant,
-    LocalizationString,
-    TextureRegion,
-)
 from sdk.features.patches.models import PatchTargetInfo
 
 log = logging.getLogger(__name__)
@@ -46,102 +35,6 @@ def _to_patch_target_info(value) -> PatchTargetInfo:
         ),
         reason=str(getattr(value, "reason", "") or ""),
         ambiguous=bool(getattr(value, "ambiguous", False)),
-    )
-
-
-def _to_localization_string(value):
-    if value is None:
-        return None
-
-    path = getattr(value, "path", None)
-    if path is not None:
-        path = Path(path)
-
-    return LocalizationString(
-        key=str(getattr(value, "key", "") or ""),
-        text=str(getattr(value, "text", "") or ""),
-        path=path,
-        line=int(getattr(value, "line", 0) or 0),
-        raw_text=str(getattr(value, "raw_text", "") or ""),
-    )
-
-
-def _to_item_entry(item) -> ItemEntry:
-    """Единая конверсия core/SDK-записи предмета в SDK-модель.
-
-    Используется и CoreApiAdapter, и UiApiAdapter: модуль не должен
-    получать core-модель через один API и SDK-модель через другой.
-    """
-    icon_path = getattr(item, "icon_path", None)
-    if icon_path is not None:
-        icon_path = Path(icon_path)
-
-    return ItemEntry(
-        section=str(getattr(item, "section", "")),
-        fields=tuple(
-            ItemField(
-                key=str(getattr(field, "key", "")),
-                value=str(getattr(field, "value", "")),
-                line_number=int(
-                    getattr(field, "line_number", 0) or 0
-                ),
-            )
-            for field in (getattr(item, "fields", ()) or ())
-        ),
-        icon_texture=str(getattr(item, "icon_texture", "")),
-        icon_path=icon_path,
-        icon_x=int(getattr(item, "icon_x", 0) or 0),
-        icon_y=int(getattr(item, "icon_y", 0) or 0),
-        icon_width=int(getattr(item, "icon_width", 1) or 1),
-        icon_height=int(getattr(item, "icon_height", 1) or 1),
-        line_number=int(getattr(item, "line_number", 0) or 0),
-        name_text=str(getattr(item, "name_text", "") or ""),
-        description_text=str(
-            getattr(item, "description_text", "") or ""
-        ),
-        name_key=str(getattr(item, "name_key", "") or ""),
-        description_key=str(
-            getattr(item, "description_key", "") or ""
-        ),
-        name_source=_to_localization_string(
-            getattr(item, "name_source", None)
-        ),
-        description_source=_to_localization_string(
-            getattr(item, "description_source", None)
-        ),
-        text_sources={
-            str(key): source
-            for key, value in (
-                getattr(item, "text_sources", None) or {}
-            ).items()
-            if (source := _to_localization_string(value)) is not None
-        },
-    )
-
-def _to_weapon_scope_variant(value) -> ItemWeaponScopeVariant:
-    return ItemWeaponScopeVariant(
-        section=str(getattr(value, "section", "") or ""),
-        scope_section=str(getattr(value, "scope_section", "") or ""),
-        fields=tuple(
-            ItemField(
-                key=str(getattr(field, "key", "") or ""),
-                value=str(getattr(field, "value", "") or ""),
-                line_number=int(
-                    getattr(field, "line_number", 0) or 0
-                ),
-            )
-            for field in (getattr(value, "fields", ()) or ())
-        ),
-    )
-
-
-def _to_weapon_scope_group(value) -> ItemWeaponScopeGroup:
-    return ItemWeaponScopeGroup(
-        base_section=str(getattr(value, "base_section", "") or ""),
-        variants=tuple(
-            _to_weapon_scope_variant(variant)
-            for variant in (getattr(value, "variants", ()) or ())
-        ),
     )
 
 

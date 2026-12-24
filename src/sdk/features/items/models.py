@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
+from sdk.features.localization.models import LocalizationEntry
+
 
 @dataclass(frozen=True)
 class ItemField:
@@ -15,22 +17,6 @@ class ItemField:
     key: str
     value: str
     line_number: int = 0
-
-@dataclass(frozen=True)
-class LocalizationString:
-    """Победившее объявление строки локализации.
-
-    ``path`` — XML-документ (включая ``#include``-фрагмент), в котором
-    записан текст; ``line`` — строка в этом документе.
-    """
-
-    key: str
-    text: str = ""
-    path: Optional[Path] = None
-    line: int = 0
-    # Исходная строка ``<text>`` с ``\\n`` и ``%c[...]``: её получает
-    # редактор карточки, чтобы не терять оформление движка.
-    raw_text: str = ""
 
 @dataclass(frozen=True)
 class ItemEntry:
@@ -56,8 +42,8 @@ class ItemEntry:
     # Ключи inv_name/description и XML-объявления для их правки.
     name_key: str = ""
     description_key: str = ""
-    name_source: Optional[LocalizationString] = None
-    description_source: Optional[LocalizationString] = None
+    name_source: Optional[LocalizationEntry] = None
+    description_source: Optional[LocalizationEntry] = None
     # XML-объявления текстовых полей: ``inv_name``, ``inv_name_short``,
     # ``description``. Ключ — имя поля, значение — источник строки.
     text_sources: dict = field(default_factory=dict)
@@ -150,23 +136,6 @@ class ItemIcon:
     width: int
     height: int
     rgba: bytes = b""
-
-@dataclass(frozen=True)
-class TextureRegion:
-    """Прямоугольник DDS в формате RGBA (4 байта на пиксель)."""
-
-    width: int
-    height: int
-    rgba: bytes = b""
-
-@dataclass(frozen=True)
-class ItemCardRequest:
-    """Запрос на открытие карточки предмета из resolved-документа."""
-
-    tab_id: str
-    section: str
-    line_number: int = 0
-
 
 @dataclass(frozen=True)
 class ItemCreationPlan:

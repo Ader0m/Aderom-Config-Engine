@@ -34,6 +34,11 @@ API_LEVELS = {
     "SectionGraphApi": ApiLevel.EXPERIMENTAL,
     "ProjectAssetsApi": ApiLevel.EXPERIMENTAL,
     "OggEditorApi": ApiLevel.EXPERIMENTAL,
+    "CacheApi": ApiLevel.EXPERIMENTAL,
+    "AssetsApi": ApiLevel.EXPERIMENTAL,
+    "LocalizationApi": ApiLevel.EXPERIMENTAL,
+    "LocalizationLookup": ApiLevel.EXPERIMENTAL,
+    "TextureApi": ApiLevel.EXPERIMENTAL,
 }
 
 

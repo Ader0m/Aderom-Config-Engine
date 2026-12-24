@@ -858,25 +858,6 @@ class LtxResolverAdapter:
         )
         return self._to_section_dict(resolver)
 
-    def resolve_with_virtual_patch_details(
-        self,
-        root_path,
-        patch_filename: str,
-        patch_text: str,
-    ):
-        """Виртуальный патч + источники, дубли и родители."""
-        resolver = self._resolve_with_virtual_patch_resolver(
-            root_path,
-            patch_filename,
-            patch_text,
-        )
-        return (
-            self._to_section_dict(resolver),
-            self._to_section_sources(resolver),
-            self._to_section_duplicates(resolver),
-            self._to_section_parents(resolver),
-        )
-
     def resolve_with_virtual_files_details(self, root_path, patch_files):
         """Несколько виртуальных файлов + источники, дубли и родители."""
         resolver = self._resolve_with_virtual_files_resolver(
@@ -929,12 +910,6 @@ class LtxResolverAdapter:
                 duplicates[section_name] = tuple(repeated)
         return duplicates
 
-    def resolve_sections(self, root_path):
-        """Разрешить корень и вернуть итоговые секции без патча."""
-        resolver = self._make(root_path)
-        resolver.load()
-        return self._to_section_dict(resolver)
-
     def resolve_sections_details(self, root_path):
         """Разрешить корень: секции и цепочки родителей."""
         resolver = self._make(root_path)
@@ -980,7 +955,3 @@ class LtxResolverAdapter:
         )
 
         return out
-
-
-# Совместимость со старым именем.
-Assembler = LtxResolverAdapter

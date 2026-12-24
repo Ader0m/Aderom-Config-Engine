@@ -11,6 +11,7 @@ from tests.support import SRC  # noqa: F401
 from core.models import LineSource
 from app.projects import ProjectResolvedDraft, ProjectService
 from app.projects.models import resolved_key
+from sdk.features.documents import ResolvedSection, ResolvedSectionValue
 
 
 class ResolvedDraftStorageTest(unittest.TestCase):
@@ -57,8 +58,9 @@ class ResolvedDraftStorageTest(unittest.TestCase):
 
             target = self._draft_file(project)
             payload = json.loads(target.read_text(encoding="utf-8"))
-            self.assertEqual(payload["version"], 4)
+            self.assertEqual(payload["version"], 5)
             self.assertEqual(payload["format"], "line-delta-v1")
+            self.assertEqual(payload["sections"], [])
             self.assertNotIn("current_text", payload)
             self.assertNotIn("original_text", payload)
             self.assertTrue((target.parent / payload["base_file"]).is_file())
@@ -102,6 +104,196 @@ class ResolvedDraftStorageTest(unittest.TestCase):
             draft = service.get_resolved_draft("resolved:system")
             self.assertEqual(draft.saved_text, text)
             self.assertFalse(draft.is_dirty)
+
+    def test_sections_roundtrip_in_resolved_draft_json(self):
+        with tempfile.TemporaryDirectory() as d:
+            service, project = self._service(d)
+            text = "[a]\nx = 1\n\n[b]\nx = 1\n"
+            sections = (
+                ResolvedSection(
+                    "a",
+                    (),
+                    (
+                        ResolvedSectionValue(
+                            "x", "1", "a", "", ("a",)
+                        ),
+                    ),
+                ),
+                ResolvedSection(
+                    "b",
+                    ("a",),
+                    (
+                        ResolvedSectionValue(
+                            "x", "1", "a", "a", ("a", "b")
+                        ),
+                    ),
+                ),
+            )
+            service.update_resolved_draft(
+                "resolved:prov",
+                Path(d) / "system.ltx",
+                "RESOLVED: system.ltx",
+                text,
+                text,
+                line_sources=(None,) * (text.count("\n") + 1),
+                sections=sections,
+            )
+            service.save_resolved_draft("resolved:prov")
+
+            payload = json.loads(
+                self._draft_file(project).read_text(encoding="utf-8")
+            )
+            self.assertEqual(payload["version"], 5)
+            self.assertEqual(
+                payload["sections"],
+                [
+                    {
+                        "name": "a",
+                        "parents": [],
+                        "values": [
+                            {
+                                "key": "x",
+                                "value": "1",
+                                "source_section": "a",
+                                "parent": "",
+                                "chain": ["a"],
+                            }
+                        ],
+                    },
+                    {
+                        "name": "b",
+                        "parents": ["a"],
+                        "values": [
+                            {
+                                "key": "x",
+                                "value": "1",
+                                "source_section": "a",
+                                "parent": "a",
+                                "chain": ["a", "b"],
+                            }
+                        ],
+                    },
+                ],
+            )
+            project_id = project.id
+            service.close()
+            service.load(project_id)
+            loaded = service.get_resolved_draft("resolved:prov")
+            self.assertEqual(loaded.sections, sections)
+
+    def test_sections_update_bumps_revision_and_preserves_on_none(self):
+        with tempfile.TemporaryDirectory() as d:
+            service, _project = self._service(d)
+            root = Path(d) / "system.ltx"
+            text = "[a]\nx = 1\n"
+            draft = service.update_resolved_draft(
+                "resolved:rev",
+                root,
+                "RESOLVED: system.ltx",
+                text,
+                text,
+                line_sources=(None, None, None),
+                sections=(),
+            )
+            revision = int(draft.revision)
+            sections = (
+                ResolvedSection(
+                    "a",
+                    (),
+                    (
+                        ResolvedSectionValue(
+                            "x", "1", "a", "", ("a",)
+                        ),
+                    ),
+                ),
+            )
+            updated = service.update_resolved_draft(
+                "resolved:rev",
+                root,
+                "RESOLVED: system.ltx",
+                text,
+                text,
+                line_sources=(None, None, None),
+                sections=sections,
+            )
+            self.assertEqual(updated.sections, sections)
+            self.assertEqual(int(updated.revision), revision + 1)
+
+            preserved = service.update_resolved_draft(
+                "resolved:rev",
+                root,
+                "RESOLVED: system.ltx",
+                text,
+                text,
+            )
+            self.assertEqual(preserved.sections, sections)
+            self.assertEqual(int(preserved.revision), revision + 1)
+
+            cleared = service.update_resolved_draft(
+                "resolved:rev",
+                root,
+                "RESOLVED: system.ltx",
+                text,
+                text,
+                sections=(),
+            )
+            self.assertEqual(cleared.sections, ())
+            self.assertEqual(int(cleared.revision), revision + 2)
+
+    def test_old_resolved_draft_version_is_rejected_without_rewrite(self):
+        with tempfile.TemporaryDirectory() as d:
+            service, project = self._service(d)
+            text = "[a]\nx = 1\n"
+            service.update_resolved_draft(
+                "resolved:v4",
+                Path(d) / "system.ltx",
+                "RESOLVED: system.ltx",
+                text,
+                text,
+                line_sources=(None, None, None),
+            )
+            service.save_resolved_draft("resolved:v4")
+            target = self._draft_file(project)
+            payload = json.loads(target.read_text(encoding="utf-8"))
+            payload["version"] = 4
+            target.write_text(json.dumps(payload), encoding="utf-8")
+            before = target.read_bytes()
+
+            project_id = project.id
+            service.close()
+            service.load(project_id)
+
+            self.assertIsNone(service.get_resolved_draft("resolved:v4"))
+            self.assertEqual(target.read_bytes(), before)
+
+    def test_resolved_draft_missing_sections_is_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            service, project = self._service(d)
+            text = "[a]\nx = 1\n"
+            service.update_resolved_draft(
+                "resolved:nosections",
+                Path(d) / "system.ltx",
+                "RESOLVED: system.ltx",
+                text,
+                text,
+                line_sources=(None, None, None),
+            )
+            service.save_resolved_draft("resolved:nosections")
+            target = self._draft_file(project)
+            payload = json.loads(target.read_text(encoding="utf-8"))
+            payload["version"] = 5
+            payload.pop("sections")
+            target.write_text(json.dumps(payload), encoding="utf-8")
+            before = target.read_bytes()
+
+            project_id = project.id
+            service.close()
+            service.load(project_id)
+
+            self.assertIsNone(
+                service.get_resolved_draft("resolved:nosections")
+            )
+            self.assertEqual(target.read_bytes(), before)
 
     def test_legacy_line_sources_draft_is_not_read(self):
         with tempfile.TemporaryDirectory() as d:

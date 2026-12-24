@@ -49,12 +49,10 @@ class LtxForest:
     system_tree_files: int
 
     # Количество секций, полученное через внешний резолвер.
-    # Поле оставлено для совместимости со старым кодом.
+    # Заполняет ResolverService; читают дерево/сводка и предсборка.
     resolver_sections: object = None
 
-    # Дополнительные зависимости для будущего графа связей.
-    # Это не новая бизнес-логика, а только сохранение тех связей,
-    # которые уже вычислялись в старом build_forest.
+    # Дополнительные связи дерева: вычисляет TreeBuilder для графа связей.
     include_children: Dict[object, Set[object]] = field(default_factory=dict)
     include_parents: Dict[object, Set[object]] = field(default_factory=dict)
     dltx_attachments: Dict[object, Set[object]] = field(default_factory=dict)

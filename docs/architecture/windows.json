@@ -59,6 +59,14 @@
       "state_key": null
     },
     {
+      "module": "src/ui/resolved_inheritance_dialog.py",
+      "class": "ResolvedInheritanceDialog",
+      "owner": "platform",
+      "kind": "dialog",
+      "spec_key": null,
+      "state_key": null
+    },
+    {
       "module": "src/ui/vfs_search.py",
       "class": "VfsSearchDialog",
       "owner": "platform",
@@ -137,14 +145,6 @@
       "kind": "floating",
       "spec_key": "death_loot.window",
       "state_key": "death_loot.window"
-    },
-    {
-      "module": "src/modules/death_loot/window.py",
-      "class": "ParentEditDialog",
-      "owner": "death_loot",
-      "kind": "dialog",
-      "spec_key": "death_loot.parent_edit",
-      "state_key": null
     },
     {
       "module": "src/modules/death_loot/window.py",

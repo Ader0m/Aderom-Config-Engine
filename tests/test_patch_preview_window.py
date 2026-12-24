@@ -423,7 +423,7 @@ class _ReuseController(ProjectControllerMixin):
         self._save_queue = ProjectSaveQueue()
         self._resolved_edit_active = set()
         self._resolved_edit_queues = {}
-        self._forest = forest
+        self.workspace = SimpleNamespace(forest=forest)
         self._patch_preview_dialog = dialog
         self._patch_preview_stale = False
         self._patch_preview_snapshot = "SNAP"
@@ -434,7 +434,7 @@ class _ReuseController(ProjectControllerMixin):
         self.autosaved = False
 
     def has_forest(self):
-        return self._forest is not None
+        return self.workspace.forest is not None
 
     def _present_patch_preview(self):
         self.presented.append(True)

@@ -16,12 +16,23 @@ from app.documents import (
     ResolvedDocumentSession,
 )
 from app.projects import ProjectService
+from sdk.features.documents import ResolvedSection, ResolvedSectionValue
 from ui.bus import EventBus
 from ui.editor import ResolvedView
 from ui.editor_tabs import EditorTabs
 from ui.platform_api import PlatformApi
 
 _app = qapp()
+
+
+def _a_sections():
+    return (
+        ResolvedSection(
+            "a",
+            (),
+            (ResolvedSectionValue("x", "1", "a", "", ("a",)),),
+        ),
+    )
 
 
 class _StatusBar:
@@ -119,7 +130,7 @@ class ResolvedSaveQueueTest(unittest.TestCase):
         self.window = _Window()
         self.api.window = self.window
         self.project = self.api.project.create("save", save_mode="root")
-        self.api._forest = object()
+        self.api.workspace.set_forest(object())
         self.tab_id = "base.resolved:system.ltx"
         self.root_path = root / "system.ltx"
         self.assertTrue(
@@ -129,15 +140,19 @@ class ResolvedSaveQueueTest(unittest.TestCase):
                 "[a]\nx = 1\n",
                 (None, None, None),
                 self.root_path,
+                sections=_a_sections(),
             )
         )
         self.document = self.api.resolved_document(self.tab_id)
+        self.edited_text = "[a]\nx = 1\n; note\n"
+        # Не-полевая raw-правка законно создаёт ProjectResolvedDraft;
+        # семантические правки полей LTX идут только владельцам (ADR-72).
         self.assertTrue(
             self.api.apply_resolved_line_edit(
                 self.tab_id,
-                "replace",
+                "insert",
                 2,
-                "x = 2",
+                "; note",
             )
         )
 
@@ -170,13 +185,13 @@ class ResolvedSaveQueueTest(unittest.TestCase):
             "project.autosave:%s" % self.project.id,
         )
         draft = self.api.project.get_resolved_draft(self.tab_id)
-        self.assertEqual(draft.current_text, "[a]\nx = 2\n")
+        self.assertEqual(draft.current_text, self.edited_text)
         self.assertTrue(draft.is_dirty)
 
         self.tasks.complete_next()
 
         self.assertTrue(self._resolved_files())
-        self.assertEqual(draft.saved_text, "[a]\nx = 2\n")
+        self.assertEqual(draft.saved_text, self.edited_text)
         self.assertFalse(draft.is_dirty)
         self.assertFalse(self.document.is_dirty)
 
@@ -343,6 +358,7 @@ class MarkCleanStaleTextTest(unittest.TestCase):
             "a.ltx",
             "ROOT",
             "[a]\nx = 1\n",
+            document_format="xml",
         )
         self.assertTrue(document.apply(FieldEditIntent("a", "x", "2")))
         self.assertFalse(document.mark_saved("[a]\nx = 1\n"))

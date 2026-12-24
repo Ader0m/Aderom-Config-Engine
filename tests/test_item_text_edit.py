@@ -8,22 +8,28 @@ from types import SimpleNamespace
 
 from tests.helpers import write_text
 from tests.support import SRC  # noqa: F401
+from tests.item_domain_support import (
+    FakeItemDomain,
+    make_domain_ctx,
+    make_viewer_feature,
+)
 
 from tests.qt_support import qapp
 from PyQt5.QtCore import QPoint, Qt
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QLineEdit
 from sdk.features.documents import EffectiveText
-from sdk.features.items import ItemEntry, ItemField, LocalizationString
+from sdk.features.items import ItemEntry, ItemField
+from sdk.features.localization import LocalizationEntry
 from sdk.contracts import ProjectOverlay
-from app.features.items.catalog import ItemCatalogService
+from modules.item_browser.domain.catalog import ItemCatalogService
+from modules.item_browser.domain.text_edit import item_text_edit_path
 from core.cache.service import CacheService
 from core.localization import (
     LocalizationService,
     edit_localization_text,
 )
 from ui.bus import EventBus
-from ui.platform.sdk_bridge import ItemCatalogApiAdapter
 from modules.item_browser.item_viewer import ItemCardView, ItemViewerFeature
 
 _app = qapp()
@@ -44,7 +50,7 @@ kind = i_food
 
 
 class _Resolver:
-    def assemble_resolved(self, root_path, forest, config_dir, log=None):
+    def assemble_resolved(self, root_path, forest, config_dir, log=None, overlay=None):
         return ITEMS, []
 
 
@@ -157,13 +163,13 @@ class LocalizationOverlayTest(unittest.TestCase):
         forest = _Forest(self.configs)
 
         cache = CacheService()
-        entry = ItemCatalogService(
-            _Resolver(),
-            localization_service=LocalizationService(
-                cache_service=cache,
-            ),
+        ctx = make_domain_ctx(
+            Path(self._tmp.name),
             cache_service=cache,
-        ).build_entry(
+            resolver=_Resolver(),
+            localization=LocalizationService(cache_service=cache),
+        )
+        entry = ItemCatalogService(ctx).build_entry(
             forest,
             ITEMS,
             "item",
@@ -185,12 +191,12 @@ class ItemCardTextEditTest(unittest.TestCase):
             ),
             name_text="Имя",
             description_text="Описание",
-            name_source=LocalizationString(
+            name_source=LocalizationEntry(
                 "st_name",
                 "Имя",
                 Path("ru.xml"),
             ),
-            description_source=LocalizationString(
+            description_source=LocalizationEntry(
                 "st_desc",
                 "Описание",
                 Path("ru.xml"),
@@ -249,12 +255,12 @@ class ItemCardTextEditTest(unittest.TestCase):
             fields=(),
             name_text="Имя",
             description_text="Строка\nКрасный обычный",
-            name_source=LocalizationString(
+            name_source=LocalizationEntry(
                 "st_name",
                 "Имя",
                 Path("ru.xml"),
             ),
-            description_source=LocalizationString(
+            description_source=LocalizationEntry(
                 "st_desc",
                 "Строка\nКрасный обычный",
                 Path("ru.xml"),
@@ -311,7 +317,7 @@ class ItemCardTextEditTest(unittest.TestCase):
             fields=(),
             name_text="Имя",
             description_text="Строка\nКрасный",
-            description_source=LocalizationString(
+            description_source=LocalizationEntry(
                 "st_desc",
                 "Строка\nКрасный",
                 Path("ru.xml"),
@@ -344,7 +350,7 @@ class ItemCardTextEditTest(unittest.TestCase):
             fields=(),
             name_text="Имя",
             description_text="Текст",
-            description_source=LocalizationString(
+            description_source=LocalizationEntry(
                 "st_desc",
                 "Текст",
                 Path("ru.xml"),
@@ -555,7 +561,7 @@ class ItemCardTextEditTest(unittest.TestCase):
             get_entry=self._entry,
             get_image=lambda section: None,
             can_edit=lambda: state["active"],
-            on_replace_line=lambda *args: True,
+            on_field_edit=lambda *args: True,
         )
         card.refresh()
 
@@ -743,10 +749,7 @@ class _Ctx:
         self.events = EventBus()
         self.services = _Services()
         self.documents = documents
-        self.items = ItemCatalogApiAdapter(
-            self.services,
-            _Items(items_entry),
-        )
+        self.items = FakeItemDomain(items_entry)
         self.tasks = _Tasks()
         self.projects = ui
         self.paths = SimpleNamespace(
@@ -764,7 +767,7 @@ class ItemTextFeatureTest(unittest.TestCase):
             section="item",
             fields=(),
             name_text="Старое имя",
-            name_source=LocalizationString(
+            name_source=LocalizationEntry(
                 "st_name",
                 "Старое имя",
                 path,
@@ -772,7 +775,7 @@ class ItemTextFeatureTest(unittest.TestCase):
         )
         ui = _Ui()
         documents = _Documents(path)
-        feature = ItemViewerFeature(
+        feature = make_viewer_feature(
             _Ctx(ui, documents, entry),
             session=None,
         )
@@ -792,7 +795,7 @@ class ItemTextFeatureTest(unittest.TestCase):
         entry = ItemEntry(section="item", fields=())
         ui = _Ui()
         documents = _Documents(Path("ru.xml"))
-        feature = ItemViewerFeature(
+        feature = make_viewer_feature(
             _Ctx(ui, documents, entry),
             session=None,
         )
@@ -803,13 +806,66 @@ class ItemTextFeatureTest(unittest.TestCase):
         self.assertTrue(ui.errors)
 
 
+class UniqueProjectXmlPathTest(unittest.TestCase):
+    def _entry(self, source):
+        return ItemEntry(
+            section="item",
+            fields=(),
+            name_text="name",
+            name_source=LocalizationEntry("st_name", "name", source),
+        )
+
+    def test_project_xml_collision_uses_assets_existence_check(self):
+        with TemporaryDirectory() as d:
+            root = Path(d)
+            scan_dir = root / "gamedata" / "configs"
+            scan_dir.mkdir(parents=True)
+            source = scan_dir / "text" / "rus" / "st_items.xml"
+            source.parent.mkdir(parents=True)
+            source.write_text(
+                '<string_table><string id="st_name"><text>'
+                "name</text></string></string_table>",
+                encoding="utf-8",
+            )
+            ctx = make_domain_ctx(root)
+            entry = self._entry(source)
+
+            free = item_text_edit_path(
+                entry,
+                "name",
+                "Proj",
+                scan_dir,
+                assets=ctx.assets,
+            )
+            self.assertEqual(free.name, "st_ace_proj.xml")
+
+            free.write_text("<string_table/>", encoding="utf-8")
+            next_path = item_text_edit_path(
+                entry,
+                "name",
+                "Proj",
+                scan_dir,
+                assets=ctx.assets,
+            )
+            self.assertEqual(next_path.name, "st_ace_proj_2.xml")
+            next_path.write_text("<string_table/>", encoding="utf-8")
+            third = item_text_edit_path(
+                entry,
+                "name",
+                "Proj",
+                scan_dir,
+                assets=ctx.assets,
+            )
+            self.assertEqual(third.name, "st_ace_proj_3.xml")
+
+
 class TextSourceNavigationTest(unittest.TestCase):
     def test_feature_opens_raw_xml_at_source_line(self):
         path = Path("gamedata") / "configs" / "text" / "rus" / "ru.xml"
-        source = LocalizationString("st_desc", "", path, line=17)
+        source = LocalizationEntry("st_desc", "", path, line=17)
         entry = ItemEntry(section="item", fields=())
         ui = _Ui()
-        feature = ItemViewerFeature(
+        feature = make_viewer_feature(
             _Ctx(ui, _Documents(path), entry),
             session=None,
         )
@@ -822,7 +878,7 @@ class TextSourceNavigationTest(unittest.TestCase):
 
     def test_field_source_uses_text_sources_for_short_name(self):
         path = Path("ru.xml")
-        short = LocalizationString("st_short", "", path, line=5)
+        short = LocalizationEntry("st_short", "", path, line=5)
         entry = ItemEntry(
             section="item",
             fields=(
@@ -871,7 +927,7 @@ class AsyncItemTextFeatureTest(unittest.TestCase):
             section="item",
             fields=(),
             name_text="Старое имя",
-            name_source=LocalizationString(
+            name_source=LocalizationEntry(
                 "st_name",
                 "Старое имя",
                 path,
@@ -882,7 +938,7 @@ class AsyncItemTextFeatureTest(unittest.TestCase):
         path = Path("gamedata") / "configs" / "text" / "rus" / "ru.xml"
         ui = _Ui()
         documents = _Documents(path, defer_async=True)
-        feature = ItemViewerFeature(
+        feature = make_viewer_feature(
             _Ctx(ui, documents, self._entry(path)),
             session=None,
         )
@@ -897,7 +953,7 @@ class AsyncItemTextFeatureTest(unittest.TestCase):
         path = Path("gamedata") / "configs" / "text" / "rus" / "ru.xml"
         ui = _Ui()
         documents = _Documents(path, defer_async=True)
-        feature = ItemViewerFeature(
+        feature = make_viewer_feature(
             _Ctx(ui, documents, self._entry(path)),
             session=None,
         )
@@ -932,7 +988,7 @@ class AsyncItemTextFeatureTest(unittest.TestCase):
         path = Path("gamedata") / "configs" / "text" / "rus" / "ru.xml"
         ui = _Ui()
         documents = _Documents(path, defer_async=True)
-        feature = ItemViewerFeature(
+        feature = make_viewer_feature(
             _Ctx(ui, documents, self._entry(path)),
             session=None,
         )

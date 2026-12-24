@@ -11,10 +11,12 @@
 |---|---|
 | `README.md` | Вход в проект для человека и AI: обзор, архитектура, запуск проверок |
 | `docs/README.md` | Карта, текущий режим, протокол для AI |
-| `docs/Целевая архитектура приложения.md` | Целевая архитектура, инварианты, ADR |
+| `docs/Целевая архитектура приложения.md` | Целевая архитектура, инварианты, слои и правила |
 | `docs/Целевая архитектура модулей.md` | Контракт модулей, lifecycle, capabilities, SDK |
 | `docs/Инструкция для нейросети — работа с приложением.md` | Слои, запреты, операции, кэш, патчи, тесты, stop-условия |
 | `docs/Инструкция для нейросети — создание модулей.md` | Манифест, lifecycle, capabilities, ответственность модуля |
+| `docs/PLAN_item_browser_module.md` | План: `item_browser` как полноценный модуль и общие сервисы SDK |
+| `docs/PLAN_death_loot_edit_impact.md` | План: наследование и конфликты правок в платформе, очистка `death_loot` |
 | `docs/architecture/rules.json` | Единственный реестр архитектурных правил и их проверок |
 | `docs/architecture/windows.json` | Реестр окон: owner, kind, spec_key |
 | `docs/architecture/legacy-baseline.json` | Legacy-долг по правилам; ratchet только вниз |
@@ -60,12 +62,16 @@ baseline — в `docs/baseline/`. Архив не является источн�
 | P2-06 | `INFRA-HELPERS` выполнен: единые XML/строковые, safe filename, app root/config dir и theme/hint helper-ы, один `write_json_atomic`; helper-ы для `app` доступны через внутренние порты `core.api.*` (ADR-60); публичный SDK `0.25.0` не менялся |
 | P2-08 | `META-HELPERS` выполнен: единый rollback метаданных (`_update_project_metadata`), единый change-map scheduler для text/resolved, asset-предпросмотр через `ProjectAssetRegistry.relative_for_path`, единственный `resolved_key`-резолвер; публичный SDK `0.25.0` не менялся |
 | P2-07 | `OGG-STATE` выполнен: вкладка `.ogg` не хранит `_saved_data/_saved_text`, dirty/сохранённое состояние принадлежит черновику проекта; один parse-payload helper; один revision-aware `PROJECT_SAVED`-обработчик; публичный SDK `0.25.0` не менялся |
-| Дельта черновиков | Формат `line-delta-v1` (ADR-62): база `<key>.<sha>.base` + дельта строк для text/resolved, единый `SectionIndex` и `SavedDraft.sections/full`, потоковая запись текста `PatchWriter`; legacy-миграция удалена ADR-65; публичный SDK `0.25.0` не менялся |
-| Проверка | `python -m tools.verify` (pytest, compileall, `git diff --check`, arch-ratchet) |
-| SDK | `0.28.0`; публичный набор — `sdk.__all__` по allowlist; пакетная правка resolved-полей `DocumentApi.apply_resolved_edits_async` (ADR-66); аддитивная resolved-структура секций с родителями и происхождением в `CoreApi.assemble_resolved(..., include_sections=True)` (ADR-67) |
+| Дельта черновиков | Формат `line-delta-v1` (ADR-62): база `<key>.<sha>.base` + дельта строк для text/resolved, единый `SectionIndex` и `SavedDraft.sections/full`, потоковая запись текста `PatchWriter`; resolved-черновик версии 5 хранит provenance `sections`; legacy-миграция удалена ADR-65; публичный SDK `0.25.0` не менялся |
+| Проверка | `python -m tools.verify` (pytest, compileall, `git diff --check`, arch-ratchet); `pytest -q` включает subprocess smoke/интеграционные сценарии `tests/test_app_integration.py` (запуск через `main.bootstrap`, открытие документа и окна модуля, правка нескольких секций, сохранение, preview/commit, переоткрытие проекта) |
+| SDK | `0.32.0`; публичный набор — `sdk.__all__` по allowlist; пакетная правка resolved-полей `DocumentApi.apply_resolved_edits_async` (ADR-66); аддитивная resolved-структура секций с родителями и происхождением в `CoreApi.assemble_resolved(..., include_sections=True)` (ADR-67); общие сервисы модулей `ctx.cache`/`ctx.assets`/`ctx.localization`/`ctx.textures` и процессный `ctx.tasks.process_map`/`TaskCancelled` (ADR-68); общие действия редактора над секцией под курсором (`UiApi.register_editor_section_action`, `EditorSectionActionContext`) и реестр drop-MIME (`UiApi.register_drop_mime`) (ADR-69); единый DTO `LocalizationEntry` вместо `LocalizationString`, data-only DTO локализации и операции `ctx.localization.lookup`/index (ADR-70); семантический impact-анализ правок resolved-полей и стратегии наследования (`ResolvedImpactEntry`/`ResolvedImpactReport`, `DocumentApi.analyze_resolved_edits_async`, константы `INHERITANCE_MODE_*`, необязательные `inheritance_mode`/`blocking_value`, provenance `sections`, ADR-71), SDK `0.32.0` |
+| Impact наследования | `core.semantic.impact` через `core.api.impact` (refresh provenance, analyze, plan strategies, без изменения `Resolver4`); единый платформенный конвейер полевых правок и raw-классификации в `ui/controllers/resolved.py`; настройка проекта `platform.inheritance_edit_policy` (built-in, owner `platform`: `preserve_children` по умолчанию, `propagate_children`, `ask`; явный режим > проект > `preserve_children`); в окне проекта настройки с owner `platform` показываются в основной форме под DXML-патчами, настройки модулей — под разделителем «Настройки модулей» с отдельным заголовком каждого модуля (отображаемое имя из манифеста); generic-диалог `ResolvedInheritanceDialog` (owner `platform`, `docs/architecture/windows.json`); provenance живого документа в `ResolvedDraftInfo.sections`/`sections` у `open_resolved_tab`/`update_resolved_draft` и в resolved-черновике версии 5 (`ProjectResolvedDraft.sections`, без миграции); LTX-семантические правки требуют provenance, без него — явная ошибка без обходного direct apply (ADR-71); при недоступном файле-владельце LTX-полевая правка возвращает явную ошибку без fallback в `ProjectResolvedDraft` (ADR-72); ввод текста в resolved-вкладке идёт через платформенный вход правки текста: полевое изменение классифицируется и проходит impact с проектным режимом (при `ask` — `ResolvedInheritanceDialog`), не-полевое остаётся raw и сохраняет provenance |
+| Владельцы resolved-правок | Impact-план resolved-документа — производная проекция: `plan.edits` раскладываются `app.resolved_owners.prepare_owner_draft_updates` по физическим файлам-владельцам (локальный ключ — по `line_sources`/provenance, унаследованный или новый — по объявлению секции, при необходимости через semantic provenance); изменения атомарно применяются к `ProjectDraft` файлов-владельцев через `ProjectService.apply_owner_draft_updates`, `ProjectResolvedDraft` для того же поля не создаётся; при невозможности маршрута LTX-полевая правка возвращает явную ошибку без fallback в `ProjectResolvedDraft` (`prepare_owner_draft_updates -> None` — не разрешение на прежний resolved-путь); `ProjectResolvedDraft`/`resolved_edits` остаются для XML resolved-документов, raw/не-полевых правок resolved-текста и корневого снимка без живого документа; существующие field-only resolved-черновики затронутых файлов переносятся в черновики-владельцы и удаляются в той же транзакции; живой resolved-документ обновляется как проекция (`owner_projected`), связанные открытые вкладки пересобираются, а после сохранения файла-владельца вкладки инвалидируются и пересобираются штатным механизмом зависимой пересборки; прямые `FieldEditIntent`/`RenameFieldIntent`/`DeleteFieldIntent`/`InsertFieldIntent` и `ResolvedDocumentSession.apply_field_edit`/`delete_field`/`rename_field`/`insert_field` ограничены XML (`ValueError` для LTX), устаревшие `PreparedFieldEdit`/`prepare_field_edit*`/`prepare_field_edits_batch` и старый line-edit путь карточки `item_browser` удалены (ADR-72) |
+| Общие сервисы модулей | Действуют (ADR-68, ADR-70): `CacheApi`/`AssetsApi`/`LocalizationApi`/`TextureApi` в `sdk.features.*` с платформенными адаптерами в `ui/platform/sdk_bridge`, namespace-кэш над `CacheService` с платформенным отпечатком по `CacheDeps` (модуль не считает метки/подписи/SHA1), VFS-ассеты (`forest_files` по `forest.files`, `AssetsApi.file_exists` без прямых проб ФС в модуле) и эффективное чтение через `ctx.documents`, общий сервис локализации `DataServices`/`LocalizationService`, data-only DTO `LocalizationEntry`/`LocalizationTable`/`LocalizationSet` и операции поиска `ctx.localization.lookup`/index (алгоритмы — только в `core.localization`/`core.catalogs.localization`), текстуры DDS без Qt (`TextureApi.decode_region_worker()` — top-level callable без live-сервисов для процессного worker'а); канонический контракт — SDK-типы `TextureRegion`/`TextureInfo`/`TextureError`, декодер и worker — `core.api.graphics`/`core.graphics.dds`, `sdk_bridge.textures` только data-only переводит DTO/ошибки; `TextureRegion` живёт в `sdk.features.textures`; `TaskApi.process_map`/`process_workers`/`can_spawn_processes`, `TaskCancelled` |
+| Домен item_browser | Предметный домен и UI принадлежат модулю `item_browser`: `modules/item_browser/domain/` использует только SDK/`ctx`; capability `items.catalog` и `item.section.dragdrop` реализует модуль; платформа предоставляет общие механизмы без предметных крючков (ADR-69) |
 | Запись патчей | **экспериментальная**: `PATCH_WRITE_EXPERIMENTAL=True` (ADR-37); откат — `False`; паритет 19023/19024 не подтверждён |
-| Данные проекта | схема `3`; поддерживается только текущая схема без миграций; карта изменённых строк черновиков; черновики текста/resolved — база + дельта строк `line-delta-v1` (ADR-62); старые форматы не читаются (ADR-65) |
-| Кэш | `generated/cache-v2/*`; старый кэш не читается и удаляется при старте |
+| Данные проекта | схема `3`; поддерживается только текущая схема без миграций; карта изменённых строк черновиков; черновики текста/resolved — база + дельта строк `line-delta-v1` (ADR-62); resolved-черновик версии 5 с обязательными `sections` (provenance); старые форматы не читаются (ADR-65) |
+| Кэш | `generated/cache-v2/*`; кэши старого формата не читаются (только пересборка) |
 | Снимок VFS | `WorkspaceSession.snapshot_id`; смена overlay — новая ревизия |
 | Патч и снимок | план предпросмотра и `expected_snapshot_id` записи привязаны к `forest.cache_id` (ADR-22); правки проекта отсекает токен предпросмотра на основе `overlay.revision_token` (`ace-overlay-v2`, ADR-58/61/63; в UI не читается) |
 
@@ -120,6 +126,37 @@ baseline — в `docs/baseline/`. Архив не является источн�
   вкладку единым `refresh_resolved_view`: сохраняются `change_ranges`,
   `sources_visible`, dirty-состояние и позиция просмотра; перезагрузка
   обрабатывает каждую вкладку один раз.
+- Сохранение файла, входящего в include/DLTX-поддерево открытого
+  resolved-документа, а также файлового черновика raw LTX/XML того же
+  `root_path` инвалидирует зависимую resolved-вкладку: на время
+  фоновой пересборки вкладка получает `[read-only]` и «часики», после
+  завершения документ подменяется с сохранением позиции просмотра, а на
+  строки, изменённые относительно исходного текста, ставится карта
+  изменений. Вкладки с несохранёнными правками или собственным
+  resolved-черновиком автоматически не перезаписываются. Та же карта
+  строится при открытии или восстановлении resolved-вкладки без
+  собственного resolved-черновика: исходный resolved-текст собирается без
+  overlay проекта и сравнивается с текущим, поэтому правки
+  файлов-владельцев подсвечиваются и в ранее не открытой вкладке.
+- Режим правки вкладок после создания/загрузки проекта: resolved-вкладки
+  (включая файлы, подключённые через include, а не только корни дерева)
+  пересобираются из проекта и становятся редактируемыми; сырой LTX
+  (`[Raw]`) при активном проекте редактируется в черновике проекта (без
+  проекта остаётся только для чтения через общий `can_edit_documents()`),
+  DLTX-патч `mod_*.ltx` и raw XML также редактируются в черновике проекта.
+  Правка raw LTX идёт буквально в файловый `ProjectDraft` без
+  impact-анализа resolved-полей; owner-routing resolved-правки синхронизирует
+  уже открытые raw-вкладки файлов-владельцев (`_sync_open_file_views`), не
+  перетирая активный ввод. Перезагрузка вкладок проекта сохраняет
+  readonly/уведомление сырой вкладки (`EditorTabs.reload_path` →
+  `CodeEditor.show_text`), а у resolved-вкладки в режиме только для чтения
+  показывается явное уведомление с причиной.
+- Заголовок недоступного для правки документа получает тег
+  `[read-only]` перед `[Res]`/`[Raw]` (и перед именем другого файлового
+  документа); при разрешении правки тег снимается. Заголовок вкладки
+  выводится из чистого базового имени, dirty-метка `* ` и `[read-only]`
+  добавляются представлением вкладки (`EditorTabs`), а `session_tabs`
+  сохраняет чистое имя без служебных префиксов.
 - Текстовые и resolved-черновики хранятся как база + дельта строк
   (`line-delta-v1`, ADR-62): `DraftStore` пишет базу один раз и
   перезаписывает только дельту; `section_index` даёт список секций,
@@ -247,8 +284,8 @@ baseline — в `docs/baseline/`. Архив не является источн�
   (`parse_ltx_document`, `parse_section_header`, `parse_key_line`,
   `parse_value`, `split_csv`, `strip_comments`, `declared_sections`,
   `section_at_line`, `section_bounds`, `section_block`, `field_line`;
-  ADR-56, SDK `0.24.0`). Модули и `app/features/items/catalog.py`
-  используют проекцию и не содержат частных парсеров; удалены
+  ADR-56, SDK `0.24.0`). Модули и домен `item_browser` используют
+  проекцию и не содержат частных парсеров; удалены
   `ItemViewerFeature._section_block`, регулярный
   `ItemCatalogService._section_block` и `_parse_document`/`_SECTION_RE`/
   `_KEY_RE` в `ogg_editor/sections.py`, а `core/tree/graph.py` переведён
@@ -278,7 +315,7 @@ baseline — в `docs/baseline/`. Архив не является источн�
   `platform.assemble_open`.
 - Команды и действия сведены к одному обработчику (ADR-57): удалены
   мёртвые `common.*`, дубль `base.assemble_open`, неиспользуемые
-  `base.open_*` и дубль `item_browser.open_item_card`; меню,
+  `base.open_*` и дубль команды открытия карточки предмета; меню,
   контекстные/файловые действия и команды ссылаются на один метод.
   «Открыть исходный файл» и «Открыть в Notepad++» для всех файлов
   принадлежат платформе; `base` оставляет только LTX/XML-действия и
@@ -330,7 +367,7 @@ baseline — в `docs/baseline/`. Архив не является источн�
   `ctx.documents` в секции варианта, ключи фиксированной модели остаются
   только для чтения.
 - Группировка и модель полей — доменные правила
-  `app/features/items/scope_variants.py`; DTO и capability `items.catalog`
+  `modules/item_browser/domain/scope_variants.py`; DTO и capability `items.catalog`
   расширены аддитивно (`ItemWeaponScopeGroup`, `ItemWeaponScopeVariant`,
   `ItemCatalog.scope_groups`, `ItemCatalog.scope_field_keys`,
   `build_weapon_scope_variant`), SDK `0.18.0`; канонический вход
@@ -446,8 +483,12 @@ baseline — в `docs/baseline/`. Архив не является источн�
 - Пакетный движок — `core.patching.ltx.document.plan_ltx_field_batch`
   (один разбор документа, канонический движок полей), для больших
   документов планирование идёт через `ProcessExecutor` без передачи
-  карты `line_sources`; фиксация — единый `BatchFieldEditIntent` в
-  `ResolvedDocumentSession` (ADR-66, SDK `0.27.0`).
+  карты `line_sources`; фиксация LTX-полей — owner-routing в черновики
+  файлов-владельцев, а `BatchFieldEditIntent(..., persist=False,
+  owner_projected=True)` — проекция живого документа (ADR-72);
+  `ProjectResolvedDraft` и `BatchFieldEditIntent` с записью остаются для
+  XML resolved-документов, raw/не-полевых правок и корневого снимка без
+  живого документа (ADR-66, ADR-72, SDK `0.27.0`).
 
 ### Атомарная запись JSON
 
@@ -461,12 +502,27 @@ baseline — в `docs/baseline/`. Архив не является источн�
 
 - XML-экранирование/разэкранирование и разбор атрибутов тегов —
   `core.xml.text`; строковые таблицы пишутся только через
-  `core.localization.append_localization_strings` и
-  `localization_string_ids`.
+  `core.localization.append_localization_strings`,
+  `edit_localization_text` и `localization_string_ids`. Поиск/перевод
+  строк и префиксы индекса принадлежат `core.localization`
+  (`translate_string`/`lookup_string_entry`/`lookup_table`) и
+  `core.catalogs.localization` (`index_text`/`index_entry`/`index_prefix`);
+  SDK DTO локализации — только данные, а модуль получает операции через
+  `ctx.localization.lookup`/`index_text`/`index_entry`/`index_prefix`
+  (ADR-70).
 - Безопасное имя файла/тега — `core.tools.text.safe_filename_component`;
   каталог portable-приложения и кандидаты `configs` —
   `app.paths.application_root`/`config_dir_candidates`; каталог снимка —
   `core.tools.fs.forest_config_dir`.
+- Относительный путь файла VFS — единая политика
+  `core.tools.fs.forest_rel_path`: `forest.rel_paths` → путь относительно
+  `forest.scan_dir` через `core.tools.fs.rel_path` → имя файла.
+  `TreeServices.rel_path`/`relative_path`/`forest_files`,
+  `core.tree.query` и `core.patching.targets.xml_relative_path` используют
+  её; `TreeServices` и адаптер `ctx.assets` только делегируют
+  каноническим владельцам `core.tools.fs`/`core.tools.text`/
+  `core.tools.vfs` (без промежуточного слоя `core.api.vfs`), а
+  `core.api.vfs` остаётся портом-реэкспортом для `app`.
 - Тема и подсказки используют общие `theme_service()`/палитру и
   helper-ы `ui.platform.hints.helpers`/`triggers.token_end`.
 - Метаданные активного проекта меняются только через
@@ -486,17 +542,29 @@ baseline — в `docs/baseline/`. Архив не является источн�
   присваивает его `selection.format`: запись `selection.format.set...` в
   PyQt5 образует цикл `ExtraSelection ↔ QTextCharFormat`, сборка которого
   GC в фоновом потоке аварийно завершает процесс.
+- Автоматический циклический GC отключён в `bootstrap`; поколения
+  собирает `ui.platform.gc_scheduler.MainThreadGcScheduler` таймером в
+  потоке `QApplication` (частая сборка поколения 0 и периодическая полная).
+  Это исключает финализацию PyQt-циклов в рабочих потоках `TaskService`
+  во время фоновых задач вроде подсказок или предсборки.
 
 ### Лут из трупов (death_loot)
 
-- Модуль `death_loot` («Инструменты → Лут из трупов») показывает и правит
+- Модуль `death_loot` («Инструменты → Настроить лут из трупов») показывает и правит
   таблицу дропа из `items/settings/death_generic.ltx` с учётом include,
   DLTX, overlay и наследования секций.
 - Секции, упорядоченные родители и происхождение значений приходят из
-  `ctx.services.assemble_resolved(..., include_sections=True)` (ADR-67,
-  SDK `0.28.0`): `ResolvedLtxResult.sections` содержит `parents` и для
-  каждого значения `source_section`/`parent`/`chain`. Каскад нескольких
-  родителей считается той же семантической моделью `Resolver4`.
+  `ctx.services.assemble_resolved(..., include_sections=True)` (ADR-67):
+  `ResolvedLtxResult.sections` содержит `parents` и для каждого значения
+  `source_section`/`parent`/`chain`; каскад нескольких родителей считается
+  той же семантической моделью `Resolver4`. В SDK `0.32.0` эта модель
+  передаётся в живой resolved-документ как provenance (`sections` у
+  `open_resolved_tab`/`update_resolved_draft`, `ResolvedDraftInfo.sections`),
+  сохраняется в resolved-черновике версии 5 (`sections`) и используется
+  платформенным impact-анализом (ADR-71); без provenance LTX-семантическая
+  правка возвращает явную ошибку. LTX-поля хранятся в черновиках
+  файлов-владельцев; при недоступном владельце — явная ошибка без fallback
+  в `ProjectResolvedDraft` (ADR-72).
 - Окно: слева группы «Базовые секции» / «Лут-секции» (фракция по
   алфавиту, ранги в игровом порядке, приватные снизу) / «Служебные
   секции» с подчёркнутыми полужирными заголовками, поиск и мультифильтр
@@ -520,30 +588,45 @@ baseline — в `docs/baseline/`. Архив не является источн�
   Предметы, чьей секции нет в `system.ltx` (с учётом суффикса `__N`:
   `drug_coagulant__1` → `drug_coagulant`), показываются ID в мягком
   акцентном цвете кнопок темы (`accent`).
-- Правка в дочерней секции создаёт локальный override; правка секции с
-  наследниками открывает `ParentEditDialog` («Редактирование родителя»):
-  справа в строке сразу показан конечный результат (по умолчанию новое
-  значение применяется ко всем наследникам), синяя кнопка «НЕ применять
-  к наследникам» возвращает старые значения и создаёт переопределения
-  (ручные правки сохраняются), «Применить» красная, а после включения
-  «НЕ применять…» становится синей; есть «Отмена». Список наследников
-  прокручивается, шапка и кнопки остаются на месте. Всё применяется одним
-  пакетом `apply_resolved_edits_async`.
-- Удаление (ПКМ) ставит локальный шанс `0.0`; добавление — drag-and-drop
-  из `item_browser` или выбор из каталога, затем окно `AddItemDialog` с
-  параметрами (шанс, количество, использования), поиском по имени секции,
-  предпросмотром секций, где предмет появится в итоге, и кнопками
-  «Добавить»/«Отмена». Клик по наследнику исключает его из добавления,
-  кнопка «Не добавлять в другие секции» исключает всех, кроме секции
-  назначения (после нажатия меняет надпись на «Добавить во все секции»).
-  Шанс по умолчанию `1.0`; при отсутствии добавляются
-  `[item_count] = 1, 1` и `[clean_body] = 0.0`. В режиме «Значки»
-  карточки каждой строки выравниваются по самой большой карточке этой
-  строки; высота строк может различаться. Нижний блок карточки прижат к
-  низу: бейджи в строке на одной линии и идут сразу под последним полем
-  (зазор не больше 20 px), без пустоты под ними; свободная высота
-  остаётся между иконкой и названием.
-- Зависимость модуля — capability `items.catalog` (`>= 1.2.0`).
+- Правки шанса и других семантических полей идут через канонический
+  платформенный impact-конвейер (`ctx.documents.apply_resolved_edits_async`
+  и полевые входы): наследников, стратегию, подтверждение и атомарное
+  применение определяет платформа (ADR-71). Режим шага: явный режим >
+  настройка проекта `platform.inheritance_edit_policy` > встроенный
+  `preserve_children`. `_edit_chance` передаёт явный `ask`; при
+  необходимости платформа открывает generic-диалог
+  `ResolvedInheritanceDialog` (владелец — платформа): наследники,
+  «Было/Станет», ручная правка значений, «НЕ применять к наследникам» и
+  «Отмена», которая отменяет весь пакет без частичных правок.
+  `_edit_uses` передаёт `preserve_children` и `blocking_value="0.0"` для
+  нового ключа (старый ключ — `delete` для локального без родителя, иначе
+  `set 0.0`); `_add_item` — явный `propagate_children` с
+  `blocking_value="0.0"`, а исключённые секции добавляются как
+  `preserve_children` с `0.0`; `_delete_item` использует проектный режим.
+  Собственного обхода наследников, симуляции каскада и доменного диалога
+  родителя в модуле нет.
+- Удаление (ПКМ) ставит локальный шанс `0.0` (через канонический вход с
+  проектным режимом); добавление — drag-and-drop из `item_browser` или
+  выбор из каталога, затем окно `AddItemDialog` с параметрами (шанс,
+  количество, использования), поиском по имени секции, предпросмотром
+  секций, где предмет появится в итоге, и кнопками «Добавить»/«Отмена».
+  Предпросмотр и список секций-кандидатов строятся по отчёту платформы
+  `ctx.documents.analyze_resolved_edits_async` (read-only, без локальной
+  симуляции каскада; устаревшие колбэки/закрытый диалог защищены токеном).
+  Клик по наследнику исключает его из добавления, кнопка «Не добавлять в
+  другие секции» исключает всех, кроме секции назначения (после нажатия
+  меняет надпись на «Добавить во все секции»). Шанс по умолчанию `1.0`;
+  при отсутствии добавляются `[item_count] = 1, 1` и
+  `[clean_body] = 0.0`. В режиме «Значки» карточки каждой строки
+  выравниваются по самой большой карточке этой строки; высота строк может
+  различаться. Нижний блок карточки прижат к низу: бейджи в строке на
+  одной линии и идут сразу под последним полем (зазор не больше 20 px),
+  без пустоты под ними; свободная высота остаётся между иконкой и
+  названием.
+- Окна модуля: `DeathLootWindow`, `ItemPickerDialog`, `AddItemDialog`;
+  `ResolvedInheritanceDialog` — платформенный диалог (owner `platform`),
+  не окно модуля. Зависимость модуля — capability `items.catalog`
+  (`>= 1.2.0`), `sdk.min = 0.32.0`.
 
 ### Открытые пункты
 
@@ -555,12 +638,16 @@ baseline — в `docs/baseline/`. Архив не является источн�
 - UI-поток: `tests/test_ui_thread_contract.py` печатает тяжёлые вызовы
   вне `ctx.tasks` и замеры больших списков; ориентиры 50/16 мс —
   стремление, отчёт — `generated/ui-thread-budget.txt`.
-- UI-поток: атомарная запись нескольких черновиков закрыта ADR-43 и
-  сведена к единому `save_text_draft` ADR-55, правка строки — ADR-44
-  (`apply_resolved_line_edit_async`). Открытие сырого LTX, загрузка
+- UI-поток: атомарная запись нескольких черновиков сведена к единому
+  `save_text_draft` (ADR-55), сырая правка строки — ADR-44
+  (`apply_resolved_line_edit_async`); LTX-полевые правки идут
+  impact/owner-routing (ADR-71/ADR-72). Открытие сырого LTX, загрузка
   вкладки OGG, чтение текста по умолчанию и добавление/правка OGG
   вынесены в `ctx.tasks`; статический отчёт
   `tests/test_ui_thread_contract.py` для модуля предметов пуст.
+- Дерево файлов (главное окно и предпросмотр патча) по умолчанию
+  сортируется по имени по возрастанию (колонка «Имя»); сортировка
+  «Файлов в дереве» по убыванию остаётся явным пунктом меню «Вид».
 - UI-поток: журнал диагностики вставляет многострочные stack trace
   одним `insertText`, батчит подсветку и не перестраивает extra
   selections на каждое сообщение; дерево файлов кэширует иконки,
@@ -569,13 +656,21 @@ baseline — в `docs/baseline/`. Архив не является источн�
 - UI-поток: watchdog при паузе heartbeat пишет стеки всех Python-потоков
   (главного/UI и фоновых), чтобы было видно, какой поток или задача занял
   UI-поток/GIL; поток самого watchdog исключён из отчёта.
-- Переименование и правка поля в карточке предмета при известном
-  `ItemEntry.line_number` идут точечной правкой строки и не разбирают
-  `system.ltx` полностью. Если адрес поля неизвестен, полный разбор
-  выполняется в `ProcessExecutor`, а не в `TaskService`/UI.
-- Первое изменение текста предмета создаёт project-XML, после чего
-  `inv_name`/`inv_name_short` (или `description`) правятся по номерам
-  строк из карточки, а не через полный `edit_ltx_field`.
+- Переименование и правка поля в карточке предмета (включая добавление и
+  удаление строки из контекстного меню) идут семантическими входами
+  `ctx.documents` (`apply_resolved_field_edit_async`/
+  `rename_resolved_field_async`/`apply_resolved_edits_async`); impact-анализ
+  наследования и режим проекта выполняет платформа, локального каскада и
+  второго writer'а нет (ADR-71); provenance документа обязателен для
+  LTX-семантических правок и сохраняется в resolved-черновике версии 5.
+  Сырые `apply_resolved_line_edit_async` остаются только для подлинно сырых
+  строковых операций; полевое изменение в строке платформа сама направляет
+  в impact-конвейер с режимом проекта по умолчанию, а без provenance или
+  при недоступном файле-владельце возвращает явную ошибку без fallback в
+  `ProjectResolvedDraft` (ADR-72).
+- Первое изменение текста предмета создаёт project-XML; поля
+  `inv_name`/`inv_name_short`/`description` переводятся на проектные
+  ключи семантическими правками полей через `ctx.documents`.
 - Процессные правки resolved-документа передают только текст, секцию и
   новое значение: карта `line_sources` (миллион ссылок для `system.ltx`)
   и разобранный `LtxDocument` через IPC не пересылаются. Родитель
@@ -591,10 +686,10 @@ baseline — в `docs/baseline/`. Архив не является источн�
   одновременная предсборка и прикладная CPU-задача не превышают
   выбранный лимит. В замороженной сборке вызывается
   `multiprocessing.freeze_support()`, поэтому spawn остаётся доступен.
-- Медленная ветка `prepare_field_edit` (полный разбор без готового
-  `parsed`), подготовка строки resolved-документа и семантический анализ
-  resolved-черновиков в предпросмотре патча также идут через
-  `ProcessExecutor`.
+- Подготовка impact-плана и строки resolved-документа
+  (`prepare_impact_batch_target_job`/`prepare_line_edit_target_job`), а также
+  семантический анализ resolved-черновиков в предпросмотре патча идут
+  через `ProcessExecutor`.
 - Планирование/генерация patch preview и полный Resolver4 round-trip
   также могут выполняться через `ProcessExecutor`: процессные worker'ы
   `core.api.patch_jobs` создают `PatchServices`/адаптер внутри процесса,
@@ -607,7 +702,8 @@ baseline — в `docs/baseline/`. Архив не является источн�
 - Для модулей добавлен `ctx.tasks.run_process(fn, *args, ...)`
   (ADR-47, SDK `0.17.0`): top-level picklable CPU-функция выполняется в
   общем процессе, а operation/owner/отмена остаются у `TaskService`.
-- Полнотекстовый поиск по VFS (`Ctrl+Shift+F`) имеет один канонический
+- Полнотекстовый поиск по VFS («Инструменты → Поиск по файловой
+  системе», `Ctrl+Shift+F`) имеет один канонический
   движок и агрегацию `core.tools.text_search.search_text_files`
   (`search_text_file_job` — проверка файла); `app.search.VfsSearchService`
   только исполняет пачку файлов через `ProcessExecutor`. Прогресс, отмена и

@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from tests.support import SRC  # noqa: F401
+from tests.item_domain_support import make_viewer_feature
 
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QImage
@@ -458,7 +459,7 @@ class _Session:
 class FeatureWeaponAmmoTest(unittest.TestCase):
     def setUp(self):
         self.ctx = _Ctx()
-        self.feature = ItemViewerFeature(self.ctx, _Session())
+        self.feature = make_viewer_feature(self.ctx, _Session())
         self.feature._tab_id = "base.resolved:system.ltx"
         self.feature._install_catalog_index(_catalog())
         self.feature._images = {}

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Порт резолва LTX/XML и семантической модели."""
 
-from core.resolver.ltx import Assembler, LtxResolverAdapter
+from core.resolver.ltx import LtxResolverAdapter
 from core.semantic.models import (
     SEMANTIC_MODEL_VERSION,
     Diagnostic,
@@ -24,7 +24,6 @@ from core.xml.service import XmlResolveService
 
 __all__ = [
     "SEMANTIC_MODEL_VERSION",
-    "Assembler",
     "Diagnostic",
     "Diagnostics",
     "EngineVersions",

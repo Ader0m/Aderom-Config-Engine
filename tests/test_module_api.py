@@ -6,13 +6,16 @@ import unittest
 from tests.support import SRC  # noqa: F401
 
 from ui.platform.sdk_bridge import (
+    AssetsApiAdapter,
+    CacheApiAdapter,
     CommandApiAdapter,
     CoreApiAdapter,
     DocumentApiAdapter,
     EventApiAdapter,
-    ItemCatalogApiAdapter,
+    LocalizationApiAdapter,
     PatchApiAdapter,
     TaskApiAdapter,
+    TextureApiAdapter,
     UiApiAdapter,
     build_module_context,
 )
@@ -138,7 +141,10 @@ class ModuleApiTest(unittest.TestCase):
             "documents",
             "patches",
             "projects",
-            "items",
+            "cache",
+            "assets",
+            "localization",
+            "textures",
             "capabilities",
             "events",
             "commands",
@@ -149,6 +155,7 @@ class ModuleApiTest(unittest.TestCase):
         ):
             self.assertTrue(hasattr(context, name), name)
         self.assertEqual(context.module_id, "test")
+        self.assertFalse(hasattr(context, "items"))
         self.assertIs(context.kernel.capabilities, context.capabilities)
 
     def test_build_module_context_exposes_real_adapters(self):
@@ -161,13 +168,16 @@ class ModuleApiTest(unittest.TestCase):
             tasks=_Tasks(),
             services=_Services(),
             paths=None,
-            items=object(),
         )
 
         self.assertIsInstance(context.ui, UiApiAdapter)
         self.assertIsInstance(context.documents, DocumentApiAdapter)
         self.assertIsInstance(context.patches, PatchApiAdapter)
-        self.assertIsInstance(context.items, ItemCatalogApiAdapter)
+        self.assertFalse(hasattr(context, "items"))
+        self.assertIsInstance(context.cache, CacheApiAdapter)
+        self.assertIsInstance(context.assets, AssetsApiAdapter)
+        self.assertIsInstance(context.localization, LocalizationApiAdapter)
+        self.assertIsInstance(context.textures, TextureApiAdapter)
         self.assertIsInstance(context.events, EventApiAdapter)
         self.assertIsInstance(context.commands, CommandApiAdapter)
         self.assertIsInstance(context.tasks, TaskApiAdapter)

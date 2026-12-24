@@ -185,6 +185,7 @@ class _RefreshServices(_Services):
         _config_dir,
         log=None,
         overlay=None,
+        include_sections=False,
     ):
         return "[sec]\nx = 9\n", (None, None, None)
 
@@ -256,6 +257,62 @@ class OrphanResolvedRefreshTest(unittest.TestCase):
             self.assertFalse(window.editor.is_tab_busy(tab_id))
             self.assertFalse(view.editor.isReadOnly())
             self.assertIn("x = 9", view.text())
+
+    def test_included_orphan_tab_is_rebuilt_from_project(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "configs" / "game.ltx"
+            child = Path(d) / "configs" / "game_maps_single.ltx"
+            forest = _Forest([root])
+            forest.include_parents = {child: [root]}
+            forest.node_parent = {child: root}
+            api, window = self._api(d, forest, tasks=_SyncTasks())
+            tab_id = "base.resolved:game_maps_single.ltx"
+            view = _view()
+            view.set_content("[old]\n", [None], child)
+            self.addCleanup(view._lexer_scheduler.stop)
+            window.editor.open_tab(
+                tab_id,
+                "[Res]game_maps_single.ltx",
+                view,
+            )
+
+            api._reload_open_documents()
+
+            self.assertIsNotNone(api.resolved_document(tab_id))
+            self.assertFalse(window.editor.is_tab_busy(tab_id))
+            self.assertFalse(view.editor.isReadOnly())
+            self.assertTrue(view.notice_label.isHidden())
+            self.assertIn("x = 9", view.text())
+
+    def test_reopened_orphan_resolved_tab_becomes_editable(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "configs" / "system.ltx"
+            api, window = self._api(
+                d,
+                _Forest([root]),
+                tasks=_SyncTasks(),
+            )
+            tab_id = "base.resolved:system.ltx"
+            view = _view()
+            view.set_editing_supported(False)
+            view.set_editable(False)
+            view.set_content("[old]\n", [None], root)
+            self.addCleanup(view._lexer_scheduler.stop)
+            window.editor.open_tab(tab_id, "[Res]system.ltx", view)
+
+            self.assertTrue(
+                api.open_resolved_tab(
+                    tab_id,
+                    "[Res]system.ltx",
+                    "[old]\n",
+                    [None],
+                    root,
+                    document_format="ltx",
+                )
+            )
+
+            self.assertFalse(view.editor.isReadOnly())
+            self.assertTrue(view.notice_label.isHidden())
 
     def test_tab_outside_project_clears_clock(self):
         with tempfile.TemporaryDirectory() as d:

@@ -567,21 +567,3 @@ def remove_virtual_file(forest, path) -> bool:
     _recount_subtrees(forest)
     _invalidate_derived_indexes(forest)
     return True
-
-
-# ------------------------------------------------------------ совместимость
-
-def build_forest(scan_dir, system_root, log=None) -> LtxForest:
-    """
-    Совместимая функция со старым core.build_forest.
-
-    Она сознательно не использует кэш по умолчанию,
-    чтобы сохранить старое поведение.
-    """
-    builder = TreeBuilder()
-    return builder.build(
-        scan_dir=scan_dir,
-        system_root=system_root,
-        log=log,
-        use_cache=False,
-    )

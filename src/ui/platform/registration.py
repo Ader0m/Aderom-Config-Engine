@@ -21,6 +21,8 @@ class RegistrationHub:
         self._menu = []      # (owner, (menu_title, label, callback, shortcut, action))
         self._tree = []      # (owner, (label, handler(path), predicate(path)|None))
         self._file = []      # (owner, (label, handler(path), predicate(path)|None))
+        self._editor_section_actions = []  # (owner, (label, handler, shortcut, predicate))
+        self._drop_mimes = []  # (owner, mime_type)
         self._lock = threading.RLock()
         self._listeners = []
 
@@ -106,3 +108,42 @@ class RegistrationHub:
     def file_actions(self):
         with self._lock:
             return [value for _owner, value in self._file]
+
+    # -------------------------------------------------- действия редактора
+    def register_editor_section_action(
+        self,
+        label,
+        handler,
+        shortcut=None,
+        predicate=None,
+        owner=None,
+    ):
+        return self._add(
+            self._editor_section_actions,
+            owner,
+            (label, handler, shortcut, predicate),
+        )
+
+    @property
+    def editor_section_actions(self):
+        with self._lock:
+            return [
+                value
+                for _owner, value in self._editor_section_actions
+            ]
+
+    # -------------------------------------------------- drop MIME
+    def register_drop_mime(self, mime_type, owner=None):
+        mime_type = str(mime_type or "")
+        if not mime_type:
+            raise ValueError("register_drop_mime: пустой MIME-тип")
+        return self._add(
+            self._drop_mimes,
+            owner,
+            mime_type,
+        )
+
+    @property
+    def drop_mime_types(self):
+        with self._lock:
+            return tuple(value for _owner, value in self._drop_mimes)

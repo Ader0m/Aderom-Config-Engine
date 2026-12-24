@@ -12,9 +12,10 @@ from unittest import mock
 from tests.support import SRC  # noqa: F401
 from tests.helpers import FakeForest, write_text
 
-from app.features.items.creation import plan_item_creation, project_tag
 from app.paths import application_root, config_dir_candidates
 from app.patching.commit import _patch_mod_name
+from core.services.tree import TreeServices
+from sdk.features.localization import LocalizationTable
 from core.api.localization import (
     append_localization_strings,
     localization_string_ids,
@@ -36,8 +37,7 @@ from core.xml.text import (
 from sdk.features.documents.engine_text import (
     parse_color_definitions as sdk_parse_color_definitions,
 )
-from ui.platform.hints.helpers import (
-    DESCRIPTION_DELETED_SECTION,
+from ui.platform.hints.helpers import (    DESCRIPTION_DELETED_SECTION,
     DESCRIPTION_LOCAL_SECTION,
     LTX_SURFACES,
     color_hex,
@@ -216,11 +216,28 @@ class StringTableHelperTest(unittest.TestCase):
         )
 
     def test_creation_uses_shared_string_table_helper(self):
-        source = _source("app/features/items/creation.py")
+        from modules.item_browser.domain import creation as item_creation
+        from modules.item_browser.domain.creation import (
+            plan_item_creation,
+            project_tag,
+        )
+        from tests.item_domain_support import (
+            FakeLocalizationService,
+            make_domain_ctx,
+        )
+        from ui.platform.sdk_bridge import AssetsApiAdapter
+
+        source = _source("modules/item_browser/domain/creation.py")
         self.assertIn("append_localization_strings", source)
         self.assertIn("localization_string_ids", source)
         self.assertNotIn("_xml_string_entries", source)
         self.assertNotIn("re.findall", source)
+        assets = AssetsApiAdapter(TreeServices(None, None))
+        localization = FakeLocalizationService()
+        self.assertIs(
+            project_tag,
+            item_creation.project_tag,
+        )
 
         plan = plan_item_creation(
             "",
@@ -230,6 +247,8 @@ class StringTableHelperTest(unittest.TestCase):
             None,
             (),
             "Мой проект",
+            localization=localization,
+            assets=assets,
         )
         self.assertIn('id="st_ace_мой_проект_name"', plan.xml_text)
         self.assertIn('id="st_ace_мой_проект_descr"', plan.xml_text)
@@ -249,8 +268,11 @@ class StringTableHelperTest(unittest.TestCase):
             None,
             (),
             "Мой проект",
+            localization=localization,
+            assets=assets,
         )
         self.assertEqual(second.name_key, "st_ace_мой_проект_2_name")
+        self.assertEqual(plan_item_creation, item_creation.plan_item_creation)
 
     def test_localization_config_dir_uses_shared_policy(self):
         source = _source("core/localization.py")
@@ -271,6 +293,10 @@ class StringTableHelperTest(unittest.TestCase):
 
 class SafeFilenamePolicyTest(unittest.TestCase):
     def test_single_policy_for_slugs_and_display_names(self):
+        from modules.item_browser.domain.creation import project_tag
+        from ui.platform.sdk_bridge import AssetsApiAdapter
+
+        assets = AssetsApiAdapter(TreeServices(None, None))
         self.assertEqual(
             safe_filename_component("Мой проект!"),
             "мой_проект",
@@ -283,7 +309,10 @@ class SafeFilenamePolicyTest(unittest.TestCase):
             safe_filename_component(" ... ", "project"),
             "project",
         )
-        self.assertEqual(project_tag("Мой проект!"), "мой_проект")
+        self.assertEqual(
+            project_tag("Мой проект!", assets),
+            "мой_проект",
+        )
         self.assertEqual(
             _patch_mod_name('My: "Fav" / Mod?'),
             "ACE Patch - My_ _Fav_ _ Mod_",
@@ -301,7 +330,7 @@ class SafeFilenamePolicyTest(unittest.TestCase):
         self.assertNotIn("def sanitize_name", _source("core/patching/targets.py"))
         self.assertNotIn("_SAFE_NAME_RE", _source("core/patching/targets.py"))
         for relative in (
-            "app/features/items/creation.py",
+            "modules/item_browser/domain/creation.py",
             "app/projects/service.py",
             "app/patching/commit.py",
         ):

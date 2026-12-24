@@ -247,7 +247,7 @@ class ProjectControllerMixin(TaskRunnerMixin):
             return
         self._invalidate_paths(paths)
 
-    def _invalidate_saved_paths(self, paths):
+    def _invalidate_saved_paths(self, paths, *, refresh_same_root=()):
         """Сбросить кеш резолва для файлов, записанных в проект.
 
         Вызывается только из путей сохранения (Ctrl+S, автосохранение,
@@ -260,23 +260,62 @@ class ProjectControllerMixin(TaskRunnerMixin):
         ]
         if not paths:
             return
+        invalidated = False
         try:
             self._invalidate_paths(
                 paths,
                 mark_preview_stale=False,
             )
+            invalidated = True
         except Exception as exc:
             self.log(
                 "Проект: не удалось сбросить кэш после сохранения: %s"
                 % exc
             )
+        if invalidated:
+            try:
+                self._mark_owner_projected_saved()
+            except Exception as exc:
+                logger.exception(
+                    "Не удалось отметить сохранённые owner-проекции resolved"
+                )
+                self.log(
+                    "Проект: не удалось обновить состояние resolved-вкладок: %s"
+                    % exc
+                )
+            try:
+                self._refresh_dependent_resolved_documents(
+                    paths,
+                    refresh_same_root=refresh_same_root,
+                )
+            except Exception as exc:
+                logger.exception(
+                    "Не удалось обновить зависимые resolved-вкладки"
+                )
+                self.log(
+                    "Проект: не удалось обновить зависимые "
+                    "resolved-вкладки: %s" % exc
+                )
 
     def _invalidate_saved(self, saved):
         """Сбросить кеш по событиям :class:`SavedDraft`."""
-        self._invalidate_saved_paths(
+        events = list(saved or ())
+        saved_paths = [
             getattr(event, "path", None)
-            for event in (saved or ())
+            for event in events
             if getattr(event, "kind", "") in ("file", "resolved", "asset")
+        ]
+        # Сохранение файлового черновика (raw LTX/XML) должно обновить и
+        # resolved-проекцию того же корня, а не пропустить её как «свою».
+        refresh_same_root = [
+            getattr(event, "path", None)
+            for event in events
+            if getattr(event, "kind", "") == "file"
+            and getattr(event, "path", None) is not None
+        ]
+        self._invalidate_saved_paths(
+            saved_paths,
+            refresh_same_root=refresh_same_root,
         )
 
     def _start_project_prebuild(self):
@@ -299,7 +338,7 @@ class ProjectControllerMixin(TaskRunnerMixin):
 
     def _restore_project_virtual_files(self, *, invalidate=True):
         """Восстановить новые файлы проекта в текущем дереве VFS."""
-        forest = self._forest
+        forest = self.workspace.forest
         if forest is None:
             return 0, 0
 
@@ -1269,6 +1308,19 @@ class ProjectControllerMixin(TaskRunnerMixin):
         """Описания настроек, которые показываются в окне проекта."""
         return self.project_setting_registry.settings()
 
+    def _project_setting_owner_data(self, definitions):
+        """Владельцы и заголовки модулей для группировки настроек."""
+        owners = {
+            setting.key: self.project_setting_registry.owner(setting.key)
+            for setting in definitions
+        }
+        titles = {
+            owner: self.module_title(owner)
+            for owner in sorted(set(owners.values()))
+            if owner
+        }
+        return owners, titles
+
     def project_setting(self, key, default=None):
         """Текущее значение настройки активного проекта."""
         setting = self.project_setting_registry.get(key)
@@ -1694,6 +1746,26 @@ class ProjectControllerMixin(TaskRunnerMixin):
         # значит, пересборка корня — выполняется только при сохранении.
         self._mark_patch_preview_stale()
         self._update_project_status()
+        if Path(path).suffix.lower() in (".ltx", ".dltx"):
+            self._refresh_after_file_draft_change(Path(path))
+
+    def _refresh_after_file_draft_change(self, path):
+        """Обновить зависимые resolved-вкладки после правки raw-черновика."""
+        try:
+            return self._refresh_owner_affected_resolved_documents([path])
+        except AttributeError:
+            # Минимальные контроллеры без resolved-микшина (unit-тесты).
+            return 0
+        except Exception as exc:
+            logger.exception(
+                "Не удалось обновить resolved-вкладки после правки %s",
+                path,
+            )
+            self.log(
+                "Проект: не удалось обновить resolved-вкладки после "
+                "правки %s: %s" % (Path(path).name, exc)
+            )
+            return 0
 
     def save_resolved_document(self, tab_id, view=None):
         """Поставить resolved-черновик в общую очередь сохранения.
@@ -1712,6 +1784,14 @@ class ProjectControllerMixin(TaskRunnerMixin):
             return 0
 
         if document is not None:
+            if (
+                document.owner_projected
+                and self.project.get_resolved_draft(tab_id) is None
+            ):
+                # Правка уже лежит в черновике файла-владельца: не
+                # создаём конкурирующий resolved-черновик, сохраняем
+                # черновики общей очередью проекта.
+                return self.request_project_save("manual")
             if not self._persist_resolved_document(
                 document,
                 mark_preview_stale=False,
@@ -1866,6 +1946,40 @@ class ProjectControllerMixin(TaskRunnerMixin):
         if self.window is None:
             return None
         return getattr(self.window, "editor", None)
+
+    def _sync_open_file_views(self, paths):
+        """Синхронизировать открытые raw-вкладки с черновиками проекта.
+
+        Единый путь обновления текста raw-вкладок после программной
+        правки файлового черновика (owner-routing resolved-правки):
+        сохраняет readonly/notice/заголовок/насечки и не перетирает
+        активный (ещё не сброшенный) ввод в редакторе.
+        """
+        if not self.project.is_active or self.window is None:
+            return 0
+        editor = self._editor_widget()
+        if editor is None:
+            return 0
+        wanted = [Path(path) for path in (paths or ()) if path is not None]
+        if not wanted:
+            return 0
+        synced = 0
+        for path in wanted:
+            draft = self.project.get_draft(path)
+            if draft is None:
+                continue
+            synced += int(
+                editor.reload_path(
+                    path,
+                    str(draft.current_text or ""),
+                    baseline_text=str(draft.original_text or ""),
+                    change_ranges=draft.change_ranges,
+                    skip_pending=True,
+                    preserve_change_ranges=True,
+                )
+                or 0
+            )
+        return synced
 
     def _save_project_tabs_worker(self, project, tabs, log=None):
         """Записать вкладки проекта из фоновой задачи (не из UI-потока)."""
@@ -2418,10 +2532,15 @@ class ProjectControllerMixin(TaskRunnerMixin):
             setting.key: setting.default
             for setting in setting_definitions
         }
+        setting_owners, module_titles = self._project_setting_owner_data(
+            setting_definitions
+        )
         dialog = ProjectCreateDialog(
             self.window,
             settings=setting_definitions,
             setting_values=setting_values,
+            setting_owners=setting_owners,
+            module_titles=module_titles,
             base_dir=self.project.base_dir,
             suggest_dir=self.project.suggest_project_dir,
         )
@@ -2766,12 +2885,17 @@ class ProjectControllerMixin(TaskRunnerMixin):
             setting.key: self.project_setting(setting.key)
             for setting in setting_definitions
         }
+        setting_owners, module_titles = self._project_setting_owner_data(
+            setting_definitions
+        )
         dialog = ProjectSettingsDialog(
             self.project.active,
             self.window,
             on_delete=self._delete_project,
             settings=setting_definitions,
             setting_values=setting_values,
+            setting_owners=setting_owners,
+            module_titles=module_titles,
         )
         if not dialog.exec_():
             return
@@ -2887,6 +3011,7 @@ class ProjectControllerMixin(TaskRunnerMixin):
                     document_format=self._resolved_document_format(
                         draft.root_path
                     ),
+                    sections=draft.sections,
                 )
                 if document is None:
                     continue
@@ -2898,6 +3023,7 @@ class ProjectControllerMixin(TaskRunnerMixin):
                         saved_text=draft.saved_text,
                         original_text=draft.original_text,
                         persist=False,
+                        semantic_sections=tuple(draft.sections or ()),
                     )
                 )
 
@@ -3463,7 +3589,7 @@ class ProjectControllerMixin(TaskRunnerMixin):
 
         preview_key = "project.patch_preview:%s:%s" % (
             project.id,
-            getattr(self._forest, "cache_id", "") or "",
+            getattr(self.workspace.forest, "cache_id", "") or "",
         )
         if self.operations.is_active(preview_key):
             self.set_status("Предпросмотр патча уже выполняется", 5000)
@@ -3484,7 +3610,7 @@ class ProjectControllerMixin(TaskRunnerMixin):
         preview_epoch = self._patch_preview_epoch
 
         def work(log):
-            forest = self._forest
+            forest = self.workspace.forest
             if forest is None:
                 raise RuntimeError(
                     "Дерево не построено: сначала выполните "
@@ -3546,7 +3672,7 @@ class ProjectControllerMixin(TaskRunnerMixin):
         expected = str(
             getattr(self, "_patch_preview_snapshot", "") or ""
         )
-        current = str(getattr(self._forest, "cache_id", "") or "")
+        current = str(getattr(self.workspace.forest, "cache_id", "") or "")
         return not expected or not current or expected == current
 
     def _on_preview_ready(
@@ -3873,7 +3999,7 @@ class ProjectControllerMixin(TaskRunnerMixin):
             pass
 
     def _forest_is_current(self, forest) -> bool:
-        current = self._forest
+        current = self.workspace.forest
         if current is None:
             return False
         current_id = getattr(current, "cache_id", "")
@@ -3897,7 +4023,7 @@ class ProjectControllerMixin(TaskRunnerMixin):
         if project is None:
             self.show_error("Создайте или загрузите проект.")
             return False
-        forest = self._forest
+        forest = self.workspace.forest
         if forest is None:
             self.show_error(
                 "Дерево не построено: сначала выполните «Пересобрать VFS»."
@@ -3997,9 +4123,9 @@ class ProjectControllerMixin(TaskRunnerMixin):
                 # правки проекта опережает лес, из которого собран план:
                 # сверка с ним отклоняла бы корректный патч. Правки
                 # проекта ловит revision_token предпросмотра, а подмену
-                # леса во время записи — живое чтение self._forest.
+                # леса во время записи — живое чтение self.workspace.forest.
                 snapshot_provider=lambda: str(
-                    getattr(self._forest, "cache_id", "") or ""
+                    getattr(self.workspace.forest, "cache_id", "") or ""
                 ),
             )
 

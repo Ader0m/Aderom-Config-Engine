@@ -24,7 +24,6 @@ from pathlib import Path
 from typing import Optional
 
 from core.cache.service import CacheService
-from core.tools.cache import ObjectCache
 from core.tools.fs import normalize_path
 from core.tools.paths import path_key, same_path
 
@@ -38,25 +37,27 @@ _cache_service = None
 _MATERIALIZE_ROOT = Path(tempfile.gettempdir()) / "ace_assets"
 
 
+def _configure_resolve_namespace(cache_service):
+    cache_service.configure_namespace(
+        VFS_RESOLVE_NAMESPACE,
+        storage="memory",
+        max_entries=_VFS_RESOLVE_CACHE_SIZE,
+    )
+
+
 def configure_cache_service(cache_service):
     """Назначить общий ``CacheService`` для кэша VFS-путей."""
     global _cache_service
     _cache_service = cache_service
     if cache_service is not None:
-        cache_service.register_backend(
-            VFS_RESOLVE_NAMESPACE,
-            ObjectCache(max_entries=_VFS_RESOLVE_CACHE_SIZE),
-        )
+        _configure_resolve_namespace(cache_service)
 
 
 def _resolve_cache_service():
     global _cache_service
     if _cache_service is None:
         _cache_service = CacheService()
-        _cache_service.register_backend(
-            VFS_RESOLVE_NAMESPACE,
-            ObjectCache(max_entries=_VFS_RESOLVE_CACHE_SIZE),
-        )
+        _configure_resolve_namespace(_cache_service)
     return _cache_service
 
 

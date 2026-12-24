@@ -3,7 +3,7 @@
 
 ЕДИНСТВЕННЫЙ источник всех цветов и шрифтов приложения — ThemeService.
 Из текущей палитры создаются:
-  1) QSS (DARK_THEME) для обычных Qt-виджетов;
+  1) QSS текущей палитры для обычных Qt-виджетов;
   2) программные цвета QScintilla: ui/editor.py берёт значения из текущей
      палитры ThemeService напрямую, т.к. QSS не управляет стилями
      лексера Scintilla;
@@ -20,9 +20,8 @@
     QsciLexerProperties (Section/Comment); они перебиваются только
     setFont/setColor/setPaper по всем стилям в editor.py.
 
-Совместимость: модуль по-прежнему экспортирует DARK_THEME (строку QSS с
-уже подставленными url иконок) и apply_theme(app); ensure_branch_icons()
-возвращает (closed, opened) как раньше.
+QSS собирает apply_theme(app) через ThemeService; ensure_branch_icons()
+возвращает (closed, opened).
 """
 
 import logging
@@ -1072,23 +1071,6 @@ _THEME_SERVICE = ThemeService()
 
 def theme_service() -> ThemeService:
     return _THEME_SERVICE
-
-
-_DARK_THEME_CACHE: Optional[str] = None
-
-
-def _get_dark_theme() -> str:
-    """Лениво собирает и кэширует DARK_THEME для обратной совместимости."""
-    global _DARK_THEME_CACHE
-    if _DARK_THEME_CACHE is None:
-        _DARK_THEME_CACHE = build_stylesheet(DEFAULT_PALETTE)
-    return _DARK_THEME_CACHE
-
-
-def __getattr__(name):  # PEP 562: модульный атрибут DARK_THEME по требованию
-    if name == "DARK_THEME":
-        return _get_dark_theme()
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def apply_theme(app, palette: Optional[Palette] = None) -> Palette:

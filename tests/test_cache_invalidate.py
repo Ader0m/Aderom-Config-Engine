@@ -17,6 +17,7 @@ from unittest.mock import patch
 
 from tests.support import ROOT, SRC  # noqa: F401
 
+from sdk.features.documents import ResolvedSection, ResolvedSectionValue
 from sdk.features.projects import SavedDraft
 from app.projects import ProjectService
 from ui.bus import EventBus
@@ -211,7 +212,7 @@ class InvalidationOwnershipTest(unittest.TestCase):
             upstream = root / "configs" / "system.ltx"
             new_file = root / "configs" / "mod_~ace_p.ltx"
             forest.node_parent = {new_file: upstream}
-            api._forest = forest
+            api.workspace.set_forest(forest)
             api.project.update_draft(new_file, "[item]\n")
 
             class _ForbiddenCacheControl:
@@ -260,7 +261,7 @@ class InvalidationOwnershipTest(unittest.TestCase):
             api.project.update_asset_draft(asset, b"NEW")
             forest = _Forest([root_path])
             forest.node_parent = {new_file: root_path}
-            api._forest = forest
+            api.workspace.set_forest(forest)
             api.project_overlay()
             forest.overlay_revision = str(
                 api.project.content_revision
@@ -300,7 +301,7 @@ class EmptyProjectActivationTest(unittest.TestCase):
             api.window = None
             api.project.create("empty", save_mode="root")
             forest = _Forest([root / "configs" / "system.ltx"])
-            api._forest = forest
+            api.workspace.set_forest(forest)
             api.workspace.set_forest(forest)
 
             with patch.object(
@@ -329,7 +330,7 @@ class EmptyProjectActivationTest(unittest.TestCase):
 
             api.project.create("new", save_mode="root")
             forest = _Forest([source])
-            api._forest = forest
+            api.workspace.set_forest(forest)
             api.workspace.set_forest(forest)
             with patch.object(
                 api,
@@ -349,7 +350,7 @@ class EmptyProjectActivationTest(unittest.TestCase):
             api.window = None
             api.project.create("empty", save_mode="root")
             forest = _Forest([root / "configs" / "system.ltx"])
-            api._forest = forest
+            api.workspace.set_forest(forest)
             api.workspace.set_forest(forest)
             state = _PreviewState(api)
 
@@ -456,7 +457,7 @@ class SaveInvalidationPolicyTest(unittest.TestCase):
             source = root / "configs" / "system.ltx"
             source.parent.mkdir(parents=True)
             source.write_text("[a]\nx = 1\n", encoding="cp1251")
-            api._forest = object()
+            api.workspace.set_forest(object())
             tab_id = "base.resolved:system.ltx"
             self.assertTrue(
                 api.update_resolved_draft(
@@ -466,14 +467,25 @@ class SaveInvalidationPolicyTest(unittest.TestCase):
                     "[a]\nx = 1\n",
                     "[a]\nx = 1\n",
                     (None, None, None),
+                    sections=(
+                        ResolvedSection(
+                            "a",
+                            (),
+                            (
+                                ResolvedSectionValue(
+                                    "x", "1", "a", "", ("a",)
+                                ),
+                            ),
+                        ),
+                    ),
                 )
             )
             self.assertTrue(
                 api.apply_resolved_line_edit(
                     tab_id,
-                    "replace",
+                    "insert",
                     2,
-                    "x = 2",
+                    "; note",
                 )
             )
             state = _PreviewState(api)

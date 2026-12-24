@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Доменная модель «Лут из трупов» (death_loot)."""
 
+import json
 import unittest
 from pathlib import Path
 
@@ -12,14 +13,10 @@ from sdk.features.documents import (
     ResolvedSectionValue,
 )
 from modules.death_loot.domain import (
-    add_sections_plan,
-    affected_inheritors,
-    build_add_edits,
     build_loot_model,
     item_base_section,
     search_loot_model,
     section_exists_for_item,
-    sections_after_add,
     validate_chance,
     validate_count,
 )
@@ -225,44 +222,6 @@ class DeathLootModelTest(unittest.TestCase):
         self.assertEqual(entry.badge_kind, "override")
         self.assertEqual(entry.badge_target, "base")
 
-    def test_multi_parent_affected_inheritors(self):
-        model = self._model()
-        # medkit в army приходит от alt; army_novice наследует через army.
-        affected_alt = affected_inheritors(model, "alt", "medkit")
-        self.assertEqual(
-            [name for name, _value in affected_alt],
-            ["army", "army_novice"],
-        )
-        # base не влияет на medkit.
-        self.assertEqual(affected_inheritors(model, "base", "medkit"), ())
-        # bandage из base идёт в bandit и bandit_novice (army блокирует clean_body?).
-        affected_base = affected_inheritors(model, "base", "bandage")
-        self.assertEqual(
-            [name for name, _value in affected_base],
-            ["army", "bandit", "bandit_novice"],
-        )
-
-    def test_local_value_blocks_parent_edit(self):
-        model = build_loot_model(
-            (
-                _section(
-                    "parent",
-                    values=(_val("item", "0.1", "parent", chain=("parent",)),),
-                ),
-                _section(
-                    "child",
-                    parents=("parent",),
-                    values=(_val("item", "0.7", "child", "parent", ("parent", "child")),),
-                ),
-                _section(
-                    "later",
-                    parents=("parent",),
-                    values=(_val("item", "0.1", "parent", "parent", ("parent",)),),
-                ),
-            )
-        )
-        self.assertEqual(affected_inheritors(model, "parent", "item"), (("later", "0.1"),))
-
     def test_item_section_suffix_resolution(self):
         self.assertEqual(
             item_base_section("drug_coagulant__1"),
@@ -276,61 +235,6 @@ class DeathLootModelTest(unittest.TestCase):
         self.assertTrue(section_exists_for_item("bandage", known))
         self.assertFalse(section_exists_for_item("ghost__1", known))
         self.assertFalse(section_exists_for_item("ghost", set()))
-
-    def test_sections_after_add_respects_inheritance_and_clean_body(self):
-        model = self._model()
-        preview = sections_after_add(model, "army", "new_item", "0.5")
-        self.assertEqual(
-            preview,
-            (
-                ("army", "0.5"),
-                ("army_novice", "0.5"),
-            ),
-        )
-        self.assertEqual(
-            sections_after_add(model, "army", "new_item", "0.0"),
-            (),
-        )
-
-    def test_add_plan_excludes_inheritor_and_keeps_cascade(self):
-        model = self._model()
-        plan = add_sections_plan(
-            model,
-            "army",
-            "new_item",
-            "0.5",
-            ("army_novice",),
-        )
-        self.assertEqual(plan.sections, (("army", "0.5"),))
-        self.assertEqual(
-            plan.candidates,
-            (("army", "0.5"), ("army_novice", "0.5")),
-        )
-        self.assertEqual(plan.excluded, ("army_novice",))
-        edits = build_add_edits(
-            model,
-            "army",
-            "new_item",
-            "0.5",
-            "1, 1",
-            ("army_novice",),
-        )
-        self.assertIn(
-            ("army_novice", "new_item", "0.0"),
-            [
-                (edit.section, edit.key, edit.value)
-                for edit in edits
-            ],
-        )
-        # Цель нельзя исключить.
-        plan = add_sections_plan(
-            model,
-            "army",
-            "new_item",
-            "0.5",
-            ("army",),
-        )
-        self.assertEqual(plan.excluded, ())
 
     def test_chance_and_count_validation(self):
         self.assertEqual(validate_chance("0.05"), ("0.05", None))
@@ -410,33 +314,37 @@ class DeathLootModelTest(unittest.TestCase):
         self.assertTrue(missing)
         self.assertTrue(all(result.missing_section for result in missing))
 
-    def test_add_edits_add_item_count_and_clean_body(self):
-        model = self._model()
-        edits = build_add_edits(model, "bandit", "new_item", "1.0")
-        triples = [
-            (edit.section, edit.key, edit.value)
-            for edit in edits
-        ]
-        self.assertEqual(
-            triples,
-            [
-                ("bandit", "new_item", "1.0"),
-                ("item_count", "new_item", "1, 1"),
-                ("clean_body", "new_item", "0.0"),
-            ],
+    def test_removed_cascade_symbols_are_absent(self):
+        module_dir = Path(SRC) / "modules" / "death_loot"
+        forbidden = (
+            "descendant_sections",
+            "affected_inheritors",
+            "_winning_parent",
+            "effective_map",
+            "_add_plan",
+            "add_sections_plan",
+            "sections_after_add",
+            "build_add_edits",
+            "ParentEditDialog",
+            "prompt_parent_edit",
+            "PARENT_EDIT_KEY",
+            "death_loot.parent_edit",
         )
-        # Существующий в item_count предмет не дублируется.
-        edits2 = build_add_edits(model, "bandit", "bandage", "1.0")
-        self.assertEqual(
-            [(edit.section, edit.key) for edit in edits2],
-            [("bandit", "bandage")],
+        for path in sorted(module_dir.glob("*.py")):
+            source = path.read_text(encoding="utf-8")
+            for symbol in forbidden:
+                self.assertNotIn(
+                    symbol,
+                    source,
+                    "%s still contains %s" % (path.name, symbol),
+                )
+        windows_path = (
+            Path(SRC).parent / "docs" / "architecture" / "windows.json"
         )
-        # В clean_body не добавляем второй раз и не конфликтуем с ним.
-        edits3 = build_add_edits(model, "clean_body", "new_item", "1.0")
-        self.assertEqual(
-            [edit.section for edit in edits3],
-            ["clean_body", "item_count"],
-        )
+        windows = json.loads(windows_path.read_text(encoding="utf-8"))
+        registry_text = json.dumps(windows, ensure_ascii=False)
+        self.assertNotIn("ParentEditDialog", registry_text)
+        self.assertNotIn("death_loot.parent_edit", registry_text)
 
 
 if __name__ == "__main__":

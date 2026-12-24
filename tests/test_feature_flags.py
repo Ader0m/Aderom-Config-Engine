@@ -206,7 +206,7 @@ class _Controller(ProjectControllerMixin):
         self.services = services
         self.errors = []
         self.window = None
-        self._forest = None
+        self.workspace = SimpleNamespace(forest=None)
         self.project = None
         self.operations = SimpleNamespace(is_active=lambda _key: False)
         self._patch_preview_stale = False

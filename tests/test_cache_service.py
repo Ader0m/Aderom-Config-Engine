@@ -10,7 +10,7 @@ from tests.support import SRC  # noqa: F401
 
 from core.cache.service import CacheService
 from core.resolver.service import ResolverService
-from core.tools.cache import ObjectCache, ResolvedCache
+from core.tools.cache import ResolvedCache
 
 
 class CacheServiceTest(unittest.TestCase):
@@ -273,10 +273,8 @@ class CacheServiceTest(unittest.TestCase):
 
     def test_clear_namespace_keeps_other_namespaces(self):
         cache = CacheService()
-        first = ObjectCache(max_entries=4)
-        second = ObjectCache(max_entries=4)
-        cache.register_backend("items", first)
-        cache.register_backend("hints", second)
+        cache.configure_namespace("items", max_entries=4)
+        cache.configure_namespace("hints", max_entries=4)
         cache.set("items", "a", "A", snapshot_id="s")
         cache.set("hints", "b", "B", snapshot_id="s")
 
@@ -285,10 +283,9 @@ class CacheServiceTest(unittest.TestCase):
         self.assertIsNone(cache.get("items", "a", snapshot_id="s"))
         self.assertEqual(cache.get("hints", "b", snapshot_id="s"), "B")
 
-    def test_clear_also_clears_registered_backends(self):
+    def test_clear_also_clears_configured_backends(self):
         cache = CacheService()
-        backend = ObjectCache(max_entries=4)
-        cache.register_backend("items", backend)
+        cache.configure_namespace("items", max_entries=4)
         cache.set("items", "a", "A", snapshot_id="s")
 
         cache.clear()
@@ -299,28 +296,29 @@ class CacheServiceTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             cache_dir = Path(d)
             cache = CacheService()
-            cache.register_backend(
+            cache.configure_namespace(
                 "items",
-                ObjectCache(cache_dir=cache_dir),
+                storage="disk",
+                cache_dir=cache_dir,
             )
             cache.set("items", "a", "A", snapshot_id="s")
 
             cache.clear_namespace("items")
 
             fresh = CacheService()
-            fresh.register_backend(
+            fresh.configure_namespace(
                 "items",
-                ObjectCache(cache_dir=cache_dir),
+                storage="disk",
+                cache_dir=cache_dir,
             )
             self.assertEqual(
                 fresh.get("items", "a", snapshot_id="s"),
                 "A",
             )
 
-    def test_backend_stats_include_registered_namespaces(self):
+    def test_backend_stats_include_configured_namespaces(self):
         cache = CacheService()
-        backend = ObjectCache(max_entries=4)
-        cache.register_backend("items", backend)
+        cache.configure_namespace("items", max_entries=4)
         cache.set("items", "a", "A", snapshot_id="s")
 
         self.assertIn("items", cache.backend_stats())
@@ -329,22 +327,24 @@ class CacheServiceTest(unittest.TestCase):
             1,
         )
 
-    def test_clear_disk_clears_registered_backend(self):
+    def test_clear_disk_clears_configured_backend(self):
         with tempfile.TemporaryDirectory() as d:
             cache_dir = Path(d)
             cache = CacheService()
-            cache.register_backend(
+            cache.configure_namespace(
                 "items",
-                ObjectCache(cache_dir=cache_dir),
+                storage="disk",
+                cache_dir=cache_dir,
             )
             cache.set("items", "a", "A", snapshot_id="s")
 
             cache.clear_disk()
 
             fresh = CacheService()
-            fresh.register_backend(
+            fresh.configure_namespace(
                 "items",
-                ObjectCache(cache_dir=cache_dir),
+                storage="disk",
+                cache_dir=cache_dir,
             )
             self.assertIsNone(
                 fresh.get("items", "a", snapshot_id="s")
@@ -352,7 +352,7 @@ class CacheServiceTest(unittest.TestCase):
 
     def test_clear_namespace_does_not_repopulate_from_inflight(self):
         cache = CacheService()
-        cache.register_backend("items", ObjectCache(max_entries=4))
+        cache.configure_namespace("items", max_entries=4)
         started = threading.Event()
         release = threading.Event()
         results = []
@@ -385,7 +385,7 @@ class CacheServiceTest(unittest.TestCase):
 
     def test_clear_namespace_wakes_waiters_with_error(self):
         cache = CacheService()
-        cache.register_backend("items", ObjectCache(max_entries=4))
+        cache.configure_namespace("items", max_entries=4)
         started = threading.Event()
         release = threading.Event()
         owner_result = []
@@ -435,7 +435,7 @@ class CacheServiceTest(unittest.TestCase):
 
     def test_uncacheable_result_is_not_stored(self):
         cache = CacheService()
-        cache.register_backend("items", ObjectCache(max_entries=4))
+        cache.configure_namespace("items", max_entries=4)
         calls = []
 
         def compute():
@@ -461,6 +461,42 @@ class CacheServiceTest(unittest.TestCase):
         self.assertEqual(second, "value")
         self.assertEqual(calls, [1, 1])
         self.assertFalse(cache.has("items", "key", snapshot_id="s"))
+
+    def test_configure_namespace_is_idempotent_and_keeps_policy(self):
+        cache = CacheService()
+        self.assertTrue(
+            cache.configure_namespace(
+                "items",
+                storage="memory",
+                max_entries=1,
+            )
+        )
+        self.assertFalse(
+            cache.configure_namespace(
+                "items",
+                storage="memory",
+                max_entries=8,
+            )
+        )
+        cache.set("items", "a", "A", snapshot_id="s")
+        cache.set("items", "b", "B", snapshot_id="s")
+
+        self.assertIsNone(cache.get("items", "a", snapshot_id="s"))
+        self.assertEqual(cache.get("items", "b", snapshot_id="s"), "B")
+
+    def test_configure_namespace_applies_size_limit_to_memory(self):
+        cache = CacheService()
+        cache.configure_namespace(
+            "bytes",
+            storage="memory",
+            max_bytes=3,
+            size_fn=len,
+        )
+        cache.set("bytes", "a", "abc", snapshot_id="s")
+        cache.set("bytes", "b", "d", snapshot_id="s")
+
+        self.assertIsNone(cache.get("bytes", "a", snapshot_id="s"))
+        self.assertEqual(cache.get("bytes", "b", snapshot_id="s"), "d")
 
     def test_disk_format_version_is_not_migrated(self):
         with tempfile.TemporaryDirectory() as d:

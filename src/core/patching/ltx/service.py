@@ -49,10 +49,6 @@ class LtxPatchService:
         verify_resolver: bool = True,
     ) -> PatchResult:
         mode = (mode or "root").lower().replace("-", "_")
-        if mode == "in_place":
-            # Старое имя: патчили файл-победитель строки, что для DLTX
-            # неверно. Новый режим — on_file, но цель — корень загрузки.
-            mode = "on_file"
         options = options or PatchOptions()
         source_path = Path(source_path)
 

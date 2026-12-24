@@ -26,7 +26,16 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from sdk.contracts.events import PLATFORM_OWNER
+
 from .platform.theme import theme_service
+
+
+_PLATFORM_SETTING_OWNERS = ("platform", PLATFORM_OWNER)
+
+
+def _is_platform_setting_owner(owner) -> bool:
+    return str(owner or "") in _PLATFORM_SETTING_OWNERS
 
 
 _DLTX_HELP = (
@@ -55,6 +64,8 @@ class ProjectSettingsDialog(QDialog):
         on_delete=None,
         settings=(),
         setting_values=None,
+        setting_owners=None,
+        module_titles=None,
         base_dir=None,
         suggest_dir=None,
     ):
@@ -69,11 +80,32 @@ class ProjectSettingsDialog(QDialog):
         self._suggest_dir = suggest_dir
         self._dir_manual = False
         settings = tuple(settings or ())
+        owners = dict(setting_owners or {})
+        titles = dict(module_titles or {})
 
         self.setWindowTitle(
             "Создать проект" if self.is_create else "Настройки проекта"
         )
-        self.resize(600, 380 + 44 * len(settings))
+        platform_settings = []
+        module_groups = {}
+        for setting in settings:
+            key = str(getattr(setting, "key", "") or "")
+            owner = str(owners.get(key, "") or "")
+            if _is_platform_setting_owner(owner):
+                platform_settings.append(setting)
+            else:
+                module_groups.setdefault(owner, []).append(setting)
+        ordered_modules = sorted(
+            module_groups.items(),
+            key=lambda item: (
+                str(titles.get(item[0], "") or item[0]).lower(),
+                item[0],
+            ),
+        )
+        self.resize(
+            600,
+            380 + 44 * len(settings) + 28 * len(ordered_modules),
+        )
 
         layout = QVBoxLayout(self)
         form = QFormLayout()
@@ -194,14 +226,10 @@ class ProjectSettingsDialog(QDialog):
             self._with_help(self.xml_mode_combo, _DXML_HELP),
         )
 
-        layout.addLayout(form)
+        values = dict(setting_values or ())
 
-        if settings:
-            group = QGroupBox("Настройки модулей")
-            group_form = QFormLayout(group)
-            values = dict(setting_values or {})
-
-            for setting in settings:
+        def add_setting_rows(form_layout, entries):
+            for setting in entries:
                 key = str(getattr(setting, "key", "") or "")
                 if not key:
                     continue
@@ -234,12 +262,28 @@ class ProjectSettingsDialog(QDialog):
                     getattr(setting, "description", "") or ""
                 )
                 label = str(getattr(setting, "label", "") or key)
-                group_form.addRow(
+                form_layout.addRow(
                     label,
                     self._with_help(widget, description),
                 )
                 self._setting_widgets[key] = (setting, widget)
 
+        add_setting_rows(form, platform_settings)
+        layout.addLayout(form)
+
+        if ordered_modules:
+            group = QGroupBox("Настройки модулей")
+            group_layout = QVBoxLayout(group)
+            for owner, entries in ordered_modules:
+                title = str(titles.get(owner, "") or owner or "Модуль")
+                title_label = QLabel(title)
+                title_font = title_label.font()
+                title_font.setBold(True)
+                title_label.setFont(title_font)
+                group_layout.addWidget(title_label)
+                rows = QFormLayout()
+                add_setting_rows(rows, entries)
+                group_layout.addLayout(rows)
             layout.addWidget(group)
 
         bottom = QHBoxLayout()
@@ -433,6 +477,8 @@ class ProjectCreateDialog(ProjectSettingsDialog):
         parent=None,
         settings=(),
         setting_values=None,
+        setting_owners=None,
+        module_titles=None,
         base_dir=None,
         suggest_dir=None,
     ):
@@ -441,6 +487,8 @@ class ProjectCreateDialog(ProjectSettingsDialog):
             parent=parent,
             settings=settings,
             setting_values=setting_values,
+            setting_owners=setting_owners,
+            module_titles=module_titles,
             base_dir=base_dir,
             suggest_dir=suggest_dir,
         )

@@ -110,20 +110,34 @@ class _DocumentOwnerPlatform:
         return self._record("line_edit_async", owner)
 
     def apply_resolved_field_edit(self, tab_id, section, key, value,
-                                  owner=None):
+                                  owner=None, *, inheritance_mode=None,
+                                  blocking_value=""):
         return self._record("field_edit", owner)
 
     def rename_resolved_field(self, tab_id, section, old_key, new_key, value,
-                              owner=None):
+                              owner=None, *, inheritance_mode=None,
+                              blocking_value=""):
         return self._record("rename", owner)
 
     def apply_resolved_field_edit_async(self, tab_id, section, key, value,
-                                        on_done=None, owner=None):
+                                        on_done=None, owner=None, *,
+                                        inheritance_mode=None,
+                                        blocking_value=""):
         return self._record("field_edit_async", owner)
 
     def rename_resolved_field_async(self, tab_id, section, old_key, new_key,
-                                    value, on_done=None, owner=None):
+                                    value, on_done=None, owner=None, *,
+                                    inheritance_mode=None,
+                                    blocking_value=""):
         return self._record("rename_async", owner)
+
+    def apply_resolved_edits_async(self, tab_id, edits, *, on_done=None,
+                                   on_progress=None, owner=None):
+        return self._record("edits_async", owner)
+
+    def analyze_resolved_edits_async(self, tab_id, edits, *, on_done=None,
+                                     owner=None):
+        return self._record("analyze_async", owner)
 
     def undo_resolved_document(self, tab_id, owner=None):
         return self._record("undo", owner)
@@ -139,7 +153,7 @@ class _DocumentOwnerPlatform:
 
     def update_resolved_draft(self, tab_id, root_path, title, original_text,
                               current_text, line_sources=(), line_edit=None,
-                              owner=None):
+                              owner=None, sections=()):
         return self._record("update_draft", owner)
 
     def sync_resolved_tab(self, tab_id, text, line_sources, root_path,
@@ -148,7 +162,7 @@ class _DocumentOwnerPlatform:
 
     def open_resolved_tab(self, tab_id, title, text, line_sources, root_path,
                           line_number=None, request_id=None,
-                          document_format=None, owner=None):
+                          document_format=None, owner=None, sections=()):
         self.calls.append(
             ("open_resolved_tab", document_format, owner)
         )

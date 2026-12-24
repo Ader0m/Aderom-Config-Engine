@@ -38,14 +38,19 @@ from sdk.features.items import (
     encode_item_section,
 )
 from sdk.features.documents import (
+    ResolvedFieldEdit,
+    ResolvedLtxResult,
     engine_source_text,
     make_tab_id,
     parse_engine_text,
+    parse_key_line,
+    parse_value,
     section_at_line,
     section_block,
 )
 from sdk.contracts.events import Events
 
+from .domain import ItemDomainService
 from .multi_edit import ItemMultiEditDialog, ItemMultiEditSet
 from .tasks import extract_sections_job
 
@@ -309,6 +314,18 @@ from .weapon_ammo import (
 log = logging.getLogger(__name__)
 
 _RESOLVED_TITLE_PREFIX = "[Res]"
+
+
+def _unpack_resolved_result(result):
+    """Разобрать ``assemble_resolved``: DTO с секциями или legacy-пара."""
+    if isinstance(result, ResolvedLtxResult):
+        return (
+            str(result.text or ""),
+            tuple(result.line_sources or ()),
+            tuple(result.sections or ()),
+        )
+    text, line_sources = result
+    return str(text or ""), tuple(line_sources or ()), ()
 
 
 def _document_display_title(title):
@@ -1001,9 +1018,6 @@ class ItemTableModel(QAbstractTableModel):
         self._selected_sections = wanted
         self._notify_section_column_changed()
 
-    def selected_sections(self):
-        return tuple(sorted(self._selected_sections))
-
     def set_field_edit_handler(self, on_field_edit=None, can_edit=None):
         """Подключить единый обработчик правки поля и право на правку."""
         self._on_field_edit = (
@@ -1150,13 +1164,6 @@ class ItemTableModel(QAbstractTableModel):
     def reset_auto_empty_order(self):
         """Снова включить авто-расположение пустых при смене фильтра."""
         self._auto_empty_order = True
-
-    def table_columns(self):
-        return tuple(
-            key
-            for key in self._ensure_columns()
-            if key != self.SECTION_KEY
-        )
 
     def export_layout(self):
         self._ensure_columns()
@@ -1798,10 +1805,11 @@ class ItemViewerFeature(TaskRunnerMixin):
 
     WINDOW_KEY = WINDOW_KEY
 
-    def __init__(self, ctx, session, attach_hints=None):
+    def __init__(self, ctx, session, attach_hints=None, domain=None):
         self.ctx = ctx
         self.session = session
         self._attach_hints = attach_hints
+        self._domain = domain
         self._window = None
         self._catalog = None
         self._images = {}
@@ -1888,14 +1896,16 @@ class ItemViewerFeature(TaskRunnerMixin):
             Events.PROJECT_SAVED,
             self._on_project_saved,
         )
-        self._card_req_sub = self.ctx.ui.register_action_handler(
-            Events.ITEM_CARD_REQUESTED,
-            self._on_card_requested,
-        )
         self._tab_req_sub = self.ctx.ui.register_action_handler(
             Events.UI_TAB_REQUESTED,
             self._on_tab_requested,
         )
+
+    @property
+    def domain(self):
+        if self._domain is None:
+            self._domain = ItemDomainService(self.ctx)
+        return self._domain
 
     def _project_overlay(self):
         return self.ctx.ui.project_overlay()
@@ -1907,6 +1917,7 @@ class ItemViewerFeature(TaskRunnerMixin):
         sources,
         overlay,
         resolved=False,
+        sections=(),
     ):
         """Собрать снимок корневого system.ltx из черновика и резолва."""
         has_overlay = bool(
@@ -1918,17 +1929,21 @@ class ItemViewerFeature(TaskRunnerMixin):
             line_sources = tuple(draft.line_sources or sources or ())
             original = draft.original_text or original_text
             saved = draft.saved_text
+            draft_sections = tuple(draft.sections or ())
         else:
             text = original_text
             line_sources = tuple(sources or ())
             original = original_text
             saved = original_text
+            draft_sections = ()
+        resolved_sections = tuple(sections or ()) if resolved else ()
 
         return {
             "text": text,
             "line_sources": tuple(line_sources),
             "original_text": original,
             "saved_text": saved,
+            "sections": draft_sections or resolved_sections,
             "has_overlay": has_overlay,
             "has_draft": draft is not None,
             "resolved": resolved,
@@ -2035,7 +2050,7 @@ class ItemViewerFeature(TaskRunnerMixin):
             self.ctx.services.wait_prebuild(log, timeout=300)
             phase(log, "prebuild wait", wait_started)
 
-            root = self.ctx.items.item_catalog_root(forest)
+            root = self.domain.item_catalog_root(forest)
             rel = (
                 self.ctx.services.relative_path(forest, root)
                 if root is not None
@@ -2051,6 +2066,7 @@ class ItemViewerFeature(TaskRunnerMixin):
             )
             original_text = ""
             sources = ()
+            sections = ()
             resolved = False
             if (
                 draft is None
@@ -2059,13 +2075,16 @@ class ItemViewerFeature(TaskRunnerMixin):
             ):
                 assemble_started = time.perf_counter()
                 try:
-                    original_text, sources = (
-                        self.ctx.services.assemble_resolved(
-                            root,
-                            forest,
-                            config_dir,
-                            log=log,
-                            overlay=overlay,
+                    original_text, sources, sections = (
+                        _unpack_resolved_result(
+                            self.ctx.services.assemble_resolved(
+                                root,
+                                forest,
+                                config_dir,
+                                log=log,
+                                overlay=overlay,
+                                include_sections=True,
+                            )
                         )
                     )
                     resolved = True
@@ -2087,6 +2106,7 @@ class ItemViewerFeature(TaskRunnerMixin):
                 sources,
                 overlay,
                 resolved=resolved,
+                sections=sections,
             )
             text = snapshot["text"]
             line_sources = snapshot["line_sources"]
@@ -2095,14 +2115,14 @@ class ItemViewerFeature(TaskRunnerMixin):
 
             catalog_started = time.perf_counter()
             if snapshot["has_draft"]:
-                catalog = self.ctx.items.build_item_catalog(
+                catalog = self.domain.build_item_catalog(
                     forest,
                     log=log,
                     resolved_text=text,
                     overlay=overlay,
                 )
             elif original:
-                catalog = self.ctx.items.build_item_catalog(
+                catalog = self.domain.build_item_catalog(
                     forest,
                     log=log,
                     resolved_text=original,
@@ -2110,7 +2130,7 @@ class ItemViewerFeature(TaskRunnerMixin):
                     overlay=overlay,
                 )
             else:
-                catalog = self.ctx.items.build_item_catalog(
+                catalog = self.domain.build_item_catalog(
                     forest,
                     log=log,
                     overlay=overlay,
@@ -2129,7 +2149,7 @@ class ItemViewerFeature(TaskRunnerMixin):
             # Ядро декодирует иконки пакетно: кэш регионов + пул процессов.
             # Модуль только превращает готовые RGBA в QImage.
             icons_started = time.perf_counter()
-            icons = self.ctx.items.load_item_icons(
+            icons = self.domain.load_item_icons(
                 catalog,
                 log=log,
                 progress=self.ctx.tasks.progress,
@@ -2170,6 +2190,7 @@ class ItemViewerFeature(TaskRunnerMixin):
                 "original_text": original,
                 "saved_text": saved,
                 "line_sources": line_sources,
+                "sections": snapshot["sections"],
             }
             phase(
                 log,
@@ -2279,7 +2300,6 @@ class ItemViewerFeature(TaskRunnerMixin):
         for sub in (
             getattr(self, "_doc_sub", None),
             getattr(self, "_tab_sub", None),
-            getattr(self, "_card_req_sub", None),
             getattr(self, "_tab_req_sub", None),
             getattr(self, "_project_sub", None),
             getattr(self, "_project_settings_sub", None),
@@ -2293,7 +2313,6 @@ class ItemViewerFeature(TaskRunnerMixin):
                     pass
         self._doc_sub = None
         self._tab_sub = None
-        self._card_req_sub = None
         self._tab_req_sub = None
         self._tree_sub = None
 
@@ -2642,7 +2661,7 @@ class ItemViewerFeature(TaskRunnerMixin):
                 updated_variants.append(variant)
                 continue
             try:
-                updated = self.ctx.items.build_weapon_scope_variant(
+                updated = self.domain.build_weapon_scope_variant(
                     base_entry,
                     variant_entry,
                     variant.scope_section,
@@ -3517,14 +3536,18 @@ class ItemViewerFeature(TaskRunnerMixin):
             )
             original_text = ""
             sources = ()
+            sections = ()
             resolved = False
             try:
-                original_text, sources = self.ctx.services.assemble_resolved(
-                    root_path,
-                    forest,
-                    config_dir,
-                    log=log,
-                    overlay=overlay,
+                original_text, sources, sections = _unpack_resolved_result(
+                    self.ctx.services.assemble_resolved(
+                        root_path,
+                        forest,
+                        config_dir,
+                        log=log,
+                        overlay=overlay,
+                        include_sections=True,
+                    )
                 )
                 resolved = True
             except Exception as exc:
@@ -3535,6 +3558,7 @@ class ItemViewerFeature(TaskRunnerMixin):
                 sources,
                 overlay,
                 resolved=resolved,
+                sections=sections,
             )
             if not snapshot["resolved"] and not snapshot["has_draft"]:
                 return None
@@ -3573,6 +3597,7 @@ class ItemViewerFeature(TaskRunnerMixin):
                     "text": snapshot["text"],
                     "original_text": snapshot["original_text"],
                     "line_sources": snapshot["line_sources"],
+                    "sections": snapshot["sections"],
                 },
                 None,
             )
@@ -3608,6 +3633,7 @@ class ItemViewerFeature(TaskRunnerMixin):
                 str(context.get("original_text") or ""),
                 str(context.get("text") or ""),
                 tuple(context.get("line_sources") or ()),
+                sections=tuple(context.get("sections") or ()),
             )
             if not applied:
                 self.ctx.ui.log(
@@ -3664,21 +3690,6 @@ class ItemViewerFeature(TaskRunnerMixin):
                 return entry
         return None
 
-    def _has_card_view(self, tab_id, section):
-        """Есть ли для секции настоящая карточка (а не тестовый дублёр)."""
-        tab_id = str(tab_id or "")
-        wanted = str(section or "").lower()
-        if self._window is not None and tab_id == self._tab_id:
-            return True
-        for root_tab, card_section, card in self._cards.values():
-            if root_tab != tab_id:
-                continue
-            if str(card_section).lower() != wanted:
-                continue
-            if isinstance(card, ItemCardView):
-                return True
-        return False
-
     def _request_entry_refresh(self, tab_id, section):
         """Пересобрать проекцию предмета без блокировки UI-потока.
 
@@ -3725,7 +3736,7 @@ class ItemViewerFeature(TaskRunnerMixin):
 
         def build_from_block(block_text, offset):
             def work(_log):
-                return self.ctx.items.build_item_entry_from_block(
+                return self.domain.build_item_entry_from_block(
                     forest,
                     block_text,
                     section,
@@ -3786,7 +3797,7 @@ class ItemViewerFeature(TaskRunnerMixin):
             found = section_block(snapshot.text, section)
             if found is None:
                 return None
-            return self.ctx.items.build_item_entry_from_block(
+            return self.domain.build_item_entry_from_block(
                 forest,
                 found[0],
                 section,
@@ -3852,7 +3863,7 @@ class ItemViewerFeature(TaskRunnerMixin):
             def work(_log):
                 entries = []
                 for section, block_text, offset in blocks:
-                    entry = self.ctx.items.build_item_entry_from_block(
+                    entry = self.domain.build_item_entry_from_block(
                         forest,
                         block_text,
                         section,
@@ -4122,14 +4133,6 @@ class ItemViewerFeature(TaskRunnerMixin):
         self.ctx.documents.release_resolved_document(root_tab)
         self._card_retains.discard(str(tab_id))
 
-    def _on_card_requested(self, request):
-        tab_id = str(getattr(request, "tab_id", "") or "")
-        section = str(getattr(request, "section", "") or "")
-        if not tab_id or not section:
-            return False
-        self.open_card(tab_id, section)
-        return True
-
     def _on_tab_requested(self, tab_id):
         root_tab, separator, section = str(tab_id or "").partition(
             "#item:"
@@ -4271,25 +4274,16 @@ class ItemViewerFeature(TaskRunnerMixin):
             "can_edit": lambda: self._can_edit_tab(
                 self._edit_tab_id(tab_id)
             ),
-            "on_replace_line": lambda line, text: self._replace_line(
-                self._edit_tab_id(tab_id),
-                line,
-                text,
-            ),
-            "on_delete_line": lambda line: self._delete_line(
-                self._edit_tab_id(tab_id),
-                line,
-            ),
-            "on_insert_line": lambda line, text: self._insert_line(
-                self._edit_tab_id(tab_id),
-                line,
-                text,
-            ),
             "on_field_edit": lambda section, key, value: self._apply_field(
                 self._edit_tab_id(tab_id),
                 section,
                 key,
                 value,
+            ),
+            "on_field_delete": lambda section, key: self._delete_field(
+                self._edit_tab_id(tab_id),
+                section,
+                key,
             ),
             "on_field_rename": (
                 lambda section, old_key, new_key, value: (
@@ -4331,196 +4325,6 @@ class ItemViewerFeature(TaskRunnerMixin):
     def _same_path(self, left, right):
         return self.ctx.paths.same(left, right)
 
-    def _new_file_for_line(
-        self,
-        tab_id,
-        line_number,
-        snapshot=None,
-        overlay=None,
-    ):
-        if overlay is None:
-            overlay = self._project_overlay()
-        if overlay is None or snapshot is None:
-            return None
-        text = snapshot.text
-        sources = tuple(snapshot.line_sources or ())
-
-        new_files = {
-            Path(path) for path in (overlay.new_files or ())
-        }
-        if not new_files:
-            return None
-
-        index = int(line_number) - 1
-        if 0 <= index < len(sources):
-            source = sources[index]
-            source_path = getattr(source, "path", None)
-            if source_path is not None:
-                for candidate in new_files:
-                    if self._same_path(candidate, source_path):
-                        return candidate
-        return None
-
-    def _start_line_edit(self, tab_id, action, line_number, new_line=None):
-        """Правка строки: поиск нового файла и разбор — в фоне."""
-        overlay = self._project_overlay()
-        outcome = {"ok": True}
-
-        def work(_log):
-            snapshot = self.ctx.documents.resolved_draft(tab_id)
-            if snapshot is None:
-                return {"error": "Resolved-документ не найден"}
-            text = snapshot.text
-            if overlay is None:
-                return {"resolved": True, "section": ""}
-            path = self._new_file_for_line(
-                tab_id,
-                line_number,
-                snapshot=snapshot,
-                overlay=overlay,
-            )
-            section = self.ctx.services.ltx_section_at_line(
-                text,
-                line_number,
-            )
-            if path is None:
-                if not section:
-                    return {"resolved": True, "section": ""}
-                new_files = {
-                    Path(item) for item in (overlay.new_files or ())
-                }
-                for candidate_path, candidate_text in (
-                    overlay.source_files or {}
-                ).items():
-                    candidate = Path(candidate_path)
-                    if candidate not in new_files:
-                        continue
-                    if (
-                        self.ctx.services.ltx_section_bounds(
-                            str(candidate_text or ""),
-                            section,
-                        )
-                        is not None
-                    ):
-                        path = candidate
-                        break
-                if path is None:
-                    return {"resolved": True, "section": section}
-
-            if not section:
-                return {"error": "Секция строки не найдена"}
-
-            lines = text.split("\n")
-            index = int(line_number) - 1
-            old_line = lines[index] if 0 <= index < len(lines) else ""
-            key = self.ctx.services.ltx_key_from_line(old_line)
-
-            current = self.ctx.documents.read_effective_text(path).text
-            updated = self.ctx.services.ltx_edit_section(
-                current,
-                section,
-                key,
-                action,
-                new_line=new_line,
-            )
-            if updated is None:
-                return {
-                    "error": "Не удалось изменить секцию [%s] в %s"
-                    % (section, Path(path).name)
-                }
-            return {
-                "path": Path(path),
-                "current": current,
-                "updated": updated,
-                "section": section,
-            }
-
-        def done(result, error):
-            if error is not None:
-                outcome["ok"] = False
-                self.ctx.ui.show_error(
-                    "Не удалось изменить строку %s:\n%s"
-                    % (line_number, error)
-                )
-                return
-            if not result:
-                outcome["ok"] = False
-                return
-            if result.get("error"):
-                outcome["ok"] = False
-                self.ctx.ui.show_error(str(result["error"]))
-                return
-            if result.get("resolved"):
-                def resolved_saved(ok, edit_error):
-                    if ok:
-                        return
-                    outcome["ok"] = False
-                    if edit_error:
-                        self.ctx.ui.log(
-                            "Предметы: правка строки %s не применена: %s"
-                            % (line_number, edit_error)
-                        )
-                    self.ctx.ui.show_error(
-                        "Не удалось изменить строку %s в "
-                        "resolved-документе." % line_number
-                    )
-
-                started = (
-                    self.ctx.documents.apply_resolved_line_edit_async(
-                        tab_id,
-                        action,
-                        line_number,
-                        str(new_line or "").rstrip("\r\n"),
-                        section=str(result.get("section") or ""),
-                        on_done=resolved_saved,
-                    )
-                )
-                if not started:
-                    outcome["ok"] = False
-                    self.ctx.ui.show_error(
-                        "Не удалось изменить строку %s в "
-                        "resolved-документе." % line_number
-                    )
-                return
-
-            path = result["path"]
-
-            def saved(ok, save_error):
-                if not ok:
-                    outcome["ok"] = False
-                    if save_error:
-                        self.ctx.ui.log(
-                            "Предметы: не удалось сохранить %s: %s"
-                            % (Path(path).name, save_error)
-                        )
-                    return
-                self.ctx.ui.log(
-                    "Проект: изменён новый файл %s (секция [%s])"
-                    % (Path(path).name, result["section"])
-                )
-                self.ctx.ui.set_status(
-                    "Изменения записаны в %s" % Path(path).name,
-                    5000,
-                )
-                if str(tab_id) == self._tab_id:
-                    self.show()
-
-            self.ctx.documents.save_text_draft(
-                path,
-                result["updated"],
-                on_done=saved,
-                original_text=result.get("current"),
-            )
-
-        started = self._run_task(
-            work,
-            done,
-            operation_key="items.line-edit:%s:%s:%d"
-            % (tab_id, action, int(line_number)),
-            title="Правка строки предмета: %s" % line_number,
-        )
-        return bool(started and outcome["ok"])
-
     def _can_edit(self):
         return bool(
             self.ctx.ui.is_project_active()
@@ -4528,37 +4332,6 @@ class ItemViewerFeature(TaskRunnerMixin):
             and self._tab_id
             and self.ctx.documents.has_resolved_document(self._tab_id)
         )
-
-    def _field_line(self, tab_id, section, key):
-        """Номер строки поля по уже показанной проекции предмета."""
-        entry = self._known_entry(tab_id, section)
-        if entry is None:
-            entry = self._entry_by_section.get(str(section or "").lower())
-        if entry is None:
-            return 0
-        wanted = str(key or "").lower()
-        for field in entry.fields:
-            if field.key.lower() == wanted:
-                return int(field.line_number or 0)
-        return 0
-
-    @staticmethod
-    def _entry_field_line(entry, key):
-        """Номер строки поля в уже показанной проекции предмета."""
-        if entry is None:
-            return 0
-        wanted = str(key or "").lower()
-        for field in tuple(getattr(entry, "fields", ()) or ()):
-            if str(field.key).lower() == wanted:
-                return int(getattr(field, "line_number", 0) or 0)
-        return 0
-
-    def _field_line(self, tab_id, section, key):
-        """Номер строки поля по уже показанной проекции предмета."""
-        entry = self._known_entry(tab_id, section)
-        if entry is None:
-            entry = self._entry_by_section.get(str(section or "").lower())
-        return self._entry_field_line(entry, key)
 
     def _queue_field_change(
         self,
@@ -4571,22 +4344,11 @@ class ItemViewerFeature(TaskRunnerMixin):
     ):
         """Поставить одиночную правку/переименование поля в очередь SDK.
 
-        Если строка поля уже известна из карточки, правится ровно одна
-        строка resolved-документа. При неизвестном адресе используется
-        правка по секции и ключу — без полного разбора в UI-потоке.
+        Любая правка поля — это семантическое изменение (``section``/``key``),
+        а не сырая правка строки: impact-анализ наследования и режим проекта
+        выполняет платформенный конвейер ``ctx.documents``.
         """
-        lookup_key = key if old_key is None else old_key
-        line_number = self._field_line(tab_id, section, lookup_key)
-        if line_number > 0:
-            job = {
-                "kind": "line",
-                "line_number": line_number,
-                "tab_id": str(tab_id or ""),
-                "section": str(section or ""),
-                "key": str(key or ""),
-                "value": str(value),
-            }
-        elif old_key is None:
+        if old_key is None:
             job = {
                 "kind": "field",
                 "tab_id": str(tab_id or ""),
@@ -4609,6 +4371,16 @@ class ItemViewerFeature(TaskRunnerMixin):
         """Поставить правку поля в общую очередь SDK, не блокируя UI."""
         return self._queue_field_change(tab_id, section, key, value)
 
+    def _delete_field(self, tab_id, section, key):
+        """Удалить поле через ту же платформенную очередь SDK."""
+        job = {
+            "kind": "delete",
+            "tab_id": str(tab_id or ""),
+            "section": str(section or ""),
+            "key": str(key or ""),
+        }
+        return self._queue_field_edit(job)
+
     def _rename_field(self, tab_id, section, old_key, new_key, value):
         """Поставить переименование поля в общую очередь SDK."""
         return self._queue_field_change(
@@ -4628,28 +4400,27 @@ class ItemViewerFeature(TaskRunnerMixin):
         """
         tab_id = job.get("tab_id", "")
         section = job.get("section", "")
-        key = job.get("key", "")
         try:
-            if job.get("kind") == "line":
-                new_line = "%s = %s" % (
-                    job.get("key", ""),
-                    job.get("value", ""),
-                )
-                started = self.ctx.documents.apply_resolved_line_edit_async(
-                    tab_id,
-                    "replace",
-                    int(job.get("line_number", 0)),
-                    new_line,
-                    section=section,
-                    on_done=done,
-                )
-            elif job.get("kind") == "rename":
+            if job.get("kind") == "rename":
                 started = self.ctx.documents.rename_resolved_field_async(
                     tab_id,
                     section,
                     job.get("key", ""),
                     job.get("new_key", ""),
                     job.get("value", ""),
+                    on_done=done,
+                )
+            elif job.get("kind") == "delete":
+                started = self.ctx.documents.apply_resolved_edits_async(
+                    tab_id,
+                    (
+                        ResolvedFieldEdit(
+                            section,
+                            job.get("key", ""),
+                            "delete",
+                            "",
+                        ),
+                    ),
                     on_done=done,
                 )
             else:
@@ -4729,6 +4500,11 @@ class ItemViewerFeature(TaskRunnerMixin):
                 "Не удалось переименовать поле %s в секции [%s]."
                 % (job.get("key", ""), job.get("section", ""))
             )
+        elif job.get("kind") == "delete":
+            self.ctx.ui.show_error(
+                "Не удалось удалить поле %s в секции [%s]."
+                % (job.get("key", ""), job.get("section", ""))
+            )
         else:
             self.ctx.ui.show_error(
                 "Не удалось изменить поле %s в секции [%s]."
@@ -4778,7 +4554,7 @@ class ItemViewerFeature(TaskRunnerMixin):
         def work(_log):
             entry = known_entry
             if entry is None:
-                entry = self.ctx.items.item_entry(tab_id, section)
+                entry = self.domain.item_entry(tab_id, section)
             if entry is None:
                 return {
                     "error": "Секция [%s] не является предметом." % section
@@ -4809,7 +4585,7 @@ class ItemViewerFeature(TaskRunnerMixin):
             if context is not None and not owned:
                 project_name, scan_dir = context
                 try:
-                    xml_path = self.ctx.items.item_text_edit_path(
+                    xml_path = self.domain.item_text_edit_path(
                         entry,
                         field,
                         project_name,
@@ -4827,7 +4603,7 @@ class ItemViewerFeature(TaskRunnerMixin):
 
                 current = self.ctx.documents.read_effective_text(xml_path).text
                 try:
-                    plan = self.ctx.items.plan_item_text_edit(
+                    plan = self.domain.plan_item_text_edit(
                         entry,
                         field,
                         value,
@@ -4860,7 +4636,7 @@ class ItemViewerFeature(TaskRunnerMixin):
                 }
 
             current = self.ctx.documents.read_effective_text(path).text
-            updated = self.ctx.items.edit_localization_text(
+            updated = self.domain.edit_localization_text(
                 current,
                 key,
                 str(value or ""),
@@ -5180,12 +4956,10 @@ class ItemViewerFeature(TaskRunnerMixin):
                     return
                 process(index + 1)
 
-            # Если строка поля уже известна из карточки, правим её
-            # точечно: не строим LTX-индекс на весь system.ltx.
-            line_number = self._entry_field_line(job.get("entry"), key)
+            # Поле переводится на новый ключ семантической правкой поля:
+            # impact/наследование и режим проекта считает платформа.
             field_job = {
-                "kind": "line" if line_number > 0 else "field",
-                "line_number": line_number,
+                "kind": "field",
                 "tab_id": job["tab_id"],
                 "section": job.get("section", ""),
                 "key": key,
@@ -5211,28 +4985,6 @@ class ItemViewerFeature(TaskRunnerMixin):
             return
         job["finished"] = True
         self._set_save_busy(job, False)
-
-    def _refresh_item_text(self, tab_id, section):
-        self._request_entry_refresh(tab_id, section)
-
-    def _replace_line(self, tab_id, line_number, new_line):
-        return self._start_line_edit(
-            tab_id,
-            "replace",
-            line_number,
-            new_line=new_line,
-        )
-
-    def _delete_line(self, tab_id, line_number):
-        return self._start_line_edit(tab_id, "delete", line_number)
-
-    def _insert_line(self, tab_id, line_number, new_line):
-        return self._start_line_edit(
-            tab_id,
-            "insert",
-            line_number,
-            new_line=new_line,
-        )
 
     def _open_text_source(self, source):
         """Открыть XML-файл на строке объявления строки локализации."""
@@ -5284,7 +5036,7 @@ class ItemViewerFeature(TaskRunnerMixin):
         outcome = {"ok": True}
 
         def work(_log):
-            item_path, xml_path = self.ctx.items.creation_paths(
+            item_path, xml_path = self.domain.creation_paths(
                 scan_dir,
                 project_name,
             )
@@ -5302,13 +5054,13 @@ class ItemViewerFeature(TaskRunnerMixin):
             )
 
             try:
-                plan = self.ctx.items.plan_item_creation(
+                plan = self.domain.plan_item_creation(
                     item_text,
                     xml_text,
                     known_sections,
                     section,
                     parent,
-                    self.ctx.items.parent_fields(catalog, parent),
+                    self.domain.parent_fields(catalog, parent),
                     project_name,
                 )
             except ValueError as exc:
@@ -5846,11 +5598,9 @@ class ItemCardView(QWidget):
         get_entry,
         get_image,
         can_edit,
-        on_replace_line=None,
-        on_delete_line=None,
-        on_insert_line=None,
         on_field_edit=None,
         on_field_rename=None,
+        on_field_delete=None,
         on_text_edit=None,
         on_go_to_line=None,
         on_save=None,
@@ -5882,11 +5632,9 @@ class ItemCardView(QWidget):
         self._get_entry = get_entry
         self._get_image = get_image
         self._can_edit = can_edit or (lambda: False)
-        self._on_replace_line = on_replace_line
-        self._on_delete_line = on_delete_line
-        self._on_insert_line = on_insert_line
         self._on_field_edit = on_field_edit
         self._on_field_rename = on_field_rename
+        self._on_field_delete = on_field_delete
         self._on_text_edit = on_text_edit
         self._on_go_to_line = on_go_to_line
         self._on_save = on_save
@@ -6696,8 +6444,10 @@ class ItemCardView(QWidget):
         if new_key == field.key and new_value == field.value:
             return
 
-        new_line = "%s = %s" % (new_key, new_value)
-        if new_key != field.key and self._on_field_rename is not None:
+        if new_key != field.key:
+            if self._on_field_rename is None:
+                self.refresh()
+                return
             if not self._on_field_rename(
                 self._entry.section,
                 field.key,
@@ -6709,21 +6459,14 @@ class ItemCardView(QWidget):
                 self._schedule_after_field_change()
             return
 
-        if new_key == field.key and self._on_field_edit is not None:
-            if not self._on_field_edit(
-                self._entry.section,
-                new_key,
-                new_value,
-            ):
-                self.refresh()
-            else:
-                self._schedule_after_field_change()
-            return
-
-        if self._on_replace_line is None:
+        if self._on_field_edit is None:
             self.refresh()
             return
-        if not self._on_replace_line(int(field.line_number), new_line):
+        if not self._on_field_edit(
+            self._entry.section,
+            new_key,
+            new_value,
+        ):
             self.refresh()
         else:
             self._schedule_after_field_change()
@@ -6821,10 +6564,10 @@ class ItemCardView(QWidget):
         go_action = menu.addAction("Перейти к строке")
         go_action.setEnabled(line > 0)
 
-        add_action = menu.addAction("Добавить строку под")
+        add_action = menu.addAction("Добавить поле в секцию")
         add_action.setEnabled(editable and line > 0)
 
-        delete_action = menu.addAction("Удалить строку")
+        delete_action = menu.addAction("Удалить поле")
         delete_action.setEnabled(editable and field.line_number > 0)
 
         chosen = menu.exec_(
@@ -6836,7 +6579,7 @@ class ItemCardView(QWidget):
         elif chosen is go_action and line > 0:
             self._go_to_line(line)
         elif chosen is add_action and line > 0:
-            self._add_line_under(entry, field, line)
+            self._add_field(entry, field)
         elif chosen is delete_action and field.line_number > 0:
             self._delete_selected_line(entry, field)
 
@@ -6844,38 +6587,57 @@ class ItemCardView(QWidget):
         if self._on_go_to_line is not None:
             self._on_go_to_line(int(line_number))
 
-    def _add_line_under(self, entry, field, line_number):
+    @staticmethod
+    def _parse_added_field(text):
+        """Разобрать ``key = value`` канонической SDK-проекцией парсера."""
+        parsed = parse_key_line(str(text or "").strip())
+        if parsed is None:
+            return None
+        operation, key, raw_value, has_value = parsed
+        key = str(key or "").strip()
+        if (
+            str(operation or "").lower() != "set"
+            or not has_value
+            or not key
+        ):
+            return None
+        value, _inside = parse_value(raw_value)
+        return key, "" if value is None else str(value)
+
+    def _add_field(self, entry, field):
         text, ok = QInputDialog.getText(
             self,
-            "Добавить строку под",
-            "Строка LTX:",
+            "Добавить поле в секцию",
+            "Поле LTX:",
             text="",
         )
         if not ok:
             return
 
-        text = str(text).rstrip("\r\n")
+        text = str(text or "").rstrip("\r\n")
         if not text.strip():
             return
 
-        if "=" not in text:
+        parsed = self._parse_added_field(text)
+        if parsed is None:
             QMessageBox.warning(
                 self,
-                "Строка LTX",
-                "Введите строку вида: ключ = значение",
+                "Поле LTX",
+                "Введите поле вида: ключ = значение",
             )
             return
+        key, value = parsed
 
-        if self._on_insert_line is None:
+        if self._on_field_edit is None:
             return
-        if self._on_insert_line(int(line_number), text):
-            self.refresh()
+        if self._on_field_edit(entry.section, key, value):
+            self._schedule_after_field_change()
 
     def _delete_selected_line(self, entry, field):
-        if self._on_delete_line is None:
+        if self._on_field_delete is None:
             return
-        if self._on_delete_line(int(field.line_number)):
-            self.refresh()
+        if self._on_field_delete(entry.section, str(field.key)):
+            self._schedule_after_field_change()
 
     def _save(self):
         if self._on_save is not None:
@@ -6973,11 +6735,9 @@ class ItemViewerWindow(QDialog):
         on_refresh=None,
         on_closed=None,
         can_edit=None,
-        on_replace_line=None,
-        on_delete_line=None,
-        on_insert_line=None,
         on_field_edit=None,
         on_field_rename=None,
+        on_field_delete=None,
         on_text_edit=None,
         on_go_to_line=None,
         on_save=None,
@@ -7015,11 +6775,9 @@ class ItemViewerWindow(QDialog):
         self._on_refresh = on_refresh
         self._on_closed = on_closed
         self._can_edit = can_edit or (lambda: False)
-        self._on_replace_line = on_replace_line
-        self._on_delete_line = on_delete_line
-        self._on_insert_line = on_insert_line
         self._on_field_edit = on_field_edit
         self._on_field_rename = on_field_rename
+        self._on_field_delete = on_field_delete
         self._on_text_edit = on_text_edit
         self._on_go_to_line = on_go_to_line
         self._on_save = on_save
@@ -7255,11 +7013,9 @@ class ItemViewerWindow(QDialog):
             get_entry=self._live_entry,
             get_image=self._image_for,
             can_edit=self._can_edit,
-            on_replace_line=self._on_replace_line,
-            on_delete_line=self._on_delete_line,
-            on_insert_line=self._on_insert_line,
             on_field_edit=self._on_field_edit,
             on_field_rename=self._on_field_rename,
+            on_field_delete=self._on_field_delete,
             on_text_edit=self._on_text_edit,
             on_go_to_line=self._on_go_to_line,
             on_save=self._on_save,

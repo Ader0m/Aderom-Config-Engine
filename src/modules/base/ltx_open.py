@@ -4,7 +4,7 @@
 from pathlib import Path
 
 from sdk import FileOpenHandler, RawTextMetadata
-from sdk.features.documents import make_tab_id
+from sdk.features.documents import ResolvedLtxResult, make_tab_id
 
 from .tasks import TaskRunnerMixin
 
@@ -109,9 +109,11 @@ class LtxFileOpener(TaskRunnerMixin):
         """Метаданные сырого просмотра; текст читает платформа.
 
         Для ``mod_*`` добавляется шапка DLTX-патча, для остальных —
-        шапка сырого файла. Патч можно править в проекте, обычный
-        сырой файл только для чтения. Обработчик не читает файл и не
-        показывает вкладку: показ идёт через ``ctx.ui.show_raw_text``.
+        шапка исходного файла. Сырой LTX редактируется в черновике
+        активного проекта; без проекта вкладка остаётся только для
+        чтения через общий ``can_edit_documents()``. Обработчик не читает
+        файл и не показывает вкладку: показ идёт через
+        ``ctx.ui.show_raw_text``.
         """
         path = Path(path)
         is_patch = path.name.lower().startswith("mod_")
@@ -120,7 +122,7 @@ class LtxFileOpener(TaskRunnerMixin):
         return RawTextMetadata(
             title=title,
             tab_id=make_tab_id("raw", rel),
-            readonly=not is_patch,
+            readonly=False,
             notice="\n".join(header).strip(),
         )
 
@@ -129,11 +131,11 @@ class LtxFileOpener(TaskRunnerMixin):
         if not is_patch:
             return [
                 "; ═══════════════════════════════════════════════════════════",
-                ";                СЫРОЙ ФАЙЛ (БЕЗ РЕЗОЛВА)",
+                ";                СЫРОЙ ФАЙЛ (РЕДАКТИРУЕМЫЙ)",
                 "; ═══════════════════════════════════════════════════════════",
                 "; Файл: %s" % rel,
                 "; Это исходный файл без include, DLTX и итоговых значений.",
-                "; Итоговые значения: откройте %s обычным открытием." % rel,
+                "; Итоговые значения: откройте %s двойным кликом." % rel,
                 "; ═══════════════════════════════════════════════════════════",
                 "",
             ], "[Raw]%s" % rel
@@ -148,7 +150,7 @@ class LtxFileOpener(TaskRunnerMixin):
             "; ═══════════════════════════════════════════════════════════",
             "; Файл: %s" % rel,
             "; Тип: Патч (не загружается отдельно движком)",
-            "; Правка сохраняется полной заменой файла.",
+            "; Правка в проекте идёт в черновик полной заменой файла.",
         ]
         if root is not None:
             header += [
@@ -190,13 +192,14 @@ class LtxFileOpener(TaskRunnerMixin):
 
         def work(log):
             # ВАЖНО: именно assemble_resolved, а не assemble_text —
-            # он возвращает кортеж (text, line_sources)
+            # он возвращает текст, источники и семантическую модель секций.
             return self.ctx.services.assemble_resolved(
                 path,
                 forest,
                 config_dir,
                 log=log,
                 overlay=overlay,
+                include_sections=True,
             )
 
         def start_error(exc):
@@ -236,7 +239,13 @@ class LtxFileOpener(TaskRunnerMixin):
             )
             return
 
-        text, line_sources = result
+        if isinstance(result, ResolvedLtxResult):
+            text = result.text
+            line_sources = result.line_sources
+            sections = tuple(result.sections or ())
+        else:
+            text, line_sources = result
+            sections = ()
         rel = self._relative(path)
 
         # Уникальный tab_id — чтобы можно было держать несколько резолвов открытыми
@@ -250,6 +259,7 @@ class LtxFileOpener(TaskRunnerMixin):
             line_number=line_number,
             request_id=request_id or None,
             document_format="ltx",
+            sections=sections,
         )
         self.ctx.ui.set_status("Открыт резолв: %s" % rel, 5000)
         self.ctx.ui.log("Резолв готов: %s" % rel)

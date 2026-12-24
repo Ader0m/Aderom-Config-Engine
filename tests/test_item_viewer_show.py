@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import time
 
 from tests.support import SRC  # noqa: F401
+from tests.item_domain_support import make_viewer_feature
 
 from tests.qt_support import qapp
 from sdk.features.items import ItemCatalog, ItemEntry, ItemField, ItemSection
@@ -41,6 +42,7 @@ class _Events:
 class _Ui:
     def __init__(self):
         self.ensured = []
+        self.ensured_sections = []
         self.prebuild_ensures = []
         self.prebuild_waits = []
         self.retained = []
@@ -74,8 +76,8 @@ class _Ui:
         return "system.ltx"
 
     def assemble_resolved(self, root, forest, config_dir, log=None,
-                          overlay=None):
-        self.assemble_calls.append((Path(root), overlay))
+                          overlay=None, include_sections=False):
+        self.assemble_calls.append((Path(root), overlay, bool(include_sections)))
         if self.assemble_by_overlay is not None:
             key = getattr(overlay, "revision_token", "")
             if key in self.assemble_by_overlay:
@@ -120,8 +122,11 @@ class _Ui:
         original_text,
         current_text,
         line_sources=(),
+        line_edit=None,
+        sections=(),
     ):
         self.ensured.append((tab_id, Path(root_path), current_text))
+        self.ensured_sections.append(tuple(sections or ()))
         return True
 
     def retain_resolved_document(self, tab_id):
@@ -265,7 +270,7 @@ class ItemViewerShowTest(unittest.TestCase):
         session = _Session()
         session.has_tree = False
         session.forest = None
-        feature = ItemViewerFeature(ctx, session)
+        feature = make_viewer_feature(ctx, session)
         try:
             feature.show()
 
@@ -288,7 +293,7 @@ class ItemViewerShowTest(unittest.TestCase):
 
     def test_catalog_work_waits_for_prebuild_without_starting_it(self):
         ctx = _Ctx()
-        feature = ItemViewerFeature(ctx, _Session())
+        feature = make_viewer_feature(ctx, _Session())
         try:
             feature.show()
 
@@ -305,7 +310,7 @@ class ItemViewerShowTest(unittest.TestCase):
     def test_depends_on_active_prebuild(self):
         ctx = _Ctx()
         ctx.tasks = _WaitingTasks(("vfs.prebuild",))
-        feature = ItemViewerFeature(ctx, _Session())
+        feature = make_viewer_feature(ctx, _Session())
         try:
             feature.show()
 
@@ -319,7 +324,7 @@ class ItemViewerShowTest(unittest.TestCase):
     def test_show_waits_for_rebuild_even_with_old_tree(self):
         ctx = _Ctx()
         ctx.tasks = _WaitingTasks(("vfs.rebuild",))
-        feature = ItemViewerFeature(ctx, _Session())
+        feature = make_viewer_feature(ctx, _Session())
         try:
             feature.show()
 
@@ -338,7 +343,7 @@ class ItemViewerShowTest(unittest.TestCase):
     def test_show_keeps_waiting_status_while_vfs_rebuild_runs(self):
         ctx = _Ctx()
         ctx.tasks = _WaitingTasks(("vfs.rebuild",))
-        feature = ItemViewerFeature(ctx, _Session())
+        feature = make_viewer_feature(ctx, _Session())
         try:
             feature.show()
 
@@ -354,7 +359,7 @@ class ItemViewerShowTest(unittest.TestCase):
 
     def test_show_sets_catalog_status_without_vfs_wait(self):
         ctx = _Ctx()
-        feature = ItemViewerFeature(ctx, _Session())
+        feature = make_viewer_feature(ctx, _Session())
         try:
             feature.show()
 
@@ -370,7 +375,7 @@ class ItemViewerShowTest(unittest.TestCase):
     def test_show_does_not_duplicate_active_catalog(self):
         ctx = _Ctx()
         ctx.tasks = _WaitingTasks(("items.catalog",))
-        feature = ItemViewerFeature(ctx, _Session())
+        feature = make_viewer_feature(ctx, _Session())
         try:
             feature.show()
 
@@ -383,7 +388,7 @@ class ItemViewerShowTest(unittest.TestCase):
 
     def test_refresh_theme_updates_window_and_cards(self):
         ctx = _Ctx()
-        feature = ItemViewerFeature(ctx, _Session())
+        feature = make_viewer_feature(ctx, _Session())
         try:
             feature.show()
             calls = []
@@ -406,8 +411,9 @@ class ItemViewerShowTest(unittest.TestCase):
             saved_text="[item]\nkind = i_food\n",
             original_text="[item]\nkind = i_food\n",
             line_sources=(None, None),
+            sections=(),
         )
-        feature = ItemViewerFeature(ctx, _Session())
+        feature = make_viewer_feature(ctx, _Session())
         try:
             feature.show()
 
@@ -421,7 +427,7 @@ class ItemViewerShowTest(unittest.TestCase):
 
     def test_show_builds_catalog_and_creates_window(self):
         ctx = _Ctx()
-        feature = ItemViewerFeature(ctx, _Session())
+        feature = make_viewer_feature(ctx, _Session())
         try:
             feature.show()
 
@@ -459,7 +465,7 @@ class ItemViewerShowTest(unittest.TestCase):
             self.assertFalse(hasattr(module, name), name)
 
         ctx = _Ctx()
-        feature = ItemViewerFeature(ctx, _Session())
+        feature = make_viewer_feature(ctx, _Session())
         try:
             self.assertFalse(
                 hasattr(ctx.ui, "ensure_resolved_document")
@@ -488,7 +494,7 @@ class ItemViewerReopenTest(unittest.TestCase):
         ctx = _Ctx()
         ctx.tasks = _CountingTasks()
         ctx.events = _Events()
-        return ctx, ItemViewerFeature(ctx, _Session())
+        return ctx, make_viewer_feature(ctx, _Session())
 
     def test_reopen_shows_existing_window_without_rebuild(self):
         ctx, feature = self._feature()
@@ -665,7 +671,7 @@ class ProjectSwitchRebindTest(unittest.TestCase):
     def _feature(self):
         ctx = _Ctx()
         ctx.events = _Events()
-        return ctx, ItemViewerFeature(ctx, _Session())
+        return ctx, make_viewer_feature(ctx, _Session())
 
     def test_project_created_after_show_rebinds_root_document(self):
         ctx, feature = self._feature()
@@ -721,7 +727,7 @@ class ProjectSwitchRebindTest(unittest.TestCase):
             ctx.ui.document = None
 
         bus.subscribe(Events.PROJECT_CHANGED, platform_changed)
-        feature = ItemViewerFeature(ctx, _Session())
+        feature = make_viewer_feature(ctx, _Session())
         try:
             feature.show()
             ctx.ui.ensured.clear()
@@ -870,7 +876,7 @@ class ProjectSwitchRebindTest(unittest.TestCase):
             "old": ("[item]\nkind = i_old\n", (None, None)),
             "new": ("[item]\nkind = i_new\n", (None, None)),
         }
-        feature = ItemViewerFeature(ctx, _Session())
+        feature = make_viewer_feature(ctx, _Session())
         try:
             feature.show()
             self.assertEqual(len(ctx.tasks.calls), 1)

@@ -144,7 +144,7 @@ class _ApiCase(unittest.TestCase):
         self.first.parent.mkdir(parents=True)
         self.first.write_text("[a]\nx = 0\n", encoding="cp1251")
         self.second.write_text("[b]\ny = 0\n", encoding="cp1251")
-        self.api._forest = object()
+        self.api.workspace.set_forest(object())
 
     def tearDown(self):
         self.window.editor.close()

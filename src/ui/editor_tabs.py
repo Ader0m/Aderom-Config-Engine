@@ -24,6 +24,7 @@ from .editor import CodeEditor, ResolvedView
 log = logging.getLogger(__name__)
 DEFAULT_TAB_ID = "ui.editor"
 MISSING_OWNER_MESSAGE = "Не обнаружен плагин-владелец вкладки"
+READONLY_TAG = "[read-only]"
 
 
 class MissingOwnerTab(QWidget):
@@ -60,6 +61,7 @@ class EditorTabs(QTabWidget):
         self._process_executor = process_executor
         self._tab_ids = {}
         self._tab_owners = {}
+        self._tab_titles = {}
         self._tab_source_paths = {}
         self._tab_close_policies = {}
         self._tab_dirty = set()
@@ -98,7 +100,6 @@ class EditorTabs(QTabWidget):
             lexer_operation=self._lexer_operation,
             process_executor=self._process_executor,
         )
-        editor.set_editable(self._can_edit())
         editor.content_changed.connect(
             lambda text, e=editor: self._on_editor_changed(e, text)
         )
@@ -113,6 +114,10 @@ class EditorTabs(QTabWidget):
 
     def _ensure_default_tab(self):
         if self._default_editor is not None:
+            self._apply_tab_editable(
+                DEFAULT_TAB_ID,
+                self._default_editor,
+            )
             return self._default_editor
 
         editor = self._create_editor()
@@ -131,12 +136,20 @@ class EditorTabs(QTabWidget):
             )
             return None
         if isinstance(existing, CodeEditor):
+            self._apply_tab_editable(tab_id, existing)
             return existing
+        was_invalidated = tab_id in self._tab_invalidated
+        reason = ""
         if existing is not None:
+            index = self.indexOf(existing)
+            if was_invalidated and index >= 0:
+                reason = self.tabToolTip(index)
             self.close_tab(tab_id)
 
         editor = self._create_editor()
         self._add_tab(tab_id, title, editor, owner)
+        if was_invalidated:
+            self.set_tab_invalidated(tab_id, True, reason)
         return editor
 
     # -------------------------------------------------- проект и черновик
@@ -172,15 +185,11 @@ class EditorTabs(QTabWidget):
         if index < 0:
             return False
 
-        title = self.tabText(index)
         if dirty:
-            if not title.startswith("* "):
-                self.setTabText(index, "* " + title)
             self._tab_dirty.add(str(tab_id))
         else:
-            if title.startswith("* "):
-                self.setTabText(index, title[2:])
             self._tab_dirty.discard(str(tab_id))
+        self._refresh_tab_title(str(tab_id))
         return True
 
     def mark_tab_clean(self, tab_id, text=None):
@@ -196,12 +205,31 @@ class EditorTabs(QTabWidget):
             self.set_tab_dirty(tab_id, False)
         return result is not False
 
+    def _apply_tab_editable(self, tab_id, widget=None, editable=None):
+        """Единая политика редактируемости вкладки.
+
+        Учитывает общий ``_can_edit()``, явный запрос и ``_tab_invalidated``:
+        пока вкладка инвалидирована, она обязана оставаться read-only
+        независимо от ``show_text``/``open_file``/повторного ``open_tab``.
+        Исходный readonly-режим содержимого хранит сам виджет.
+        """
+        tab_id = str(tab_id or "")
+        if widget is None:
+            widget = self._tab_ids.get(tab_id)
+        if widget is None:
+            return False
+        requested = self._can_edit() if editable is None else bool(editable)
+        effective = bool(requested) and tab_id not in self._tab_invalidated
+        setter = getattr(widget, "set_editable", None)
+        if callable(setter):
+            setter(effective)
+        self._refresh_tab_title(tab_id)
+        return effective
+
     def set_editable(self, editable):
         """Применить режим редактирования ко всем текстовым вкладкам."""
-        for widget in self._tab_ids.values():
-            setter = getattr(widget, "set_editable", None)
-            if callable(setter):
-                setter(editable)
+        for tab_id, widget in list(self._tab_ids.items()):
+            self._apply_tab_editable(tab_id, widget, editable)
 
     def set_busy(self, busy):
         """Показать/снять «часики» загрузки проекта на всех вкладках.
@@ -286,6 +314,7 @@ class EditorTabs(QTabWidget):
                 index,
                 self._invalidated_tooltips.pop(tab_id, ""),
             )
+        self._apply_tab_editable(tab_id, widget)
         return True
 
     def is_tab_invalidated(self, tab_id):
@@ -411,24 +440,62 @@ class EditorTabs(QTabWidget):
             if isinstance(widget, CodeEditor)
         }
 
-    def reload_path(self, path, text, baseline_text=None, change_ranges=None):
-        """Перечитать открытую вкладку файла из проекта."""
-        path = str(path)
-        for widget in self._tab_ids.values():
+    def reload_path(
+        self,
+        path,
+        text,
+        baseline_text=None,
+        change_ranges=None,
+        *,
+        skip_pending=False,
+        preserve_change_ranges=False,
+    ):
+        """Перечитать открытую вкладку файла из проекта.
+
+        Режим содержимого (readonly/уведомление/заголовок/насечки)
+        сохраняется: raw-вкладка не становится черновиком от перезагрузки
+        после создания проекта. ``skip_pending`` не перетирает активный
+        ввод, а ``preserve_change_ranges`` удерживает прежнюю карту
+        изменённых строк, пока app не пересчитает новую.
+        """
+        target = Path(path)
+        text = str(text or "")
+        reloaded = 0
+        for tab_id, widget in list(self._tab_ids.items()):
             if not isinstance(widget, CodeEditor):
                 continue
-            if str(widget.current_file) != path:
+            if not widget.current_file:
                 continue
-            widget.open_file(
-                path,
-                text=text,
-                baseline_text=(
-                    widget.change_baseline_text
-                    if baseline_text is None
-                    else baseline_text
-                ),
-                change_ranges=change_ranges,
+            if Path(widget.current_file) != target:
+                continue
+            if skip_pending and widget.has_pending:
+                continue
+            if widget.text() == text:
+                continue
+            state = widget.session_state()
+            label = state.get("label") or target.name
+            notice = state.get("notice") or None
+            effective_baseline = (
+                widget.change_baseline_text
+                if baseline_text is None
+                else baseline_text
             )
+            effective_ranges = change_ranges
+            if effective_ranges is None and preserve_change_ranges:
+                effective_ranges = widget.change_ranges
+            widget.show_text(
+                text,
+                label,
+                readonly=bool(state.get("readonly", False)),
+                source_path=str(target),
+                syntax=True,
+                notice=notice,
+                baseline_text=effective_baseline,
+                change_ranges=effective_ranges,
+            )
+            self._refresh_tab_title(tab_id)
+            reloaded += 1
+        return reloaded
 
     def set_change_ranges(self, path, ranges):
         """Применить готовую карту изменений к открытой вкладке пути.
@@ -514,9 +581,14 @@ class EditorTabs(QTabWidget):
             if tab_id is None:
                 continue
 
-            title = self.tabText(index)
-            if title.startswith("* "):
-                title = title[2:]
+            title = self._tab_titles.get(tab_id)
+            if title is None:
+                title = self.tabText(index)
+                if title.startswith("* "):
+                    title = title[2:]
+                prefix = READONLY_TAG + " "
+                if title.startswith(prefix):
+                    title = title[len(prefix):]
 
             source_path = self._tab_source_paths.get(tab_id)
             if source_path is None:
@@ -591,13 +663,15 @@ class EditorTabs(QTabWidget):
 
     def set_tab_title(self, tab_id, title, tooltip=None):
         """Установить заголовок (и подсказку) вкладки по id."""
-        widget = self._tab_ids.get(str(tab_id or ""))
+        tab_id = str(tab_id or "")
+        widget = self._tab_ids.get(tab_id)
         if widget is None:
             return False
         index = self.indexOf(widget)
         if index < 0:
             return False
-        self.setTabText(index, str(title))
+        self._tab_titles[tab_id] = str(title)
+        self._refresh_tab_title(tab_id)
         if tooltip is not None:
             self.setTabToolTip(index, str(tooltip))
         return True
@@ -655,11 +729,16 @@ class EditorTabs(QTabWidget):
             # Виджет переиспользуется, но вкладка всё равно становится
             # текущей — это тоже состоявшееся открытие.
             index = self.indexOf(widget)
-            self.setTabText(index, title)
+            self._tab_titles[tab_id] = str(title)
+            self._tab_source_paths[tab_id] = source_path
+            self._refresh_tab_title(tab_id)
             self.setCurrentIndex(index)
             if owner:
                 self._tab_owners[tab_id] = str(owner)
-            self._tab_source_paths[tab_id] = source_path
+            if tab_id in self._tab_invalidated:
+                self._apply_tab_editable(tab_id, widget)
+            else:
+                self._refresh_tab_title(tab_id)
             self._publish(Events.UI_TAB_OPENED, tab_id)
             self._publish_file_opened(
                 source_path,
@@ -668,11 +747,24 @@ class EditorTabs(QTabWidget):
             )
             return True
 
+        was_invalidated = tab_id in self._tab_invalidated
+        invalidated_reason = ""
         if existing is not None:
+            if was_invalidated:
+                index = self.indexOf(existing)
+                if index >= 0:
+                    invalidated_reason = self.tabToolTip(index)
             self.close_tab(tab_id)
 
         self._add_tab(tab_id, title, widget, owner)
         self._tab_source_paths[tab_id] = source_path
+        if was_invalidated:
+            self.set_tab_invalidated(
+                tab_id,
+                True,
+                invalidated_reason,
+            )
+        self._refresh_tab_title(tab_id)
         self._publish(Events.UI_TAB_OPENED, tab_id)
         self._publish_file_opened(
             source_path,
@@ -737,6 +829,7 @@ class EditorTabs(QTabWidget):
                 log.exception("Не удалось зафиксировать текст вкладки")
         self._tab_ids.pop(tab_id, None)
         self._tab_owners.pop(tab_id, None)
+        self._tab_titles.pop(tab_id, None)
         self._tab_source_paths.pop(tab_id, None)
         self._tab_close_policies.pop(tab_id, None)
         self._tab_dirty.discard(tab_id)
@@ -821,12 +914,6 @@ class EditorTabs(QTabWidget):
     def current_tab_id(self):
         return self._tab_id_for_widget(self.currentWidget())
 
-    # -------------------------------------------------- совместимость с CodeEditor
-    @property
-    def current_file(self):
-        editor = self._active_editor()
-        return editor.current_file if editor is not None else None
-
     def open_file(self, file_path, text=None, request_id=0, baseline_text=None,
                   change_ranges=None):
         """Открыть файл в базовом редакторе.
@@ -837,7 +924,7 @@ class EditorTabs(QTabWidget):
         path = Path(file_path)
         editor = self._ensure_default_tab()
         self.setCurrentWidget(editor)
-        editor.set_editable(self._can_edit())
+        self._apply_tab_editable(DEFAULT_TAB_ID, editor)
         try:
             opened = editor.open_file(
                 file_path,
@@ -890,7 +977,7 @@ class EditorTabs(QTabWidget):
                 return False
             editor = self._ensure_default_tab()
             self.setCurrentWidget(editor)
-            editor.set_editable(self._can_edit())
+            self._apply_tab_editable(DEFAULT_TAB_ID, editor)
             editor.show_text(
                 text,
                 label,
@@ -914,7 +1001,7 @@ class EditorTabs(QTabWidget):
         if editor is None:
             return False
         self.setCurrentWidget(editor)
-        editor.set_editable(self._can_edit())
+        self._apply_tab_editable(tab_id, editor)
         editor.show_text(
             text,
             label,
@@ -953,9 +1040,10 @@ class EditorTabs(QTabWidget):
         if widget is None:
             return
         index = self.indexOf(widget)
-        self.setTabText(index, tab_text)
-        self.setTabToolTip(index, tooltip)
+        self._tab_titles[tab_id] = str(tab_text)
         self._tab_source_paths[tab_id] = source_path
+        self._refresh_tab_title(tab_id)
+        self.setTabToolTip(index, tooltip)
         self._publish(Events.UI_TAB_OPENED, tab_id)
         # Текст без source_path — не открытие файла: не подставляем
         # заголовок вместо пути и не будим отложенную навигацию.
@@ -992,15 +1080,56 @@ class EditorTabs(QTabWidget):
 
     # -------------------------------------------------- служебное
     def _add_tab(self, tab_id, title, widget, owner=None):
-        index = self.addTab(widget, title)
+        self._tab_titles[tab_id] = str(title)
+        index = self.addTab(widget, self._display_title(tab_id, widget))
         self._tab_ids[tab_id] = widget
         self._tab_owners[tab_id] = (
             PLATFORM_OWNER if not owner else str(owner)
         )
+        self._wire_editable_signal(tab_id, widget)
         self.setCurrentIndex(index)
         if self._busy:
             self._apply_busy(index)
+        if tab_id in self._tab_invalidated:
+            self._apply_tab_editable(tab_id, widget)
         return widget
+
+    def _wire_editable_signal(self, tab_id, widget):
+        if not isinstance(widget, (CodeEditor, ResolvedView)):
+            return
+        widget.editable_changed.connect(self._on_widget_editable_changed)
+
+    def _on_widget_editable_changed(self, _editable):
+        tab_id = self._tab_id_for_widget(self.sender())
+        if tab_id is not None:
+            self._refresh_tab_title(tab_id)
+
+    def _display_title(self, tab_id, widget):
+        """Заголовок вкладки: dirty-метка и ``[read-only]`` для документов."""
+        title = self._tab_titles.get(tab_id, "")
+        if isinstance(widget, (CodeEditor, ResolvedView)) and (
+            not widget.is_editable
+        ) and self._shows_readonly_tag(tab_id, title):
+            title = "%s %s" % (READONLY_TAG, title)
+        if tab_id in self._tab_dirty:
+            title = "* " + title
+        return title
+
+    def _shows_readonly_tag(self, tab_id, title):
+        if title.startswith("[Res]") or title.startswith("[Raw]"):
+            return True
+        return self._tab_source_paths.get(tab_id) is not None
+
+    def _refresh_tab_title(self, tab_id):
+        widget = self._tab_ids.get(tab_id)
+        if widget is None:
+            return
+        index = self.indexOf(widget)
+        if index < 0:
+            return
+        text = self._display_title(tab_id, widget)
+        if self.tabText(index) != text:
+            self.setTabText(index, text)
 
     def _owner_allows(self, tab_id, owner):
         """``None``/``<platform>`` — доверенный платформенный вызов."""

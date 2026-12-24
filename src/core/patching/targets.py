@@ -15,8 +15,8 @@ from pathlib import Path
 from typing import Iterable, Optional, Sequence, Tuple
 
 from core.cache.service import CacheService
-from core.tools.cache import ObjectCache, project_overlay_signature
-from core.tools.fs import forest_config_dir, normalize_path
+from core.tools.cache import project_overlay_signature
+from core.tools.fs import forest_config_dir, forest_rel_path, normalize_path
 from core.tools.paths import path_key
 from core.tools.text import safe_filename_component
 from core.patching.models import PatchTarget
@@ -303,25 +303,27 @@ class _PatchNamesCacheView:
             )
 
 
+def _configure_names_namespace(cache_service):
+    cache_service.configure_namespace(
+        PATCH_NAMES_NAMESPACE,
+        storage="memory",
+        max_entries=PATCH_NAMES_CACHE_MAX_ENTRIES,
+    )
+
+
 def configure_cache_service(cache_service):
     """Назначить общий ``CacheService`` для кэша имён патчей."""
     global _names_cache_service
     _names_cache_service = cache_service
     if cache_service is not None:
-        cache_service.register_backend(
-            PATCH_NAMES_NAMESPACE,
-            ObjectCache(max_entries=PATCH_NAMES_CACHE_MAX_ENTRIES),
-        )
+        _configure_names_namespace(cache_service)
 
 
 def _names_cache():
     global _names_cache_service
     if _names_cache_service is None:
         _names_cache_service = CacheService()
-        _names_cache_service.register_backend(
-            PATCH_NAMES_NAMESPACE,
-            ObjectCache(max_entries=PATCH_NAMES_CACHE_MAX_ENTRIES),
-        )
+        _configure_names_namespace(_names_cache_service)
     return _names_cache_service
 
 
@@ -445,10 +447,6 @@ def suggest_patch_mod_name(root_path) -> str:
     root = Path(root_path)
     return "ACE Patch - %s" % root.stem
 
-
-def unique_suffix(root_path, existing_names: Iterable[str] = ()) -> str:
-    """Суффикс, который не совпадает с существующими патчами и идёт после них."""
-    return choose_load_last_suffix(root_path, existing_names, "ace")
 
 
 def is_under(path: Path, parent: Path) -> bool:
@@ -598,13 +596,13 @@ def xml_relative_path(forest, source_path) -> Path:
     for path, candidate in rel_paths.items():
         if path_key(path) == source_key:
             return Path(str(candidate).replace("/", "\\"))
-    scan_dir = forest_scan_dir(forest)
-    if scan_dir is not None:
-        try:
-            return source.relative_to(scan_dir)
-        except ValueError:
-            pass
-    return Path(source.name)
+    return Path(
+        forest_rel_path(
+            forest,
+            source,
+            scan_dir=forest_scan_dir(forest),
+        ).replace("/", "\\")
+    )
 
 
 def xml_virtual_name(config_dir, path) -> str:

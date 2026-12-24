@@ -111,13 +111,24 @@ class DocumentApiAdapter:
             owner=self._owner,
         )
 
-    def apply_resolved_field_edit(self, tab_id, section, key, value):
+    def apply_resolved_field_edit(
+        self,
+        tab_id,
+        section,
+        key,
+        value,
+        *,
+        inheritance_mode=None,
+        blocking_value="",
+    ):
         return self._platform.apply_resolved_field_edit(
             tab_id,
             section,
             key,
             value,
             owner=self._owner,
+            inheritance_mode=inheritance_mode,
+            blocking_value=blocking_value,
         )
 
     def rename_resolved_field(
@@ -127,6 +138,9 @@ class DocumentApiAdapter:
         old_key,
         new_key,
         value,
+        *,
+        inheritance_mode=None,
+        blocking_value="",
     ):
         return self._platform.rename_resolved_field(
             tab_id,
@@ -135,6 +149,8 @@ class DocumentApiAdapter:
             new_key,
             value,
             owner=self._owner,
+            inheritance_mode=inheritance_mode,
+            blocking_value=blocking_value,
         )
 
     def apply_resolved_field_edit_async(
@@ -144,6 +160,9 @@ class DocumentApiAdapter:
         key,
         value,
         on_done=None,
+        *,
+        inheritance_mode=None,
+        blocking_value="",
     ):
         return self._platform.apply_resolved_field_edit_async(
             tab_id,
@@ -152,6 +171,8 @@ class DocumentApiAdapter:
             value,
             on_done=on_done,
             owner=self._owner,
+            inheritance_mode=inheritance_mode,
+            blocking_value=blocking_value,
         )
 
     def rename_resolved_field_async(
@@ -162,6 +183,9 @@ class DocumentApiAdapter:
         new_key,
         value,
         on_done=None,
+        *,
+        inheritance_mode=None,
+        blocking_value="",
     ):
         return self._platform.rename_resolved_field_async(
             tab_id,
@@ -171,6 +195,8 @@ class DocumentApiAdapter:
             value,
             on_done=on_done,
             owner=self._owner,
+            inheritance_mode=inheritance_mode,
+            blocking_value=blocking_value,
         )
 
     def apply_resolved_edits_async(
@@ -186,6 +212,20 @@ class DocumentApiAdapter:
             edits,
             on_done=on_done,
             on_progress=on_progress,
+            owner=self._owner,
+        )
+
+    def analyze_resolved_edits_async(
+        self,
+        tab_id,
+        edits,
+        *,
+        on_done=None,
+    ):
+        return self._platform.analyze_resolved_edits_async(
+            tab_id,
+            edits,
+            on_done=on_done,
             owner=self._owner,
         )
 
@@ -225,6 +265,7 @@ class DocumentApiAdapter:
         current_text,
         line_sources=(),
         line_edit=None,
+        sections=(),
     ):
         return self._platform.update_resolved_draft(
             tab_id,
@@ -235,6 +276,7 @@ class DocumentApiAdapter:
             line_sources,
             line_edit=line_edit,
             owner=self._owner,
+            sections=sections,
         )
 
     def sync_resolved_tab(self, tab_id, text, line_sources, root_path):
@@ -248,7 +290,7 @@ class DocumentApiAdapter:
 
     def open_resolved_tab(self, tab_id, title, text, line_sources, root_path,
                           line_number=None, request_id=None,
-                          document_format=None):
+                          document_format=None, sections=()):
         return bool(
             self._platform.open_resolved_tab(
                 tab_id,
@@ -260,6 +302,7 @@ class DocumentApiAdapter:
                 request_id=request_id,
                 document_format=document_format,
                 owner=self._owner,
+                sections=sections,
             )
         )
 

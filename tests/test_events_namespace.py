@@ -23,7 +23,6 @@ class EventsNamespaceTest(unittest.TestCase):
         self.assertEqual(namespace_of(Events.TREE_READY), "ui")
         self.assertEqual(namespace_of(Events.FILE_OPENED), "ui")
         self.assertEqual(namespace_of(Events.PROJECT_SAVED), "ui")
-        self.assertEqual(namespace_of(Events.ITEM_CARD_REQUESTED), "ui")
         self.assertEqual(namespace_of(Events.RESOLVED_DOCUMENT_CHANGED), "ui")
         self.assertEqual(namespace_of(Events.CLEAN_RUN_STARTED), "base")
         self.assertEqual(namespace_of(Events.CLEAN_RUN_FINISHED), "base")

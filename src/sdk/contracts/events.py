@@ -48,10 +48,8 @@ class Events:
     PROJECT_SETTINGS_CHANGED = "ui.project_settings_changed"
     # Платформа применила другую палитру (payload — Palette).
     UI_THEME_CHANGED = "ui.theme_changed"
-    # Изменился живой resolved-документ (payload — ResolvedDocumentChange).
+    # Изменился живой resolved-документ (payload — ResolvedDocumentChanged).
     RESOLVED_DOCUMENT_CHANGED = "ui.resolved_document_changed"
-    # Запрошено открытие карточки предмета по секции (payload — ItemCardRequest).
-    ITEM_CARD_REQUESTED = "ui.item_card_requested"
 
     # -------------------------------------------------- UI-факты
     # Публикуются платформой после того, как действие уже выполнено.

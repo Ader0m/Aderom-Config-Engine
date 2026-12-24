@@ -28,12 +28,11 @@ import hashlib
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Mapping, Optional, Tuple
 
 from core.patching.ltx.document import parse_ltx_document
 from core.tools.fs import forest_config_dir, read_text_safe, read_xml_text
 from core.cache.service import CacheService
-from core.tools.cache import ObjectCache
 from core.tools.cache import file_stamp
 from core.tools.paths import path_key
 from core.xml.text import escape_attr, escape_text, unescape_text
@@ -101,18 +100,82 @@ class LocalizationTable:
     entries: dict = field(default_factory=dict)
 
     def translate(self, value) -> str:
-        key = clean_key(value)
-        if not key:
-            return ""
-        text = self.strings.get(key)
-        return key if text is None else text
+        return translate_string(self.strings, value)
 
     def has(self, value) -> bool:
-        return clean_key(value) in self.strings
+        return has_string(self.strings, value)
 
     def entry(self, value) -> Optional[LocalizationEntry]:
         """Объявление, которое дало текущий перевод (или ``None``)."""
-        return self.entries.get(clean_key(value))
+        return lookup_string_entry(self.entries, value)
+
+
+@dataclass(frozen=True)
+class LocalizationLookup:
+    """Picklable-снимок таблицы строк для операций поиска/worker'ов.
+
+    Не владеет правилами: текст и объявления ищутся каноническими
+    функциями ``core.localization``.
+    """
+
+    strings: Mapping[str, str] = field(default_factory=dict)
+    entries: Mapping[str, object] = field(default_factory=dict)
+
+    def __post_init__(self):
+        object.__setattr__(
+            self,
+            "strings",
+            {
+                str(key): str(value)
+                for key, value in (self.strings or {}).items()
+            },
+        )
+        object.__setattr__(
+            self,
+            "entries",
+            {
+                str(key): value
+                for key, value in (self.entries or {}).items()
+            },
+        )
+
+    def translate(self, value) -> str:
+        return translate_string(self.strings, value)
+
+    def has(self, value) -> bool:
+        return has_string(self.strings, value)
+
+    def entry(self, value):
+        return lookup_string_entry(self.entries, value)
+
+
+def translate_string(strings, value) -> str:
+    """Канонический перевод ключа с fallback на сам ключ."""
+    key = clean_key(value)
+    if not key:
+        return ""
+    text = (strings or {}).get(key)
+    return key if text is None else text
+
+
+def has_string(strings, value) -> bool:
+    """Есть ли ключ в таблице строк."""
+    return clean_key(value) in (strings or {})
+
+
+def lookup_string_entry(entries, value):
+    """Канонический поиск объявления строки по ключу."""
+    return (entries or {}).get(clean_key(value))
+
+
+def lookup_table(table) -> LocalizationLookup:
+    """Построить picklable-снимок поиска по DTO таблицы строк."""
+    if table is None:
+        return LocalizationLookup()
+    return LocalizationLookup(
+        strings=getattr(table, "strings", None) or {},
+        entries=getattr(table, "entries", None) or {},
+    )
 
 
 @dataclass(frozen=True)
@@ -146,28 +209,26 @@ class LocalizationService:
         # None — только standalone/тесты; production передаёт общий
         # CacheService из композиционного корня.
         self._cache_service = cache_service or CacheService()
-        self._cache = ObjectCache(
+        self._cache_service.configure_namespace(
+            LOCALIZATION_NAMESPACE,
+            storage="disk" if cache_dir is not None else "memory",
             cache_dir=cache_dir,
             max_entries=4,
             max_disk_bytes=max_disk_bytes,
         )
         # Черновик проекта меняется после каждой правки: такие снимки
         # держим только в памяти, иначе получим поток 40-МБ файлов.
-        self._overlay_cache = ObjectCache(max_entries=8)
+        self._cache_service.configure_namespace(
+            LOCALIZATION_OVERLAY_NAMESPACE,
+            storage="memory",
+            max_entries=8,
+        )
         # Разобранные фрагменты XML. Ключ — путь + хеш текста, поэтому
         # правка одного overlay-файла не перепарсивает всю таблицу.
-        self._chunk_cache = ObjectCache(max_entries=1024)
-        self._cache_service.register_backend(
-            LOCALIZATION_NAMESPACE,
-            self._cache,
-        )
-        self._cache_service.register_backend(
-            LOCALIZATION_OVERLAY_NAMESPACE,
-            self._overlay_cache,
-        )
-        self._cache_service.register_backend(
+        self._cache_service.configure_namespace(
             LOCALIZATION_CHUNK_NAMESPACE,
-            self._chunk_cache,
+            storage="memory",
+            max_entries=1024,
         )
 
     # -------------------------------------------------- план загрузки
@@ -647,12 +708,6 @@ def _iter_string_entries(text: str):
             raw_xml_text(content),
             line,
         )
-
-
-def _parse_string_table(text: str):
-    """Вернуть пары ``(id, текст)`` (совместимость со старым API)."""
-    for string_id, value, _raw, _line in _iter_string_entries(text):
-        yield string_id, value
 
 
 # ---------------------------------------------------------------- правка строк

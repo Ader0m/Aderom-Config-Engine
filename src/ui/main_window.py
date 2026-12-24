@@ -22,7 +22,6 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from sdk.features.items import ITEM_SECTION_MIME
 from sdk.contracts.events import Events
 
 from .diagnostics import DiagnosticsLog
@@ -404,20 +403,27 @@ class MainWindow(QMainWindow):
             menu.exec_(self.file_tree.viewport().mapToGlobal(pos))
 
     # -------------------------------------------------- drag-and-drop
+    def _accepts_module_drop(self, event):
+        data = event.mimeData()
+        for mime_type in self.api.drop_mime_types:
+            if data.hasFormat(mime_type):
+                return True
+        return False
+
     def dragEnterEvent(self, event):
-        if event.mimeData().hasFormat(ITEM_SECTION_MIME):
+        if self._accepts_module_drop(event):
             event.acceptProposedAction()
             return
         super().dragEnterEvent(event)
 
     def dragMoveEvent(self, event):
-        if event.mimeData().hasFormat(ITEM_SECTION_MIME):
+        if self._accepts_module_drop(event):
             event.acceptProposedAction()
             return
         super().dragMoveEvent(event)
 
     def dropEvent(self, event):
-        if event.mimeData().hasFormat(ITEM_SECTION_MIME):
+        if self._accepts_module_drop(event):
             # Перенос принят на уровне главного окна, но без побочных
             # действий: обработкой занимаются модули-получатели.
             event.acceptProposedAction()

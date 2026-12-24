@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """Порт документов: разбор LTX/XML и точечные правки."""
 
+from pathlib import Path
+
 from core.models import LineSource
 from core.patching.ltx.document import (
     LtxBatchCancelled,
@@ -18,8 +20,21 @@ from core.patching.ltx.document import (
     prepare_line_edit as prepare_ltx_line_edit,
 )
 from core.patching.ltx.multiline import analyze_multiline_edit
+from core.patching.ltx.source import (
+    resolve_source_path as _resolve_source_path,
+)
 from core.patching.xml.document import parse_xml_document
 from core.tools.fs import strip_comments
+
+
+def resolve_line_source_path(source, source_path, forest=None, config_dir=None):
+    """Порт поиска физического файла-победителя строки ``LineSource``."""
+    return _resolve_source_path(
+        source,
+        Path(source_path) if source_path is not None else Path("."),
+        forest=forest,
+        config_dir=Path(config_dir) if config_dir is not None else None,
+    )
 
 
 def edit_section_text(
@@ -53,5 +68,6 @@ __all__ = [
     "parse_section_header",
     "parse_xml_document",
     "plan_ltx_field_batch",
+    "resolve_line_source_path",
     "strip_comments",
 ]

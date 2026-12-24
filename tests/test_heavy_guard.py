@@ -172,13 +172,13 @@ class HeavyDecoratorCoverageTest(unittest.TestCase):
             "ProjectService.refresh_resolved_change_map",
         },
         "src/app/patching/commit.py": {"write_preview"},
-        "src/app/features/items/catalog.py": {
+        "src/modules/item_browser/domain/catalog.py": {
             "ItemCatalogService.build",
             "ItemCatalogService._build_catalog",
             "ItemCatalogService.build_entry_from_block",
-            "_collect_parent_names_from_files",
+            "_collect_parent_names_from_documents",
         },
-        "src/app/features/items/icons.py": {
+        "src/modules/item_browser/domain/icons.py": {
             "ItemIconService.load",
             "ItemIconService.read_region",
         },

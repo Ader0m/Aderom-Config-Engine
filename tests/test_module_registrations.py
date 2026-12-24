@@ -490,6 +490,30 @@ class ModuleContextCleanupTest(_ContextMixin, unittest.TestCase):
             [],
         )
 
+    def test_scope_disposes_editor_section_action_with_shortcut(self):
+        api, _events, _commands, ctx = self._context()
+        calls = []
+
+        ctx.ui.register_editor_section_action(
+            "Demo action",
+            lambda context: calls.append(context) or True,
+            shortcut="Ctrl+Shift+J",
+        )
+        self.assertEqual(len(api.registrations.editor_section_actions), 1)
+        self.assertEqual(len(api._shortcut_manager._registrations), 1)
+
+        self.assertEqual(ctx.registrations.dispose(), 1)
+
+        self.assertEqual(api.registrations.editor_section_actions, [])
+        self.assertEqual(api._shortcut_manager._registrations, [])
+        self.assertFalse(
+            api.run_editor_section_action(
+                "Demo action",
+                SimpleNamespace(section="sec"),
+            )
+        )
+        self.assertEqual(calls, [])
+
     def test_loader_disposes_scope_after_deactivate(self):
         api, _events, _commands, ctx = self._context()
         module = self.DemoModule()

@@ -204,7 +204,7 @@ class ProjectControllerLifecycleTest(unittest.TestCase):
         window = _Window(events)
         api.window = window
         api.router.set_default(TextEditorHandler(window.editor))
-        api._forest = object()
+        api.workspace.set_forest(object())
         return api, window
 
     @staticmethod
@@ -417,7 +417,7 @@ class ProjectControllerTabsThreadTest(unittest.TestCase):
         self.addCleanup(self.window.editor.close)
         self.api.window = self.window
         self.api.router.set_default(TextEditorHandler(self.window.editor))
-        self.api._forest = object()
+        self.api.workspace.set_forest(object())
 
     def _wait_until(self, predicate, timeout=5000):
         loop = QEventLoop()

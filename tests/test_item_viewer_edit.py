@@ -7,14 +7,26 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from tests.support import SRC  # noqa: F401
+from tests.item_domain_support import make_viewer_feature
 
 from PyQt5.QtCore import QPoint
 from PyQt5.QtWidgets import QMenu
 
 from tests.qt_support import qapp
+from sdk.features.documents import (
+    ResolvedFieldEdit,
+    ResolvedSection,
+    ResolvedSectionValue,
+)
 from sdk.features.items import ItemCatalog, ItemEntry, ItemField
 from ui.bus import EventBus
-from app.documents import ResolvedDocumentSession
+from app.documents import (
+    BatchFieldEditIntent,
+    ResolvedDocumentSession,
+    prepare_impact_batch_target,
+    prepared_field_batch_from_target,
+)
+from modules.item_browser import item_viewer as item_viewer_module
 from modules.item_browser.item_viewer import (
     ItemCardView,
     ItemViewerFeature,
@@ -22,6 +34,23 @@ from modules.item_browser.item_viewer import (
 )
 
 _app = qapp()
+
+
+def _item_sections(kind="i_food", cost="10"):
+    return (
+        ResolvedSection(
+            "item",
+            (),
+            (
+                ResolvedSectionValue(
+                    "kind", kind, "item", "", ("item",)
+                ),
+                ResolvedSectionValue(
+                    "cost", cost, "item", "", ("item",)
+                ),
+            ),
+        ),
+    )
 
 
 class _Ui:
@@ -57,36 +86,123 @@ class _Documents:
     def __init__(self):
         self.document = None
         self.calls = []
+        self.field_calls = []
+        self.rename_calls = []
+        self.batch_calls = []
+
+    def _apply_impact(self, tab_id, edits):
+        if self.document is None or tab_id != self.document.tab_id:
+            return False
+        target = prepare_impact_batch_target(
+            self.document.current_text,
+            self.document.provenance_sections(),
+            edits,
+        )
+        prepared = prepared_field_batch_from_target(
+            target,
+            self.document.current_text,
+            self.document.line_sources,
+        )
+        return self.document.apply(BatchFieldEditIntent(prepared))
 
     def resolved_draft(self, tab_id):
         if self.document is None or tab_id != self.document.tab_id:
             return None
         return self.document.snapshot()
 
-    def apply_resolved_line_edit(self, tab_id, action, line_number, text=""):
-        if self.document is None or tab_id != self.document.tab_id:
-            return False
-        self.calls.append((action, line_number, text))
-        return self.document.apply_line_edit(action, line_number, text)
-
-    def apply_resolved_line_edit_async(
+    def apply_resolved_field_edit_async(
         self,
         tab_id,
-        action,
-        line_number,
-        text="",
-        section="",
+        section,
+        key,
+        value,
         on_done=None,
+        *,
+        inheritance_mode=None,
+        blocking_value="",
     ):
-        ok = self.apply_resolved_line_edit(
+        self.field_calls.append((tab_id, section, key, value))
+        ok = self._apply_impact(
             tab_id,
-            action,
-            line_number,
-            text,
+            (
+                (
+                    str(section),
+                    str(key),
+                    "set",
+                    str(value),
+                    inheritance_mode,
+                    str(blocking_value or ""),
+                ),
+            ),
         )
         if on_done is not None:
-            on_done(ok, None if ok else "edit failed")
+            on_done(bool(ok), None if ok else "edit failed")
         return True
+
+    def rename_resolved_field_async(
+        self,
+        tab_id,
+        section,
+        old_key,
+        new_key,
+        value,
+        on_done=None,
+        *,
+        inheritance_mode=None,
+        blocking_value="",
+    ):
+        self.rename_calls.append((tab_id, section, old_key, new_key, value))
+        ok = self._apply_impact(
+            tab_id,
+            (
+                (
+                    str(section),
+                    str(old_key),
+                    "delete",
+                    "",
+                    inheritance_mode,
+                    "",
+                ),
+                (
+                    str(section),
+                    str(new_key),
+                    "set",
+                    str(value),
+                    inheritance_mode,
+                    str(blocking_value or ""),
+                ),
+            ),
+        )
+        if on_done is not None:
+            on_done(bool(ok), None if ok else "edit failed")
+        return True
+
+    def apply_resolved_edits_async(
+        self,
+        tab_id,
+        edits,
+        *,
+        on_done=None,
+        on_progress=None,
+        owner=None,
+    ):
+        edits = tuple(edits)
+        self.batch_calls.append((tab_id, edits))
+        normalized = tuple(
+            (
+                str(edit.section),
+                str(edit.key),
+                str(edit.action),
+                str(edit.value),
+                getattr(edit, "inheritance_mode", None),
+                str(getattr(edit, "blocking_value", "") or ""),
+            )
+            for edit in edits
+        )
+        ok = self._apply_impact(tab_id, normalized)
+        if on_done is not None:
+            on_done(bool(ok), None if ok else "edit failed")
+        return object()
 
     def has_resolved_document(self, tab_id):
         return self.document is not None and tab_id == self.document.tab_id
@@ -168,75 +284,88 @@ class ItemLineEditTest(unittest.TestCase):
             "[Res]system.ltx",
             "[item]\nkind = i_food\ncost = 10\n",
             line_sources=(None, None, None),
+            sections=_item_sections(),
         )
         self.ctx.documents.document = self.document
-        self.feature = ItemViewerFeature(self.ctx, _Session())
+        self.feature = make_viewer_feature(self.ctx, _Session())
         self.feature._root_path = Path("system.ltx")
         self.feature._tab_id = self.document.tab_id
         self.feature._title = "[Res]system.ltx"
 
-    def test_replace_line_goes_through_document(self):
+    def test_field_edit_uses_semantic_async_entry(self):
         self.assertTrue(
-            self.feature._replace_line(
+            self.feature._apply_field(
                 self.document.tab_id,
-                2,
-                "kind = i_med",
+                "item",
+                "kind",
+                "i_med",
             )
         )
         self.assertIn("kind = i_med", self.document.current_text)
         self.assertEqual(
-            self.ctx.documents.calls,
-            [("replace", 2, "kind = i_med")],
+            self.ctx.documents.field_calls,
+            [(self.document.tab_id, "item", "kind", "i_med")],
         )
 
-    def test_insert_after_line_goes_through_document(self):
+    def test_rename_field_uses_semantic_async_entry(self):
         self.assertTrue(
-            self.feature._insert_line(
+            self.feature._rename_field(
                 self.document.tab_id,
-                2,
-                "weight = 1",
+                "item",
+                "kind",
+                "item_kind",
+                "i_med",
             )
         )
-        lines = self.document.current_text.split("\n")
-        self.assertEqual(lines[2], "weight = 1")
+        self.assertIn("item_kind = i_med", self.document.current_text)
         self.assertEqual(
-            len(self.document.line_sources),
-            self.document.line_count,
+            self.ctx.documents.rename_calls,
+            [
+                (
+                    self.document.tab_id,
+                    "item",
+                    "kind",
+                    "item_kind",
+                    "i_med",
+                ),
+            ],
         )
 
-    def test_delete_line_goes_through_document(self):
+    def test_delete_field_uses_batch_resolved_edits_async(self):
         self.assertTrue(
-            self.feature._delete_line(self.document.tab_id, 2)
+            self.feature._delete_field(
+                self.document.tab_id,
+                "item",
+                "cost",
+            )
         )
-        self.assertNotIn("kind = i_food", self.document.current_text)
+        self.assertNotIn("cost = 10", self.document.current_text)
         self.assertEqual(
-            len(self.document.line_sources),
-            self.document.line_count,
+            self.ctx.documents.batch_calls,
+            [
+                (
+                    self.document.tab_id,
+                    (
+                        ResolvedFieldEdit(
+                            "item",
+                            "cost",
+                            "delete",
+                            "",
+                        ),
+                    ),
+                ),
+            ],
         )
 
-    def test_external_change_does_not_block_edit(self):
-        # Документ изменился в другой поверхности (например, в ltx).
-        self.document.apply_line_edit("replace", 3, "cost = 99")
-        self.assertTrue(
-            self.feature._replace_line(
-                self.document.tab_id,
-                2,
-                "kind = i_med",
-            )
-        )
-        self.assertIn("kind = i_med", self.document.current_text)
-        self.assertIn("cost = 99", self.document.current_text)
-        self.assertEqual(self.ctx.ui.errors, [])
-
-    def test_invalid_line_reports_error(self):
-        self.assertFalse(
-            self.feature._replace_line(
-                self.document.tab_id,
-                99,
-                "kind = i_med",
-            )
-        )
-        self.assertTrue(self.ctx.ui.errors)
+    def test_old_line_edit_entry_points_are_removed(self):
+        for name in (
+            "_start_line_edit",
+            "_replace_line",
+            "_delete_line",
+            "_insert_line",
+            "_new_file_for_line",
+        ):
+            self.assertFalse(hasattr(self.feature, name), name)
 
 
 class ItemCardViewTest(unittest.TestCase):
@@ -250,22 +379,93 @@ class ItemCardViewTest(unittest.TestCase):
         )
         calls = []
 
-        def replace_line(line, text):
-            calls.append((line, text))
+        def edit_field(section, key, value):
+            calls.append((section, key, value))
             return True
 
         card = ItemCardView(
             get_entry=lambda: entry,
             get_image=lambda section: None,
             can_edit=lambda: True,
-            on_replace_line=replace_line,
+            on_field_edit=edit_field,
         )
         card.refresh()
 
         self.assertEqual(card.fields_table.rowCount(), 2)
         card.fields_table.item(0, 1).setText("i_med")
 
-        self.assertEqual(calls, [(2, "kind = i_med")])
+        self.assertEqual(calls, [("item", "kind", "i_med")])
+
+    def test_add_field_parses_sdk_line_and_uses_field_edit(self):
+        entry = ItemEntry(
+            section="item",
+            fields=(ItemField("kind", "i_food", 2),),
+        )
+        calls = []
+
+        def edit_field(section, key, value):
+            calls.append((section, key, value))
+            return True
+
+        card = ItemCardView(
+            get_entry=lambda: entry,
+            get_image=lambda section: None,
+            can_edit=lambda: True,
+            on_field_edit=edit_field,
+        )
+        card.refresh()
+        with patch.object(
+            item_viewer_module.QInputDialog,
+            "getText",
+            return_value=("new_key = 5", True),
+        ):
+            card._add_field(entry, entry.fields[0])
+        self.assertEqual(calls, [("item", "new_key", "5")])
+
+    def test_add_field_rejects_invalid_line(self):
+        entry = ItemEntry(
+            section="item",
+            fields=(ItemField("kind", "i_food", 2),),
+        )
+        calls = []
+        warnings = []
+        card = ItemCardView(
+            get_entry=lambda: entry,
+            get_image=lambda section: None,
+            can_edit=lambda: True,
+            on_field_edit=lambda *args: calls.append(args) or True,
+        )
+        card.refresh()
+        with patch.object(
+            item_viewer_module.QInputDialog,
+            "getText",
+            return_value=("not a field", True),
+        ), patch.object(
+            item_viewer_module.QMessageBox,
+            "warning",
+            side_effect=lambda *args, **kwargs: warnings.append(args),
+        ):
+            card._add_field(entry, entry.fields[0])
+        self.assertEqual(calls, [])
+        self.assertTrue(warnings)
+
+    def test_delete_selected_line_uses_field_delete_callback(self):
+        entry = ItemEntry(
+            section="item",
+            fields=(ItemField("kind", "i_food", 2),),
+        )
+        calls = []
+        card = ItemCardView(
+            get_entry=lambda: entry,
+            get_image=lambda section: None,
+            can_edit=lambda: True,
+            on_field_delete=lambda section, key: (
+                calls.append((section, key)) or True
+            ),
+        )
+        card.refresh()
+        card._delete_selected_line(entry, entry.fields[0])
+        self.assertEqual(calls, [("item", "kind")])
 
 
 class ItemViewerWindowSmokeTest(unittest.TestCase):

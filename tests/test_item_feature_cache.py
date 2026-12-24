@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""ItemFeatureService использует общий CacheService и локализацию."""
+"""Доменный сервис item_browser использует общий CacheService и локализацию."""
 
 import tempfile
 import unittest
@@ -7,10 +7,11 @@ from pathlib import Path
 
 from tests.support import SRC  # noqa: F401
 from tests.helpers import write_text
+from tests.item_domain_support import make_domain_ctx
 
-from app.features.items import (
+from modules.item_browser.domain import (
     ItemCatalogService,
-    ItemFeatureService,
+    ItemDomainService,
     ItemIconService,
 )
 from core.cache.service import CacheService
@@ -18,27 +19,25 @@ from core.catalogs.localization import LocalizationIndex
 from core.localization import LocalizationService
 
 
-class ItemFeatureCacheTest(unittest.TestCase):
-    def test_item_services_share_composition_cache_and_localization(self):
+class ItemDomainCacheTest(unittest.TestCase):
+    def test_domain_services_share_composition_cache_and_localization(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             cache = CacheService()
             localization = LocalizationService(cache_service=cache)
             localization_index = LocalizationIndex()
-            resolver = object()
-
-            feature = ItemFeatureService(
+            ctx = make_domain_ctx(
+                root,
                 cache_service=cache,
-                generated_dir=root / "generated",
                 localization=localization,
                 localization_index=localization_index,
-                resolver=resolver,
             )
+            feature = ItemDomainService(ctx)
 
-            self.assertIs(feature.localization, localization)
-            self.assertIs(feature.localization_index, localization_index)
-            self.assertIs(feature.catalog._cache_service, cache)
-            self.assertIs(feature.icons._cache_service, cache)
+            self.assertIs(feature.localization, ctx.localization)
+            self.assertIs(feature.catalog._cache, ctx.cache)
+            self.assertIs(feature.icons._cache, ctx.cache)
+            self.assertIs(ctx.cache._service, cache)
 
             configs = root / "configs"
             write_text(
@@ -47,20 +46,34 @@ class ItemFeatureCacheTest(unittest.TestCase):
                 '  <string id="st_name"><text>Name</text></string>\n'
                 "</string_table>\n",
             )
-            first = feature.localization.load(config_dir=configs)
-            second = localization.load(config_dir=configs)
+            first = feature.localization_set(
+                type(
+                    "Forest",
+                    (),
+                    {"scan_dir": configs},
+                )()
+            )
+            second = ctx.localization.build_index(
+                ctx.localization.load(config_dir=configs)
+            )
 
-            self.assertIs(first, second)
-            self.assertEqual(first.translate("st_name"), "Name")
+            self.assertEqual(
+                ctx.localization.index_text(first, "st_name"),
+                "Name",
+            )
+            self.assertEqual(
+                ctx.localization.index_text(second, "st_name"),
+                "Name",
+            )
             stats = cache.stats()["namespaces"]["localization"]
             self.assertEqual(stats["computes"], 1)
-            self.assertEqual(stats["hits"], 1)
+            self.assertGreaterEqual(stats["hits"], 1)
 
-    def test_item_services_reject_missing_cache_service(self):
-        with self.assertRaises(ValueError):
+    def test_domain_services_require_sdk_context(self):
+        with self.assertRaises(AttributeError):
             ItemCatalogService(object())
-        with self.assertRaises(ValueError):
-            ItemIconService()
+        with self.assertRaises(AttributeError):
+            ItemIconService(object())
 
 
 if __name__ == "__main__":

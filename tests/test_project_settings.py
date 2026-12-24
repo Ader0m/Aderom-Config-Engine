@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from PyQt5.QtWidgets import QLabel
+from PyQt5.QtWidgets import QFormLayout, QGroupBox, QLabel
 
 from tests.qt_support import qapp
 from tests.support import SRC  # noqa: F401
@@ -23,10 +23,14 @@ from app.projects import ProjectSettingError, ProjectSettingsRegistry
 _app = qapp()
 
 
-def _choice_setting(key="test.mode", default="override"):
+def _choice_setting(
+    key="test.mode",
+    default="override",
+    label="Режим теста",
+):
     return ProjectSetting(
         key=key,
-        label="Режим теста",
+        label=label,
         kind="choice",
         default=default,
         choices=(
@@ -54,8 +58,21 @@ class ProjectSettingsRegistryTest(unittest.TestCase):
         with self.assertRaises(ProjectSettingError):
             registry.normalize("test.mode", "unknown")
 
+        self.assertEqual(registry.owner("test.mode"), "")
+
         self.assertTrue(registry.unregister("test.mode"))
         self.assertIsNone(registry.get("test.mode"))
+
+    def test_owner_is_kept_per_setting(self):
+        registry = ProjectSettingsRegistry()
+        platform_setting = _choice_setting("platform.mode")
+        module_setting = _choice_setting("demo.mode")
+        registry.register(platform_setting, owner="platform")
+        registry.register(module_setting, owner="demo")
+
+        self.assertEqual(registry.owner("platform.mode"), "platform")
+        self.assertEqual(registry.owner("demo.mode"), "demo")
+        self.assertEqual(registry.owner("missing"), "")
 
     def test_duplicate_is_rejected(self):
         registry = ProjectSettingsRegistry()
@@ -193,6 +210,83 @@ class ProjectSettingsDialogTest(unittest.TestCase):
             self.assertEqual(setting.key, "test.mode")
             self.assertEqual(combo.currentData(), "merge")
             self.assertEqual(combo.count(), 2)
+        finally:
+            dialog.deleteLater()
+
+    def test_platform_setting_is_under_dxml_and_modules_are_grouped(self):
+        platform_setting = _choice_setting(
+            "platform.mode",
+            label="Режим платформы",
+        )
+        first_module_setting = _choice_setting(
+            "alpha.mode",
+            label="Режим альфы",
+        )
+        second_module_setting = _choice_setting(
+            "beta.mode",
+            label="Режим беты",
+        )
+        dialog = ProjectSettingsDialog(
+            Project(id="p", name="P", root_dir=Path(".")),
+            settings=(
+                platform_setting,
+                first_module_setting,
+                second_module_setting,
+            ),
+            setting_values={
+                "platform.mode": "override",
+                "alpha.mode": "merge",
+                "beta.mode": "override",
+            },
+            setting_owners={
+                "platform.mode": "platform",
+                "alpha.mode": "alpha",
+                "beta.mode": "beta",
+            },
+            module_titles={
+                "alpha": "Альфа-модуль",
+                "beta": "Бета-модуль",
+            },
+        )
+        try:
+            groups = {
+                group.title(): group
+                for group in dialog.findChildren(QGroupBox)
+            }
+            self.assertEqual(set(groups), {"Настройки модулей"})
+
+            module_group = groups["Настройки модулей"]
+            group_labels = {
+                label.text()
+                for label in module_group.findChildren(QLabel)
+            }
+            self.assertIn("Режим альфы", group_labels)
+            self.assertIn("Режим беты", group_labels)
+            self.assertIn("Альфа-модуль", group_labels)
+            self.assertIn("Бета-модуль", group_labels)
+            self.assertNotIn("Режим платформы", group_labels)
+            self.assertEqual(
+                len(module_group.findChildren(QFormLayout)),
+                2,
+            )
+
+            main_form = dialog.layout().itemAt(0).layout()
+            self.assertIsInstance(main_form, QFormLayout)
+            row_labels = []
+            for row in range(main_form.rowCount()):
+                item = main_form.itemAt(row, QFormLayout.LabelRole)
+                widget = item.widget() if item is not None else None
+                if widget is not None:
+                    row_labels.append(widget.text())
+            self.assertEqual(row_labels[-2:], ["DXML-патчи:", "Режим платформы"])
+            self.assertEqual(
+                dialog.module_setting_values(),
+                {
+                    "platform.mode": "override",
+                    "alpha.mode": "merge",
+                    "beta.mode": "override",
+                },
+            )
         finally:
             dialog.deleteLater()
 

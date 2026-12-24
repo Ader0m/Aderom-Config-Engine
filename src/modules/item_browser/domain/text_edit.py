@@ -1,10 +1,8 @@
 # -*- coding: utf-8 -*-
 """Проектные ключи для правки текста существующего предмета.
 
-Модуль карточки не должен знать ни путей ``text/<lang>``, ни имён
-project-XML, ни полей ``inv_name``/``inv_name_short``/``description``.
-Эти правила живут здесь; наружу отдаётся готовый план для записи через
-``ctx.documents``.
+Доменные правила принадлежат модулю ``item_browser``; наружу отдаётся
+готовый план для записи через ``ctx.documents``.
 """
 
 from __future__ import annotations
@@ -17,8 +15,6 @@ from sdk.features.items.models import (
     ItemTextEditPlan,
     ItemTextFieldEdit,
 )
-
-from core.api.localization import edit_localization_text
 
 from .creation import creation_paths, plan_item_creation
 
@@ -35,7 +31,7 @@ def normalize_text_field(field) -> str:
 
 
 def text_source(entry: ItemEntry, field: str):
-    """Вернуть ``(LocalizationString, текст-запасной)`` для поля."""
+    """Вернуть ``(LocalizationEntry, текст-запасной)`` для поля."""
     field = normalize_text_field(field)
     if field == "name":
         return entry.name_source, entry.name_text
@@ -63,10 +59,10 @@ def project_text_dir(source_path) -> Path:
     return Path(source_path).parent
 
 
-def unique_project_xml_path(path) -> Path:
+def unique_project_xml_path(path, *, assets) -> Path:
     """Не занимать уже существующий файл VFS чужим XML-патчем."""
     path = Path(path)
-    if not path.is_file():
+    if not assets.file_exists(path):
         return path
 
     index = 2
@@ -74,7 +70,7 @@ def unique_project_xml_path(path) -> Path:
         candidate = path.with_name(
             "%s_%d%s" % (path.stem, index, path.suffix)
         )
-        if not candidate.is_file():
+        if not assets.file_exists(candidate):
             return candidate
         index += 1
 
@@ -84,6 +80,8 @@ def item_text_edit_path(
     field: str,
     project_name: str,
     scan_dir,
+    *,
+    assets,
 ) -> Optional[Path]:
     """Путь project-XML для правки имени/описания предмета."""
     source, _fallback = text_source(entry, field)
@@ -92,13 +90,18 @@ def item_text_edit_path(
     if not str(source.key or "").strip():
         return None
 
-    _item_path, project_xml = creation_paths(scan_dir, project_name)
+    _item_path, project_xml = creation_paths(
+        scan_dir,
+        project_name,
+        assets,
+    )
     if project_xml is None:
         return None
 
     # Язык берём из исходной строки, имя файла — из правил проекта.
     return unique_project_xml_path(
-        project_text_dir(source.path) / Path(project_xml).name
+        project_text_dir(source.path) / Path(project_xml).name,
+        assets=assets,
     )
 
 
@@ -109,6 +112,9 @@ def plan_item_text_edit(
     project_name: str,
     xml_path: Path,
     xml_text: str,
+    *,
+    localization,
+    assets,
 ) -> ItemTextEditPlan:
     """Построить project-XML и правки полей LTX для текста предмета."""
     field = normalize_text_field(field)
@@ -136,11 +142,17 @@ def plan_item_text_edit(
         None,
         (),
         project_name,
+        localization=localization,
+        assets=assets,
     )
 
-    updated = edit_localization_text(plan.xml_text, plan.name_key, name_value)
+    updated = localization.edit_localization_text(
+        plan.xml_text,
+        plan.name_key,
+        name_value,
+    )
     if updated is not None:
-        updated = edit_localization_text(
+        updated = localization.edit_localization_text(
             updated,
             plan.description_key,
             description_value,

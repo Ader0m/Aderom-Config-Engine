@@ -28,55 +28,75 @@ class LocalizationSet:
     signature: str = ""
 
     def text(self, key) -> str:
-        value = self.strings.get(str(key or ""), "")
-        return "" if value is None else str(value)
+        return index_text(self, key)
 
     def entry(self, key):
-        return self.entries.get(str(key or ""))
+        return index_entry(self, key)
 
     def prefix(self, prefix, limit=100) -> Tuple[str, ...]:
-        prefix = str(prefix or "")
-        limit = int(limit)
-        if limit <= 0:
-            return ()
-
-        result = []
-        seen = set()
-        if prefix:
-            start = bisect.bisect_left(self.keys, prefix)
-            for index in range(start, len(self.keys)):
-                key = self.keys[index]
-                if not key.startswith(prefix):
-                    break
-                result.append(key)
-                seen.add(key)
-                if len(result) >= limit:
-                    return tuple(result)
-        else:
-            for key in self.keys[:limit]:
-                result.append(key)
-                seen.add(key)
-            return tuple(result)
-
-        # Fallback без учёта регистра: ключи X-Ray обычно в нижнем
-        # регистре, но пользователь может набрать иначе.
-        lowered = prefix.lower()
-        start = bisect.bisect_left(self.lower_keys, lowered)
-        for index in range(start, len(self.lower_keys)):
-            low = self.lower_keys[index]
-            if not low.startswith(lowered):
-                break
-            key = self.by_lower.get(low)
-            if key is None or key in seen:
-                continue
-            result.append(key)
-            seen.add(key)
-            if len(result) >= limit:
-                break
-        return tuple(result)
+        return index_prefix(self, prefix, limit)
 
     def __len__(self):
         return len(self.keys)
+
+
+def index_text(index, key) -> str:
+    """Текст записи индекса по точному ключу."""
+    strings = getattr(index, "strings", None) or {}
+    value = strings.get(str(key or ""), "")
+    return "" if value is None else str(value)
+
+
+def index_entry(index, key):
+    """Объявление записи индекса по точному ключу."""
+    entries = getattr(index, "entries", None) or {}
+    return entries.get(str(key or ""))
+
+
+def index_prefix(index, prefix, limit=100) -> Tuple[str, ...]:
+    """Выдать ключи индекса по префиксу (с fallback без регистра)."""
+    keys = tuple(getattr(index, "keys", ()) or ())
+    lower_keys = tuple(getattr(index, "lower_keys", ()) or ())
+    by_lower = getattr(index, "by_lower", None) or {}
+    prefix = str(prefix or "")
+    limit = int(limit)
+    if limit <= 0:
+        return ()
+
+    result = []
+    seen = set()
+    if prefix:
+        start = bisect.bisect_left(keys, prefix)
+        for position in range(start, len(keys)):
+            key = keys[position]
+            if not key.startswith(prefix):
+                break
+            result.append(key)
+            seen.add(key)
+            if len(result) >= limit:
+                return tuple(result)
+    else:
+        for key in keys[:limit]:
+            result.append(key)
+            seen.add(key)
+        return tuple(result)
+
+    # Fallback без учёта регистра: ключи X-Ray обычно в нижнем
+    # регистре, но пользователь может набрать иначе.
+    lowered = prefix.lower()
+    start = bisect.bisect_left(lower_keys, lowered)
+    for position in range(start, len(lower_keys)):
+        low = lower_keys[position]
+        if not low.startswith(lowered):
+            break
+        key = by_lower.get(low)
+        if key is None or key in seen:
+            continue
+        result.append(key)
+        seen.add(key)
+        if len(result) >= limit:
+            break
+    return tuple(result)
 
 
 EMPTY_LOCALIZATION = LocalizationSet(

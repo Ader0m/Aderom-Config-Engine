@@ -113,7 +113,7 @@ class FileTreeWidget(QTreeWidget):
         self._file_icon = self.style().standardIcon(QStyle.SP_FileIcon)
 
         self.setSortingEnabled(True)
-        self.sortByColumn(1, Qt.DescendingOrder)
+        self.sortByColumn(0, Qt.AscendingOrder)
 
         self._sort = sort_fn or (
             lambda forest, nodes, col="path", reverse=False: sorted(nodes)

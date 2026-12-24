@@ -1,9 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Доменные правила создания предмета.
-
-Модуль ``item_browser`` только собирает входные данные и показывает
-ошибки; тексты новой секции и строк локализации формируются здесь.
-"""
+"""Доменные правила создания предмета (владелец — модуль item_browser)."""
 
 from __future__ import annotations
 
@@ -11,22 +7,17 @@ import re
 
 from pathlib import Path
 
-from core.api.localization import (
-    append_localization_strings,
-    localization_string_ids,
-)
-from core.api.vfs import safe_filename_component
 from sdk.features.items.models import ItemCreationPlan
 
 
-def project_tag(name) -> str:
+def project_tag(name, assets) -> str:
     """Безопасный тег проекта для имён файлов и ключей локализации."""
-    return safe_filename_component(name, "project")
+    return assets.safe_filename_component(name, "project")
 
 
-def creation_paths(scan_dir, project_name):
+def creation_paths(scan_dir, project_name, assets):
     """Пути файлов проекта для нового предмета."""
-    tag = project_tag(project_name)
+    tag = project_tag(project_name, assets)
     root = Path(scan_dir)
     item_path = root / "items" / ("mod_item_base_~ace_%s.ltx" % tag)
     xml_path = root / "text" / "rus" / ("st_ace_%s.xml" % tag)
@@ -126,6 +117,9 @@ def plan_item_creation(
     parent,
     parent_fields,
     project_name,
+    *,
+    localization,
+    assets,
 ) -> ItemCreationPlan:
     """Построить тексты нового предмета, не записывая файлы."""
     section = str(section or "").strip()
@@ -140,12 +134,12 @@ def plan_item_creation(
     if section.lower() in known:
         raise ValueError("Секция [%s] уже существует." % section)
 
-    tag = project_tag(project_name)
+    tag = project_tag(project_name, assets)
     item_newline = "\r\n" if "\r\n" in item_text else "\n"
     xml_newline = "\r\n" if "\r\n" in xml_text else "\n"
 
     base_key = "st_ace_%s" % tag
-    existing_ids = localization_string_ids(xml_text)
+    existing_ids = localization.localization_string_ids(xml_text)
     key_base = _next_localization_base(base_key, existing_ids)
     name_key = key_base + "_name"
     description_key = key_base + "_descr"
@@ -163,7 +157,7 @@ def plan_item_creation(
         block,
         newline=item_newline,
     )
-    xml_text = append_localization_strings(
+    xml_text = localization.append_localization_strings(
         xml_text,
         ((name_key, ""), (description_key, "")),
         newline=xml_newline,

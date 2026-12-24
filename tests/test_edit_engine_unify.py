@@ -18,12 +18,16 @@ from pathlib import Path
 from tests.support import SRC  # noqa: F401
 
 from app.documents import (
+    BatchFieldEditIntent,
     ResolvedDocumentSession,
     apply_line_edit as app_apply_line_edit,
     fit_sources as app_fit_sources,
-    prepare_field_edit,
+    prepare_impact_batch_target,
     prepare_line_edit,
+    prepared_field_batch_from_target,
+    sections_from_sdk,
 )
+from sdk.features.documents import ResolvedSection, ResolvedSectionValue
 from core.api.documents import (
     apply_line_edit as port_apply_line_edit,
     edit_ltx_field,
@@ -205,23 +209,61 @@ class EditEngineCanonicalEntryTest(unittest.TestCase):
             )
         )
 
-    def test_prepare_field_edit_and_document_share_result(self):
+    def test_impact_batch_and_document_share_result(self):
         text = "[item]\nkind = i_food\n\n[next]\nx = 1\n"
-        prepared = prepare_field_edit(
+        sections = sections_from_sdk(
+            (
+                ResolvedSection(
+                    "item",
+                    (),
+                    (
+                        ResolvedSectionValue(
+                            "kind",
+                            "i_food",
+                            "item",
+                            "",
+                            ("item",),
+                        ),
+                    ),
+                ),
+                ResolvedSection(
+                    "next",
+                    (),
+                    (
+                        ResolvedSectionValue(
+                            "x",
+                            "1",
+                            "next",
+                            "",
+                            ("next",),
+                        ),
+                    ),
+                ),
+            )
+        )
+        target = prepare_impact_batch_target(
+            text,
+            sections,
+            (("item", "kind", "set", "i_med"),),
+        )
+        prepared = prepared_field_batch_from_target(target, text, ())
+        direct = core_edit_ltx_field(
             text,
             (),
             "item",
             "kind",
             "i_med",
         )
+        self.assertEqual(prepared.new_text, direct.new_text)
+
         document = ResolvedDocumentSession(
             "tab",
             Path("system.ltx"),
             "[Res]system.ltx",
             text,
         )
-        self.assertTrue(document.apply_field_edit("item", "kind", "i_med"))
-        self.assertEqual(document.current_text, prepared.new_text)
+        self.assertTrue(document.apply(BatchFieldEditIntent(prepared)))
+        self.assertEqual(document.current_text, direct.new_text)
         self.assertEqual(document.line_sources, prepared.new_sources)
 
         document2 = ResolvedDocumentSession(
@@ -230,18 +272,29 @@ class EditEngineCanonicalEntryTest(unittest.TestCase):
             "[Res]system.ltx",
             text,
         )
-        prepared_new = prepare_field_edit(
+        target_new = prepare_impact_batch_target(
+            text,
+            sections,
+            (("item", "weight", "set", "3"),),
+        )
+        prepared_new = prepared_field_batch_from_target(
+            target_new,
+            text,
+            (),
+        )
+        direct_new = core_edit_ltx_field(
             text,
             (),
             "item",
             "weight",
             "3",
         )
-        document2.apply_field_edit("item", "weight", "3")
-        # Новое поле другой секции не совпадает, но для [item] движок
-        # карточки и документа обязан вести себя одинаково.
-        self.assertEqual(prepared_new.action, "insert")
+        # Новое поле другой секции не совпадает, но движок impact-плана и
+        # документ обязаны вести себя одинаково.
+        self.assertEqual(direct_new.action, "insert")
         self.assertIn("weight = 3", prepared_new.new_text)
+        self.assertTrue(document2.apply(BatchFieldEditIntent(prepared_new)))
+        self.assertEqual(document2.current_text, direct_new.new_text)
 
     def test_session_fits_line_sources_via_canonical_helper(self):
         document = ResolvedDocumentSession(
@@ -293,8 +346,13 @@ class EditEngineDuplicateAuditTest(unittest.TestCase):
         self.assertNotIn("fit_sources", names)
         self.assertNotIn("apply_line_edit", names)
         self.assertNotIn("_replace_line_text", names)
+        self.assertNotIn("prepare_field_edit", names)
+        self.assertNotIn("prepare_field_edit_job", names)
+        self.assertNotIn("prepare_field_edits_batch", names)
         self.assertIn("prepare_line_edit", names)
-        self.assertIn("prepare_field_edit", names)
+        self.assertIn("prepare_impact_batch_target", names)
+        self.assertIn("prepared_field_batch_from_target", names)
+        self.assertIn("prepare_line_edit_target_job", names)
 
     def test_resolve_services_uses_canonical_engine(self):
         source = _source("core/services/resolve.py")

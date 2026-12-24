@@ -19,7 +19,7 @@ class DeathLootModule(ModuleBase):
     def register(self, ctx):
         ctx.ui.register_menu(
             "Инструменты",
-            "Лут из трупов",
+            "Настроить лут из трупов",
             self._feature.show,
             "Ctrl+D",
         )

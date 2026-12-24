@@ -860,10 +860,6 @@ def parse_editor_text(text: str, xray_only: bool = False) -> bytes:
     )
 
 
-def replace_engine_comment_text(data: bytes, text: str) -> bytes:
-    """Собрать новый OGG по тексту вкладки."""
-    return rewrite_engine_comment(data, parse_editor_text(text))
-
 
 def describe_comment(comments: VorbisComments) -> str:
     """Короткая подпись для статуса вкладки."""

@@ -21,6 +21,16 @@ side-effect'ов. Контракт модулей описан в
 - Тяжёлая работа выполняется через `ctx.tasks`, а не в UI-потоке.
 - Модуль не пишет в оригиналы и `Overwrite`; изменения идут через
   проект и патч-конвейер.
+- Модуль формирует доменное намерение и политику, а impact-анализ
+  наследования, стратегию, диалог и применение выполняет платформа
+  (ADR-71). Полевые правки resolved-документов идут только через
+  семантические входы `ctx.documents` (`apply_resolved_field_edit*`,
+  `rename_resolved_field*`, `apply_resolved_edits_async`) с
+  необязательными `inheritance_mode`/`blocking_value`; предпросмотр —
+  `ctx.documents.analyze_resolved_edits_async`; LTX-правки хранятся в
+  черновиках-владельцах и при недоступном владельце завершаются явной
+  ошибкой без fallback (ADR-72); собственный обход наследников, симуляция
+  каскада/override и доменный диалог родителя запрещены.
 - `module.json` — источник истины для `id`, версии, `provides`/`needs`,
   `trust` и `enabled_by_default`.
 
@@ -29,7 +39,7 @@ side-effect'ов. Контракт модулей описан в
 | Каталог | `id` | Назначение |
 |---|---|---|
 | `base` | `base` | LTX/XML viewers, граф секции; обязателен по ADR-35 |
-| `item_browser` | `item_browser` | UI каталога, карточек и drag-and-drop предметов |
+| `item_browser` | `item_browser` | Домен и UI просмотра предметов: каталог, иконки, карточки, drag-and-drop |
 | `death_loot` | `death_loot` | «Лут из трупов»: таблица дропа `death_generic.ltx` |
 | `ogg_editor` | `ogg_editor` | Просмотр и редактирование комментариев `.ogg` |
 
@@ -37,6 +47,8 @@ side-effect'ов. Контракт модулей описан в
 `item_browser` и `ogg_editor` можно отключать; `ogg_editor` требует
 `base` по id и `section.graph` как обязательную capability.
 `death_loot` требует capability `items.catalog` от `item_browser`.
+Полные эталонные модули: `item_browser` (домен + UI) и `ogg_editor`
+(компактный модуль без собственного домена).
 
 ## Проверка
 

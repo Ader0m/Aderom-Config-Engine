@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from tests.support import SRC  # noqa: F401
+from tests.item_domain_support import make_viewer_feature
 
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QLabel
@@ -211,6 +212,14 @@ class ItemBrowserColumnSettingTest(unittest.TestCase):
             def register_menu(self, *_args, **_kwargs):
                 pass
 
+            def register_editor_section_action(
+                self, *_args, **_kwargs
+            ):
+                pass
+
+            def register_drop_mime(self, *_args, **_kwargs):
+                pass
+
         ctx = SimpleNamespace(
             projects=_ProjectsApi(),
             capabilities=_Capabilities(),
@@ -221,6 +230,7 @@ class ItemBrowserColumnSettingTest(unittest.TestCase):
         )
         module = object.__new__(ItemBrowserModule)
         module.ctx = ctx
+        module._domain = SimpleNamespace()
         module._subs = []
         module._item_viewer = SimpleNamespace(
             show=lambda: None,
@@ -259,7 +269,7 @@ class ItemBrowserColumnSettingTest(unittest.TestCase):
 class ItemBrowserColumnsPersistenceTest(unittest.TestCase):
     def setUp(self):
         self.ctx = _Ctx()
-        self.feature = ItemViewerFeature(self.ctx, _Session())
+        self.feature = make_viewer_feature(self.ctx, _Session())
         self.feature._tab_id = ""
         self.feature._root_path = None
         self.feature._window = None

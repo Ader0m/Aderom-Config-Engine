@@ -96,7 +96,7 @@ class ResolvedOpenContractTest(unittest.TestCase):
         self.window = _Window(self.events)
         self.api.window = self.window
         self.api.project.create("open_contract", save_mode="root")
-        self.api._forest = object()
+        self.api.workspace.set_forest(object())
 
     def tearDown(self):
         self.window.editor.close()

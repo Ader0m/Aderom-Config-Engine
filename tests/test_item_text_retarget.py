@@ -7,21 +7,21 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 from tests.support import SRC  # noqa: F401
+from tests.item_domain_support import (
+    FakeItemDomain,
+    make_domain_ctx,
+    make_viewer_feature,
+)
 
 from tests.qt_support import qapp
 from sdk.contracts import ProjectOverlay
 from sdk.features.documents import EffectiveText
-from sdk.features.items import ItemEntry, ItemField, LocalizationString
-from app.features.items.catalog import ItemCatalogService
-from app.features.items.creation import creation_paths, plan_item_creation
-from app.features.items.text_edit import (
-    item_text_edit_path,
-    plan_item_text_edit,
-)
+from sdk.features.items import ItemEntry, ItemField
+from sdk.features.localization import LocalizationEntry
+from modules.item_browser.domain.catalog import ItemCatalogService
 from core.cache.service import CacheService
 from core.localization import LocalizationService, edit_localization_text
 from ui.bus import EventBus
-from ui.platform.sdk_bridge import ItemCatalogApiAdapter
 from modules.item_browser.item_viewer import ItemViewerFeature
 
 _app = qapp()
@@ -149,86 +149,6 @@ class _Documents:
         return True
 
 
-class _ItemsProvider:
-    def __init__(self, entry):
-        self.entry = entry
-
-    def item_entry(self, tab_id, section):
-        return self.entry
-
-    def build_item_entry(self, forest, text, section, log=None, overlay=None):
-        return self.entry
-
-    def build_item_entry_from_block(
-        self,
-        forest,
-        block_text,
-        section,
-        offset=0,
-        log=None,
-        overlay=None,
-    ):
-        return self.entry
-
-    def plan_item_creation(
-        self,
-        item_text,
-        xml_text,
-        known_sections,
-        section,
-        parent,
-        parent_fields,
-        project_name,
-    ):
-        return plan_item_creation(
-            item_text,
-            xml_text,
-            known_sections,
-            section,
-            parent,
-            parent_fields,
-            project_name,
-        )
-
-    def creation_paths(self, scan_dir, project_name):
-        return creation_paths(scan_dir, project_name)
-
-    def item_text_edit_path(
-        self,
-        entry,
-        field,
-        project_name,
-        scan_dir,
-    ):
-        return item_text_edit_path(
-            entry,
-            field,
-            project_name,
-            scan_dir,
-        )
-
-    def plan_item_text_edit(
-        self,
-        entry,
-        field,
-        value,
-        project_name,
-        xml_path,
-        xml_text,
-    ):
-        return plan_item_text_edit(
-            entry,
-            field,
-            value,
-            project_name,
-            xml_path,
-            xml_text,
-        )
-
-    def edit_localization_text(self, text, key, value):
-        return edit_localization_text(text, key, value)
-
-
 class _Services:
     def __init__(self, config_dir):
         self.config_dir = Path(config_dir)
@@ -248,7 +168,7 @@ class _Forest:
 
 
 class _Resolver:
-    def assemble_resolved(self, root_path, forest, config_dir, log=None):
+    def assemble_resolved(self, root_path, forest, config_dir, log=None, overlay=None):
         return "", []
 
 
@@ -275,12 +195,7 @@ class _Ctx:
         self.documents = documents
         self.services = _Services(config_dir)
         self.tasks = _Tasks()
-        self.items = ItemCatalogApiAdapter(
-            _ItemsProvider(entry),
-            SimpleNamespace(
-                item_entry=lambda tab_id, section: entry,
-            ),
-        )
+        self.items = FakeItemDomain(entry)
         self.paths = SimpleNamespace(
             key=lambda path: str(Path(path)).lower(),
             same=lambda left, right: (
@@ -320,7 +235,7 @@ class ItemTextRetargetTest(unittest.TestCase):
     ):
         documents = documents or _Documents(defer_async=defer_async)
         ui = _Ui(project_name=project_name, new_files=owned)
-        feature = ItemViewerFeature(
+        feature = make_viewer_feature(
             _Ctx(ui, documents, entry, self.configs),
             session=SimpleNamespace(forest=object()),
         )
@@ -340,12 +255,12 @@ class ItemTextRetargetTest(unittest.TestCase):
             description_text="Старое описание",
             name_key="st_name",
             description_key="st_desc",
-            name_source=LocalizationString(
+            name_source=LocalizationEntry(
                 "st_name",
                 "Старое имя",
                 source,
             ),
-            description_source=LocalizationString(
+            description_source=LocalizationEntry(
                 "st_desc",
                 "Старое описание",
                 source,
@@ -464,13 +379,13 @@ class ItemTextRetargetTest(unittest.TestCase):
             new_files=frozenset({project_xml}),
         )
         cache = CacheService()
-        catalog = ItemCatalogService(
-            _Resolver(),
-            localization_service=LocalizationService(
-                cache_service=cache,
-            ),
+        ctx = make_domain_ctx(
+            Path(self.temp.name),
             cache_service=cache,
+            resolver=_Resolver(),
+            localization=LocalizationService(cache_service=cache),
         )
+        catalog = ItemCatalogService(ctx)
         entry = catalog.build_entry(
             _Forest(self.configs),
             (

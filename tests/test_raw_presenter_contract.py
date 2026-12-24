@@ -240,7 +240,7 @@ class RawPresenterContractTest(unittest.TestCase):
         )
         self.assertIsInstance(ltx_meta, RawTextMetadata)
         self.assertEqual(ltx_meta.tab_id, "base.raw:items.ltx")
-        self.assertTrue(ltx_meta.readonly)
+        self.assertFalse(ltx_meta.readonly)
         self.assertTrue(ltx_meta.notice)
 
         patch_meta = ResolvedLtxHandler(ltx).raw_metadata(
@@ -321,8 +321,10 @@ class RawPresenterContractTest(unittest.TestCase):
             self.assertEqual(text, "raw ltx")
             self.assertEqual(label, "[Raw]items.ltx")
             self.assertEqual(shown["tab_id"], "base.raw:items.ltx")
-            self.assertIs(shown["readonly"], True)
-            self.assertIn("СЫРОЙ ФАЙЛ", shown["notice"])
+            self.assertIs(shown["readonly"], False)
+            self.assertIn("СЫРОЙ ФАЙЛ (РЕДАКТИРУЕМЫЙ)", shown["notice"])
+            self.assertIn("двойным кликом", shown["notice"])
+            self.assertNotIn("Только чтение:", shown["notice"])
             self.assertEqual(shown["line_number"], 2)
             self.assertEqual(shown["request_id"], 23)
             self.assertEqual(shown["owner"], "base")
@@ -354,6 +356,7 @@ class RawPresenterContractTest(unittest.TestCase):
         self.assertEqual(shown["tab_id"], "base.raw:items.xml")
         self.assertIs(shown["readonly"], False)
         self.assertIn("СЫРОЙ XML", shown["notice"])
+        self.assertIn("двойным кликом", shown["notice"])
 
     def test_open_document_raw_uses_ogg_metadata_without_default(self):
         tasks = _QueuedTasks()

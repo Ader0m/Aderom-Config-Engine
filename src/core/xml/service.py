@@ -132,24 +132,6 @@ class XmlResolveService:
             snapshot_id=str(snapshot_id or ""),
         )
 
-    def store_output(self, path, config_dir, value, dxml=True, key=None,
-                     overlay=None, snapshot_id=""):
-        if key is None:
-            key = self.cache_key(
-                path,
-                config_dir,
-                dxml,
-                overlay=overlay,
-            )
-        self._cache_service.set(
-            "xml",
-            key,
-            value,
-            deps=(path, config_dir),
-            snapshot_id=str(snapshot_id or ""),
-        )
-        return key
-
     def store_output_by_key(self, key, value, snapshot_id=""):
         deps = (key[2], key[1]) if len(key) > 2 else ()
         self._cache_service.set(

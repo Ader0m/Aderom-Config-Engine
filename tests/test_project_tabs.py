@@ -163,6 +163,118 @@ class EditorTabsSessionTest(unittest.TestCase):
         self.assertTrue(record["state"]["readonly"])
         self.assertEqual(record["state"]["notice"], "без резолва")
 
+    def test_reload_path_preserves_readonly_and_notice(self):
+        tabs = EditorTabs(can_edit=lambda: True)
+        self.addCleanup(tabs.deleteLater)
+        tabs.show_text(
+            "[a]\nx = 1\n",
+            "[Raw]a.ltx",
+            readonly=True,
+            source_path="a.ltx",
+            notice="Только чтение",
+        )
+        editor = tabs.get_tab("ui.editor")
+        self.assertTrue(editor.editor.isReadOnly())
+
+        tabs.reload_path("a.ltx", "[a]\nx = 2\n")
+
+        self.assertTrue(editor.editor.isReadOnly())
+        self.assertEqual(editor.notice_label.text(), "Только чтение")
+        self.assertFalse(editor.notice_label.isHidden())
+        self.assertIn("x = 2", editor.text())
+        self.assertEqual(
+            tabs.tabText(tabs.indexOf(editor)),
+            "[read-only] [Raw]a.ltx",
+        )
+
+    def test_reload_path_preserves_markers(self):
+        tabs = EditorTabs(can_edit=lambda: True)
+        self.addCleanup(tabs.deleteLater)
+        path = "a.ltx"
+        tabs.show_text(
+            "[a]\nx = 1\n",
+            "[Raw]a.ltx",
+            readonly=False,
+            source_path=path,
+            tab_id="base.raw:a.ltx",
+            baseline_text="[a]\nx = 0\n",
+            notice="notice",
+            change_ranges=((1, 2),),
+        )
+        raw = tabs.get_tab("base.raw:a.ltx")
+        self.assertTrue(
+            raw.editor.markersAtLine(1) & (1 << _CHANGE_MARKER)
+        )
+
+        self.assertEqual(
+            tabs.reload_path(
+                path,
+                "[a]\nx = 4\n",
+                baseline_text="[a]\nx = 0\n",
+                preserve_change_ranges=True,
+            ),
+            1,
+        )
+        self.assertIn("x = 4", raw.text())
+        self.assertTrue(
+            raw.editor.markersAtLine(1) & (1 << _CHANGE_MARKER)
+        )
+        self.assertEqual(
+            tabs.tabText(tabs.indexOf(raw)),
+            "[Raw]a.ltx",
+        )
+        self.assertEqual(raw.notice_label.text(), "notice")
+
+    def test_reload_path_skips_pending_input(self):
+        tabs = EditorTabs(can_edit=lambda: True)
+        self.addCleanup(tabs.deleteLater)
+        path = "a.ltx"
+        tabs.show_text(
+            "[a]\nx = 1\n",
+            "[Raw]a.ltx",
+            readonly=False,
+            source_path=path,
+            tab_id="base.raw:a.ltx",
+        )
+        raw = tabs.get_tab("base.raw:a.ltx")
+
+        raw.editor.setText("[a]\nx = 2\n")
+        self.assertTrue(raw.has_pending)
+        self.assertEqual(
+            tabs.reload_path(
+                path,
+                "[a]\ny = 3\n",
+                skip_pending=True,
+                preserve_change_ranges=True,
+            ),
+            0,
+        )
+        self.assertTrue(raw.has_pending)
+        self.assertIn("x = 2", raw.text())
+        self.assertNotIn("y = 3", raw.text())
+
+    def test_resolved_readonly_notice_explains_mode(self):
+        from ui.editor import ResolvedView
+
+        view = ResolvedView()
+        self.addCleanup(view.deleteLater)
+        self.addCleanup(view._lexer_scheduler.stop)
+
+        view.set_editable(False)
+        self.assertTrue(view.editor.isReadOnly())
+        self.assertFalse(view.notice_label.isHidden())
+        self.assertIn("Только чтение", view.notice_label.text())
+
+        view.set_editable(True)
+        self.assertFalse(view.editor.isReadOnly())
+        self.assertTrue(view.notice_label.isHidden())
+
+        view.set_editing_supported(False)
+        view.set_editable(True)
+        self.assertTrue(view.editor.isReadOnly())
+        self.assertFalse(view.notice_label.isHidden())
+        self.assertIn("не привязана", view.notice_label.text())
+
     def test_missing_owner_tab_shows_message(self):
         tabs = EditorTabs()
         self.addCleanup(tabs.deleteLater)
@@ -461,7 +573,7 @@ class RestoreProjectTabsTest(unittest.TestCase):
             self.assertTrue(
                 window.editor.tabText(
                     window.editor.indexOf(widget)
-                ).startswith("[Raw]")
+                ).startswith("[read-only] [Raw]")
             )
 
             api._complete_reassigned_tabs(source, "base.resolved:a.ltx")
@@ -524,7 +636,7 @@ class RestoreProjectTabsTest(unittest.TestCase):
             first_id = first.id
             second = api.project.create("second", save_mode="root")
             second_id = second.id
-            api._forest = object()
+            api.workspace.set_forest(object())
 
             class _Dialog:
                 def __init__(self, *_args, **_kwargs):

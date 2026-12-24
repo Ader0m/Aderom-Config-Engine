@@ -329,7 +329,7 @@ class ModuleParserUnificationTest(unittest.TestCase):
         self.assertNotIn("def _section_block", item_viewer)
         self.assertNotIn("from core", item_viewer)
 
-        catalog = self._source("app/features/items/catalog.py")
+        catalog = self._source("modules/item_browser/domain/catalog.py")
         self.assertIn("from sdk.features.documents import", catalog)
         self.assertNotIn("def _section_block", catalog)
         self.assertNotIn("from core.api.documents import", catalog)

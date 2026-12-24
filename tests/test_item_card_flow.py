@@ -7,15 +7,16 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from tests.support import SRC  # noqa: F401
+from tests.item_domain_support import make_viewer_feature
 
 from sdk.features.documents import make_tab_id
+from sdk.features.documents import ResolvedSection, ResolvedSectionValue
 
 from tests.qt_support import qapp
 from sdk.features.items import ItemEntry, ItemField
 from ui.bus import EventBus
 from ui.editor import ResolvedView
 from ui.editor_tabs import EditorTabs
-from ui.platform.sdk_bridge import ItemCatalogApiAdapter
 from ui.platform_api import PlatformApi
 from modules.item_browser.item_viewer import ItemCardView, ItemViewerFeature
 
@@ -52,7 +53,15 @@ class _Window:
 
 
 class _Services:
+    def __init__(self):
+        self.cache_control = self
+        self.tree = self
+        self.resolve = self
+
     def invalidate_resolver_cache(self):
+        return None
+
+    def invalidate_paths(self, _paths):
         return None
 
     def build_item_entry_from_block(self, forest, block_text, section,
@@ -98,7 +107,7 @@ class _Ctx:
         self.ui = ui
         self.services = _Services()
         self.documents = ui
-        self.items = ItemCatalogApiAdapter(self.services, ui)
+        self.items = _Services()
         self.projects = ui
         self.tasks = tasks or _Tasks()
         self.paths = ui.paths
@@ -122,26 +131,46 @@ class ResolvedItemFlowTest(unittest.TestCase):
             self.tasks,
             _Services(),
             paths,
-            items=_Services(),
         )
         self.window = _Window()
         self.window.editor = EditorTabs(events=self.events)
         self.api.window = self.window
         self.api.project.create("flow", save_mode="root")
-        self.api._forest = object()
+        self.api.workspace.set_forest(object())
 
         self.tab_id = "base.resolved:system.ltx"
+        self.owner_path = root / "system.ltx"
+        self.owner_path.write_bytes(
+            "[item]\nkind = i_food\ncost = 10\n"
+            .replace("\n", "\r\n")
+            .encode("cp1251")
+        )
+        owner_source = SimpleNamespace(path=self.owner_path)
         self.api.open_resolved_tab(
             self.tab_id,
             "[Res]system.ltx",
             "[item]\nkind = i_food\ncost = 10\n",
-            (None, None, None),
+            (owner_source, owner_source, owner_source),
             root / "system.ltx",
+            sections=(
+                ResolvedSection(
+                    "item",
+                    (),
+                    (
+                        ResolvedSectionValue(
+                            "kind", "i_food", "item", "", ("item",)
+                        ),
+                        ResolvedSectionValue(
+                            "cost", "10", "item", "", ("item",)
+                        ),
+                    ),
+                ),
+            ),
         )
         self.view = self.window.editor.get_tab(self.tab_id)
         self.document = self.api.resolved_document(self.tab_id)
 
-        self.feature = ItemViewerFeature(
+        self.feature = make_viewer_feature(
             _Ctx(self.events, self.api, self.tasks),
             session=None,
         )
@@ -220,8 +249,21 @@ class ResolvedItemFlowTest(unittest.TestCase):
         self.assertIn("kind = i_med", self.view.text())
 
     def test_item_under_cursor_opens_card(self):
+        self.api.register_editor_section_action(
+            "Открыть карточку предмета",
+            lambda context: (
+                self.feature.open_card(context.tab_id, context.section)
+                or True
+            ),
+            shortcut="Ctrl+Shift+I",
+            predicate=lambda context: context.document_format != "xml",
+        )
         self.view.editor.setCursorPosition(0, 0)
-        self.view.open_item_under_cursor()
+        self.assertTrue(
+            self.api.run_editor_section_action(
+                "Открыть карточку предмета"
+            )
+        )
 
         card_tab = make_tab_id("item", "item", parent=self.tab_id)
         self.assertTrue(self.window.editor.has_tab(card_tab))
@@ -240,7 +282,7 @@ class ResolvedItemFlowTest(unittest.TestCase):
             "[Res]system.ltx",
             "[item]\nkind = i_new\n",
             (None, None, None),
-            Path(self._tmp.name) / "system.ltx",
+            self.owner_path,
         )
         self.assertEqual(
             self.document.current_text,
@@ -262,7 +304,7 @@ class ResolvedItemFlowTest(unittest.TestCase):
             "[Res]system.ltx",
             "[item]\nkind = i_external\n",
             (None, None, None),
-            Path(self._tmp.name) / "system.ltx",
+            self.owner_path,
         )
         self.assertIn("kind = i_med", self.document.current_text)
 
@@ -282,7 +324,7 @@ class ResolvedItemFlowTest(unittest.TestCase):
             "[Res]system.ltx",
             "[item]\nkind = i_external\n",
             (None, None, None),
-            Path(self._tmp.name) / "system.ltx",
+            self.owner_path,
         )
         self.assertIn("kind = i_med", self.document.current_text)
 

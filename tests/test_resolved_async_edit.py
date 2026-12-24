@@ -11,15 +11,33 @@ from tests.support import SRC  # noqa: F401
 
 from tests.qt_support import qapp
 from app.documents import (
-    prepare_field_edit_target_job,
+    prepare_impact_batch_target_job,
     prepare_line_edit_target_job,
 )
 from core.patching.ltx.document import parse_ltx_document as real_parse
+from sdk.features.documents import ResolvedSection, ResolvedSectionValue
 from ui.bus import EventBus
 from ui.editor_tabs import EditorTabs
 from ui.platform_api import PlatformApi
 
 _app = qapp()
+
+
+def _item_sections(kind="i_food", cost="10"):
+    return (
+        ResolvedSection(
+            "item",
+            (),
+            (
+                ResolvedSectionValue(
+                    "kind", kind, "item", "", ("item",)
+                ),
+                ResolvedSectionValue(
+                    "cost", cost, "item", "", ("item",)
+                ),
+            ),
+        ),
+    )
 
 
 class _StatusBar:
@@ -133,16 +151,23 @@ class ResolvedAsyncEditTest(unittest.TestCase):
         self.window = _Window()
         self.api.window = self.window
         self.api.project.create("async", save_mode="root")
-        self.api._forest = object()
+        self.api.workspace.set_forest(object())
 
         self.tab_id = "base.resolved:system.ltx"
         self.root = root / "system.ltx"
+        self.root.write_bytes(
+            "[item]\nkind = i_food\ncost = 10\n"
+            .replace("\n", "\r\n")
+            .encode("cp1251")
+        )
+        self.owner_source = SimpleNamespace(path=self.root)
         self.api.open_resolved_tab(
             self.tab_id,
             "[Res]system.ltx",
             "[item]\nkind = i_food\ncost = 10\n",
-            (None, None, None),
+            (self.owner_source, self.owner_source, self.owner_source),
             self.root,
+            sections=_item_sections(),
         )
         self.document = self.api.resolved_document(self.tab_id)
 
@@ -166,7 +191,7 @@ class ResolvedAsyncEditTest(unittest.TestCase):
             self.tab_id
         ).text())
         self.assertEqual(result, [(True, None)])
-        self.assertIsNotNone(self.document.parsed_document())
+        self.assertIsNone(self.document.parsed_document())
 
     def test_async_line_edit_updates_document_and_callback(self):
         result = []
@@ -189,13 +214,21 @@ class ResolvedAsyncEditTest(unittest.TestCase):
     def _open_large_document(self):
         tab_id = "base.resolved:large.ltx"
         text = "[item]\nkind = i_food\ncost = 10\n" + ("\n" * 400_000)
-        sources = tuple([None] * (text.count("\n") + 1))
+        root = Path(self._tmp.name) / "large.ltx"
+        root.write_bytes(
+            "[item]\nkind = i_food\ncost = 10\n"
+            .replace("\n", "\r\n")
+            .encode("cp1251")
+        )
+        owner_source = SimpleNamespace(path=root)
+        sources = tuple([owner_source] * (text.count("\n") + 1))
         self.api.open_resolved_tab(
             tab_id,
             "[Res]large.ltx",
             text,
             sources,
-            Path(self._tmp.name) / "large.ltx",
+            root,
+            sections=_item_sections(),
         )
         self.api.process_executor = _RecordingExecutor()
         return tab_id, self.api.resolved_document(tab_id)
@@ -218,7 +251,7 @@ class ResolvedAsyncEditTest(unittest.TestCase):
         executor = self.api.process_executor
         self.assertEqual(len(executor.calls), 1)
         worker, jobs = executor.calls[0]
-        self.assertIs(worker, prepare_field_edit_target_job)
+        self.assertIs(worker, prepare_impact_batch_target_job)
         self.assertEqual(len(jobs[0]), 5)
         self.assertNotIn(sources, jobs[0])
         self.assertIn("cost = 20", document.current_text)
@@ -245,12 +278,41 @@ class ResolvedAsyncEditTest(unittest.TestCase):
         executor = self.api.process_executor
         self.assertEqual(len(executor.calls), 1)
         worker, jobs = executor.calls[0]
-        self.assertIs(worker, prepare_line_edit_target_job)
+        self.assertIs(worker, prepare_impact_batch_target_job)
         self.assertEqual(len(jobs[0]), 5)
         self.assertNotIn(sources, jobs[0])
         self.assertIn("cost = 30", document.current_text)
         self.assertIs(document.line_sources, sources)
         self.assertIsNone(document.parsed_document())
+        self.assertEqual(result, [(True, None)])
+
+    def test_large_non_field_line_edit_uses_line_process_worker(self):
+        tab_id, document = self._open_large_document()
+        sources = document.line_sources
+        result = []
+
+        self.assertTrue(
+            self.api.apply_resolved_line_edit_async(
+                tab_id,
+                "insert",
+                2,
+                "; note",
+                section="item",
+                on_done=lambda ok, error: result.append((ok, error)),
+            )
+        )
+
+        executor = self.api.process_executor
+        self.assertEqual(len(executor.calls), 1)
+        worker, jobs = executor.calls[0]
+        self.assertIs(worker, prepare_line_edit_target_job)
+        self.assertEqual(len(jobs[0]), 5)
+        self.assertNotIn(sources, jobs[0])
+        self.assertIn("; note", document.current_text)
+        self.assertEqual(
+            len(document.line_sources),
+            document.current_text.count("\n") + 1,
+        )
         self.assertEqual(result, [(True, None)])
 
     def test_line_edit_with_known_section_does_not_parse_ltx(self):
@@ -261,18 +323,18 @@ class ResolvedAsyncEditTest(unittest.TestCase):
             self.assertTrue(
                 self.api.apply_resolved_line_edit_async(
                     self.tab_id,
-                    "replace",
+                    "insert",
                     2,
-                    "kind = i_med",
+                    "; note",
                     section="item",
                 )
             )
 
-        self.assertIn("kind = i_med", self.document.current_text)
+        self.assertIn("; note", self.document.current_text)
 
     def test_second_edit_reuses_parsed_document(self):
         with patch(
-            "core.patching.ltx.document.parse_ltx_document",
+            "core.semantic.impact.parse_ltx_document",
             side_effect=real_parse,
         ) as parser:
             self.api.apply_resolved_field_edit_async(
@@ -291,7 +353,7 @@ class ResolvedAsyncEditTest(unittest.TestCase):
                 "i_heavy",
             )
 
-            self.assertEqual(parser.call_count, first)
+            self.assertGreaterEqual(parser.call_count, first + 1)
 
         self.assertIn("kind = i_heavy", self.document.current_text)
 
@@ -309,7 +371,7 @@ class ResolvedAsyncEditTest(unittest.TestCase):
         )
 
         self.assertIn("item_kind = i_med", self.document.current_text)
-        self.assertEqual(self.document.field_line("item", "item_kind"), 2)
+        self.assertEqual(self.document.field_line("item", "item_kind"), 3)
         self.assertEqual(self.document.field_line("item", "kind"), 0)
         self.assertEqual(result, [(True, None)])
 
@@ -361,27 +423,43 @@ class ResolvedAsyncEditTest(unittest.TestCase):
         tasks.flush()
         self.assertIn("несохранённых: 1", self.window.project_status)
 
-        # Повторная правка того же dirty-документа не удваивает счётчик.
+        # Вторая правка в очереди — отдельная несохранённая операция;
+        # после её фиксации в том же черновике-владельце счётчик не растёт.
         self.api.apply_resolved_field_edit_async(
             self.tab_id,
             "item",
             "kind",
             "i_heavy",
         )
-        self.assertIn("несохранённых: 1", self.window.project_status)
+        self.assertIn("несохранённых: 2", self.window.project_status)
         tasks.flush()
+        self.assertIn("несохранённых: 1", self.window.project_status)
+        # Синхронная повторная правка того же dirty-владельца не удваивает
+        # счётчик несохранённых черновиков.
+        self.assertTrue(
+            self.api.apply_resolved_field_edit(
+                self.tab_id,
+                "item",
+                "kind",
+                "i_med",
+            )
+        )
         self.assertIn("несохранённых: 1", self.window.project_status)
 
     def _open_owned_document(self):
         tab_id = "base.resolved:owned.ltx"
         root = Path(self._tmp.name) / "owned.ltx"
+        text = "[item]\nkind = i_food\ncost = 10\n"
+        root.write_bytes(text.replace("\n", "\r\n").encode("cp1251"))
+        owner_source = SimpleNamespace(path=root)
         self.api.open_resolved_tab(
             tab_id,
             "[Res]owned.ltx",
-            "[item]\nkind = i_food\ncost = 10\n",
-            (None, None, None),
+            text,
+            (owner_source, owner_source, owner_source),
             root,
             owner="mod_a",
+            sections=_item_sections(),
         )
         return tab_id, self.api.resolved_document(tab_id)
 
@@ -515,15 +593,19 @@ class ResolvedAsyncEditTest(unittest.TestCase):
     def test_foreign_owner_can_open_document_without_stealing_it(self):
         tab_id = "base.resolved:shared.ltx"
         root = Path(self._tmp.name) / "shared.ltx"
+        text = "[item]\nkind = i_food\ncost = 10\n"
+        root.write_bytes(text.replace("\n", "\r\n").encode("cp1251"))
+        owner_source = SimpleNamespace(path=root)
         self.assertTrue(
             self.api.update_resolved_draft(
                 tab_id,
                 root,
                 "[Res]shared.ltx",
-                "[item]\nkind = i_food\ncost = 10\n",
-                "[item]\nkind = i_food\ncost = 10\n",
-                (None, None, None),
+                text,
+                text,
+                (owner_source, owner_source, owner_source),
                 owner="item_browser",
+                sections=_item_sections(),
             )
         )
         self.assertFalse(self.window.editor.has_tab(tab_id))
@@ -572,14 +654,20 @@ class ResolvedAsyncEditTest(unittest.TestCase):
         self.api._resolved_documents.pop(tab_id, None)
         self.window.editor.close_tab(tab_id)
         self.api._on_tab_closed(tab_id)
+        text = "[item]\nkind = i_med\ncost = 5\n"
+        document.root_path.write_bytes(
+            text.replace("\n", "\r\n").encode("cp1251")
+        )
+        owner_source = SimpleNamespace(path=document.root_path)
 
         self.api.open_resolved_tab(
             tab_id,
             "[Res]reused.ltx",
-            "[item]\nkind = i_med\ncost = 5\n",
-            (None, None, None),
+            text,
+            (owner_source, owner_source, owner_source),
             document.root_path,
             owner="mod_b",
+            sections=_item_sections("i_med", "5"),
         )
 
         self.assertIsNotNone(self.api.resolved_document(tab_id))

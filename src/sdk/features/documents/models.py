@@ -8,6 +8,11 @@ from pathlib import Path
 from typing import Optional, Protocol, Sequence
 
 
+INHERITANCE_MODE_ASK = "ask"
+INHERITANCE_MODE_PRESERVE = "preserve_children"
+INHERITANCE_MODE_PROPAGATE = "propagate_children"
+
+
 class LineSource(Protocol):
     """Владелец строки итогового текста (см. core.models.LineSource)."""
 
@@ -129,12 +134,22 @@ class ResolvedLtxResult:
 
 @dataclass(frozen=True)
 class ResolvedDraftInfo:
-    """Черновик resolved-файла активного проекта."""
+    """Черновик resolved-файла активного проекта.
+
+    ``sections`` — семантическая модель секций с родителями и
+    происхождением эффективных значений для живого resolved-документа.
+    Пустой кортеж означает, что модель недоступна (не-LTX или документ
+    открыт без ``assemble_resolved(..., include_sections=True)``); модель
+    не выводится из текста заголовков ``[name]``. Для LTX-семантических
+    правок provenance обязательна; текущая версия resolved-черновика
+    сохраняет её в JSON и восстанавливает вместе с документом.
+    """
 
     text: str
     saved_text: str = ""
     original_text: str = ""
     line_sources: tuple = field(default_factory=tuple)
+    sections: tuple[ResolvedSection, ...] = field(default_factory=tuple)
 
     @property
     def is_dirty(self) -> bool:
@@ -156,12 +171,68 @@ class ResolvedFieldEdit:
     ``action`` — ``"set"`` (заменить существующее поле или добавить
     отсутствующее) или ``"delete"`` (удалить поле). Поле ``(section,
     key)`` может встречаться в одном пакете только один раз.
+
+    ``inheritance_mode`` — необязательный явный режим обработки
+    наследования для шага: ``ask``, ``preserve_children`` или
+    ``propagate_children``. Приоритет: явный режим шага > настройка
+    проекта ``inheritance_edit_policy`` > встроенный
+    ``preserve_children``. ``None`` означает «взять режим из настройки
+    проекта» (а при её отсутствии — ``preserve_children``).
+
+    ``blocking_value`` — доменное значение платформы для сохранения
+    отсутствия нового ключа у наследников (например, ``"0.0"``).
+    Платформа передаёт его как значение поля и не интерпретирует
+    доменный смысл; пустая строка — значение не задано.
     """
 
     section: str
     key: str
     action: str = "set"
     value: str = ""
+    inheritance_mode: Optional[str] = None
+    blocking_value: str = ""
+
+
+@dataclass(frozen=True)
+class ResolvedImpactEntry:
+    """Строка отчёта о влиянии правки resolved-поля.
+
+    ``kind`` — вид влияния (``direct``, ``inherited``,
+    ``local_override``, ``new_inherited``, ``fallback``, ``deleted`` и
+    т.п.), ``source_section``/``parent``/``chain`` — происхождение
+    значения, ``target`` отмечает целевую секцию правки,
+    ``needs_decision`` — требуется решение пользователя по строке.
+    """
+
+    section: str
+    key: str
+    action: str
+    old_value: Optional[str] = None
+    new_value: Optional[str] = None
+    kind: str = ""
+    source_section: str = ""
+    parent: str = ""
+    chain: tuple[str, ...] = field(default_factory=tuple)
+    target: bool = False
+    needs_decision: bool = False
+
+
+@dataclass(frozen=True)
+class ResolvedImpactReport:
+    """Отчёт impact-анализа правок resolved-документа (data-only).
+
+    ``mode`` — эффективный режим обработки наследования, ``entries`` —
+    затронутые секции/ключи с происхождением, ``needs_decision`` —
+    есть ли строки, требующие решения пользователя, ``error`` —
+    причина недоступности анализа вместо эвристики. DTO pickle-совместим
+    для фоновых worker'ов.
+    """
+
+    tab_id: str = ""
+    mode: str = ""
+    entries: tuple[ResolvedImpactEntry, ...] = field(default_factory=tuple)
+    needs_decision: bool = False
+    error: str = ""
 
 
 class ResolvedEditsHandle(Protocol):

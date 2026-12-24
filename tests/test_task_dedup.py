@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from tests.support import ROOT, SRC  # noqa: F401
+from tests.item_domain_support import make_viewer_feature
 from tests.qt_support import qapp
 
 from sdk.contracts import GraphNode, SectionGraph
@@ -487,7 +488,7 @@ class ItemBrowserTaskDedupTest(unittest.TestCase):
         ctx = _Ctx()
         ctx.events = _Events()
         ctx.tasks = _WaitingTasks()
-        feature = ItemViewerFeature(ctx, _Session())
+        feature = make_viewer_feature(ctx, _Session())
         try:
             for name in (
                 "_request_seq",

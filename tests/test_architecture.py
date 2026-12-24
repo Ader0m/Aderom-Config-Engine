@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Проверка границ слоёв по импортам.
 
-Правила матрицы импортов — docs/Целевая архитектура приложения.md, §3.3.
+Правила матрицы импортов — docs/Целевая архитектура приложения.md, §2.3.
 Текущие legacy-исключения зафиксированы в tests/architecture_allowlist.py
 и разделе «Legacy» docs/README.md. Новые исключения добавляет только
 оператор.
@@ -312,7 +312,7 @@ class ArchitectureBoundaryTest(unittest.TestCase):
                 self.assertTrue(files, "не найдены .py файлы в %s" % package)
                 self.assertIn(known, files, "не найден ожидаемый файл %s" % known)
 
-    def test_composition_root_wires_item_service_into_platform_api(self):
+    def test_composition_root_does_not_wire_item_service_into_platform(self):
         tree = _parse(ROOT / "main.py")
         calls = [
             node
@@ -323,14 +323,122 @@ class ArchitectureBoundaryTest(unittest.TestCase):
         ]
         self.assertTrue(calls, "PlatformApi не создаётся в main.py")
         keywords = {keyword.arg for keyword in calls[0].keywords}
-        self.assertIn("items", keywords)
+        self.assertNotIn("items", keywords)
         self.assertIn("snapshot_service", keywords)
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        self.assertNotIn("ItemFeatureService", source)
+        self.assertNotIn("app.features.items", source)
 
     def test_modules_do_not_import_core_app_platform_or_ui(self):
         for path in _files("modules"):
             roots = _imports(path)
-            for forbidden in ("core", "app", "platform", "ui"):
+            for forbidden in ("core", "app", "platform", "ui", "runtime_guard"):
                 self.assertNotIn(forbidden, roots, str(path))
+
+    def test_item_browser_imports_only_sdk_pyqt_stdlib_and_own_package(self):
+        import sys
+
+        allowed_stdlib = set(sys.stdlib_module_names)
+        module_root = ROOT / "modules" / "item_browser"
+        for path in sorted(module_root.rglob("*.py")):
+            if "__pycache__" in path.parts:
+                continue
+            for target in _module_targets(path):
+                root_name = target.split(".")[0]
+                if root_name in ("sdk", "PyQt5"):
+                    continue
+                if root_name in allowed_stdlib:
+                    continue
+                if target == "modules.item_browser" or target.startswith(
+                    "modules.item_browser."
+                ):
+                    continue
+                self.fail(
+                    "item_browser импортирует запрещённый модуль: %s -> %s"
+                    % (_rel(path), target)
+                )
+
+    def test_item_browser_has_no_cache_signature_or_hash_helpers(self):
+        forbidden = (
+            "hashlib",
+            "file_stamp",
+            "file_subtree_signature",
+            "project_overlay_signature",
+            "ObjectCache",
+            "register_backend",
+            "CacheService",
+            "sha1",
+        )
+        for path in sorted(
+            (ROOT / "modules" / "item_browser").rglob("*.py")
+        ):
+            if "__pycache__" in path.parts:
+                continue
+            source = path.read_text(encoding="utf-8-sig")
+            for token in forbidden:
+                self.assertNotIn(
+                    token,
+                    source,
+                    "%s: %s" % (_rel(path), token),
+                )
+            self.assertNotIn(".read_text(", source, _rel(path))
+            self.assertNotIn(".read_bytes(", source, _rel(path))
+
+    def test_item_browser_has_no_direct_filesystem_probes(self):
+        forbidden_attrs = {
+            "is_file",
+            "is_dir",
+            "is_symlink",
+            "exists",
+            "open",
+            "read_text",
+            "read_bytes",
+            "write_text",
+            "write_bytes",
+            "stat",
+            "lstat",
+            "iterdir",
+            "glob",
+            "rglob",
+            "mkdir",
+            "unlink",
+            "rename",
+            "touch",
+            "resolve",
+        }
+        offenders = []
+        for path in sorted(
+            (ROOT / "modules" / "item_browser").rglob("*.py")
+        ):
+            if "__pycache__" in path.parts:
+                continue
+            tree = _parse(path)
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                func = node.func
+                if (
+                    isinstance(func, ast.Attribute)
+                    and func.attr in forbidden_attrs
+                ):
+                    offenders.append(
+                        "%s:%d %s"
+                        % (_rel(path), node.lineno, ast.unparse(func))
+                    )
+                elif (
+                    isinstance(func, ast.Name)
+                    and func.id == "open"
+                ):
+                    offenders.append(
+                        "%s:%d %s"
+                        % (_rel(path), node.lineno, ast.unparse(func))
+                    )
+        self.assertEqual(
+            offenders,
+            [],
+            "прямые пробы/I/O файловой системы в item_browser:\n"
+            + "\n".join(offenders),
+        )
 
     def test_modules_do_not_import_other_modules(self):
         for path in _files("modules"):
@@ -375,6 +483,36 @@ class ArchitectureBoundaryTest(unittest.TestCase):
             roots = _imports(path)
             for forbidden in ("ui", "platform", "modules"):
                 self.assertNotIn(forbidden, roots, str(path))
+
+    def test_app_ui_core_have_no_item_domain_or_hooks(self):
+        forbidden = (
+            "ItemCardRequest",
+            "ITEM_CARD_REQUESTED",
+            "ItemCatalogApiAdapter",
+            "ItemFeatureService",
+            "ctx.items",
+            "ui.item_card_at_cursor",
+            "ITEM_SECTION_MIME",
+        )
+        for package in ("app", "ui", "core"):
+            for path in _files(package):
+                visit = path.read_text(encoding="utf-8-sig")
+                for token in forbidden:
+                    self.assertNotIn(
+                        token,
+                        visit,
+                        "%s: %s" % (_rel(path), token),
+                    )
+        self.assertFalse((ROOT / "app" / "features" / "items").exists())
+        self.assertFalse(
+            (ROOT / "ui" / "platform" / "sdk_bridge" / "items.py").exists()
+        )
+        editor = (ROOT / "ui" / "editor.py").read_text(
+            encoding="utf-8-sig"
+        )
+        self.assertNotIn("Открыть карточку предмета", editor)
+        self.assertNotIn("Ctrl+Shift+I", editor)
+        self.assertIn("Открыть карточку секции", editor)
 
     def test_app_has_no_qt(self):
         for path in _files("app"):

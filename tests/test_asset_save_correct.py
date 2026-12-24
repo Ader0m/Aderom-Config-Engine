@@ -228,7 +228,7 @@ class AssetSaveQueueTest(unittest.TestCase):
         self.window = _Window()
         self.api.window = self.window
         self.project = self.api.project.create("assets", save_mode="root")
-        self.api._forest = None
+        self.api.workspace.set_forest(None)
         self.sounds = self.root / "gamedata" / "sounds"
         self.sounds.mkdir(parents=True)
         self.asset = self.sounds / "a.ogg"

@@ -3,7 +3,11 @@
 
 from __future__ import annotations
 
-from typing import Callable, Optional, Protocol
+from typing import Callable, Optional, Protocol, Sequence
+
+
+class TaskCancelled(RuntimeError):
+    """Операция отменена (SDK-ошибка вместо ``app.processes.ProcessCancelled``)."""
 
 
 class TaskApi(Protocol):
@@ -73,6 +77,32 @@ class TaskApi(Protocol):
 
     def operation_active(self, operation_key: str) -> bool:
         """Активна ли операция с указанным ключом (queued/running)."""
+
+    def can_spawn_processes(self) -> bool:
+        """Можно ли безопасно поднять spawn-пул процессов."""
+
+    def process_workers(self) -> int:
+        """Число процессов общего пула (ProcessExecutor.workers)."""
+
+    def process_map(
+        self,
+        fn: Callable,
+        args: Sequence,
+        *,
+        chunksize: int = 1,
+        progress: Optional[Callable[[int, int, str], None]] = None,
+    ) -> tuple:
+        """Параллельно выполнить top-level ``fn(*args_item)``.
+
+        Вызывается из фоновой задачи ``ctx.tasks.run``: отмена и прогресс
+        привязаны к текущей задаче (её ``owner``/``operation_key``).
+        ``args`` — последовательность кортежей позиционных аргументов.
+        При отмене текущей задачи поднимает :class:`TaskCancelled`;
+        ошибки worker'а пробрасываются. ``progress(done, total, message)``
+        вызывается из рабочего потока задачи (как ``ctx.tasks.progress``).
+        Результаты возвращаются в порядке завершения, как у
+        ``ProcessExecutor.map``.
+        """
 
 class EventApi(Protocol):
     """Шина событий, доступная модулю через ``ctx.events``.

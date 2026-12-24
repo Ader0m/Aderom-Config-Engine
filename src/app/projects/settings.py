@@ -163,6 +163,10 @@ class ProjectSettingsRegistry:
         with self._lock:
             return self._settings.get(str(key or "").strip())
 
+    def owner(self, key: str) -> str:
+        with self._lock:
+            return self._owners.get(str(key or "").strip(), "")
+
     def default(self, key: str, fallback=None):
         setting = self.get(key)
         if setting is None:

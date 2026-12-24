@@ -1,7 +1,10 @@
 # -*- coding: utf-8 -*-
 """TreeQueryService — запросы к уже построенному дереву."""
 
+from __future__ import annotations
+
 from core.resolver.attribution import build_source_map, pretty_source
+from core.tools.fs import forest_rel_path
 
 
 class TreeQueryService:
@@ -27,7 +30,7 @@ class TreeQueryService:
 
 # ------------------------------------------------------------ функции
 def node_sort_key(forest, path, col):
-    rel = forest.rel_paths.get(path, str(path)).lower()
+    rel = forest_rel_path(forest, path).lower()
 
     if col == "files":
         return (forest.subtree_counts.get(path, 1), rel)
@@ -61,7 +64,7 @@ def search_nodes(forest, text):
         p
         for p in candidates
         if text in p.name.lower()
-        or text in forest.rel_paths.get(p, "").lower()
+        or text in forest_rel_path(forest, p).lower()
     ]
 
     return sort_nodes(forest, out, "path")
@@ -84,7 +87,7 @@ def generate_report(forest, col="path", reverse=False) -> str:
         lines.append(
             "%s;%d;%d"
             % (
-                forest.rel_paths.get(p, str(p)),
+                forest_rel_path(forest, p),
                 forest.subtree_counts.get(p, 1),
                 len(forest.display_children.get(p, [])),
             )

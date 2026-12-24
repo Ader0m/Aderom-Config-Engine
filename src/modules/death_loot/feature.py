@@ -8,14 +8,17 @@ from pathlib import Path
 
 from sdk import WindowSpec
 from sdk.contracts.events import Events
-from sdk.features.documents import ResolvedFieldEdit, make_tab_id
+from sdk.features.documents import (
+    INHERITANCE_MODE_ASK,
+    INHERITANCE_MODE_PRESERVE,
+    INHERITANCE_MODE_PROPAGATE,
+    ResolvedFieldEdit,
+    make_tab_id,
+)
 
 from .domain import (
     DeathLootModel,
-    affected_inheritors,
-    build_add_edits,
     build_loot_model,
-    descendant_sections,
     item_base_section,
     item_key_for_uses,
     split_item_uses,
@@ -91,6 +94,7 @@ class DeathLootFeature(TaskRunnerMixin):
             on_uses_edit=self._edit_uses,
             on_delete_item=self._delete_item,
             on_add_item=self._add_item,
+            preview_add_item=self._preview_add_item,
             on_global_search=self._search_global,
             on_window_closed=self._on_window_closed,
             on_copy_text=self.ctx.ui.copy_to_clipboard,
@@ -397,6 +401,7 @@ class DeathLootFeature(TaskRunnerMixin):
                 result.text,
                 result.text,
                 tuple(result.line_sources),
+                sections=tuple(result.sections),
             )
             if not applied:
                 self.ctx.ui.log(
@@ -471,6 +476,36 @@ class DeathLootFeature(TaskRunnerMixin):
             if self._window is not None:
                 self._window.refresh_current_section()
 
+    def _preview_add_item(self, section_name, key, chance_text, callback):
+        edit = ResolvedFieldEdit(
+            section=str(section_name or ""),
+            key=str(key or ""),
+            action="set",
+            value=str(chance_text or ""),
+            inheritance_mode=INHERITANCE_MODE_PROPAGATE,
+            blocking_value="0.0",
+        )
+        called = [False]
+
+        def done(report, error):
+            if called[0]:
+                return
+            called[0] = True
+            if callable(callback):
+                callback(report, error)
+
+        if not self._tab_id:
+            done(None, "Resolved-документ не открыт")
+            return False
+        queued = self.ctx.documents.analyze_resolved_edits_async(
+            self._tab_id,
+            (edit,),
+            on_done=done,
+        )
+        if queued is False and not called[0]:
+            done(None, "Не удалось запустить анализ изменений.")
+        return queued
+
     def _edit_chance(self, section_name, item_id, text):
         if self._model is None:
             return
@@ -489,45 +524,9 @@ class DeathLootFeature(TaskRunnerMixin):
                 key=item_id,
                 action="set",
                 value=normalized,
+                inheritance_mode=INHERITANCE_MODE_ASK,
             )
         ]
-        inheritors = affected_inheritors(
-            self._model,
-            section.name,
-            item_id,
-        )
-        if inheritors:
-            rows = None
-            if self._window is not None:
-                rows = self._window.prompt_parent_edit(
-                    section.name,
-                    item_id,
-                    normalized,
-                    inheritors,
-                )
-            else:
-                return
-            if rows is None:
-                self._window.refresh_current_section()
-                return
-            for child_name, old_value, new_value in rows:
-                if new_value == old_value:
-                    continue
-                child_value, child_error = validate_chance(new_value)
-                if child_error:
-                    self.ctx.ui.show_error(
-                        "[%s]: %s" % (child_name, child_error)
-                    )
-                    self._window.refresh_current_section()
-                    return
-                edits.append(
-                    ResolvedFieldEdit(
-                        section=child_name,
-                        key=item_id,
-                        action="set",
-                        value=child_value,
-                    )
-                )
         self._apply_edits(edits, "Правка шанса")
 
     def _cancel_search(self):
@@ -709,6 +708,7 @@ class DeathLootFeature(TaskRunnerMixin):
                     section=section.name,
                     key=entry.item_id,
                     action="delete",
+                    inheritance_mode=INHERITANCE_MODE_PRESERVE,
                 )
             )
         else:
@@ -718,6 +718,7 @@ class DeathLootFeature(TaskRunnerMixin):
                     key=entry.item_id,
                     action="set",
                     value="0.0",
+                    inheritance_mode=INHERITANCE_MODE_PRESERVE,
                 )
             )
         edits.append(
@@ -726,6 +727,8 @@ class DeathLootFeature(TaskRunnerMixin):
                 key=new_key,
                 action="set",
                 value=entry.raw_value,
+                inheritance_mode=INHERITANCE_MODE_PRESERVE,
+                blocking_value="0.0",
             )
         )
         if not self._model.count_for(new_key):
@@ -736,6 +739,8 @@ class DeathLootFeature(TaskRunnerMixin):
                     key=new_key,
                     action="set",
                     value=old_count or "1, 1",
+                    inheritance_mode=INHERITANCE_MODE_PRESERVE,
+                    blocking_value="0.0",
                 )
             )
         if (
@@ -748,20 +753,8 @@ class DeathLootFeature(TaskRunnerMixin):
                     key=new_key,
                     action="set",
                     value="0.0",
-                )
-            )
-        for child_name in descendant_sections(self._model, section.name):
-            child = self._model.section(child_name)
-            if child is None or child.group == "service":
-                continue
-            if child.entry_map().get(new_key.lower()) is not None:
-                continue
-            edits.append(
-                ResolvedFieldEdit(
-                    section=child.name,
-                    key=new_key,
-                    action="set",
-                    value="0.0",
+                    inheritance_mode=INHERITANCE_MODE_PRESERVE,
+                    blocking_value="0.0",
                 )
             )
         self._apply_edits(edits, "Правка количества использований")
@@ -837,14 +830,70 @@ class DeathLootFeature(TaskRunnerMixin):
                 self.ctx.ui.show_error(uses_error)
                 return
             key = item_key_for_uses(base, uses_value, meta.max_uses)
-        edits = build_add_edits(
-            self._model,
-            section.name,
-            key,
-            normalized_chance,
-            normalized_count,
-            excluded_sections,
-        )
+        edits = [
+            ResolvedFieldEdit(
+                section=section.name,
+                key=key,
+                action="set",
+                value=normalized_chance,
+                inheritance_mode=INHERITANCE_MODE_PROPAGATE,
+                blocking_value="0.0",
+            )
+        ]
+        if not self._model.count_for(key):
+            edits.append(
+                ResolvedFieldEdit(
+                    section="item_count",
+                    key=key,
+                    action="set",
+                    value=normalized_count or "1, 1",
+                    inheritance_mode=INHERITANCE_MODE_PRESERVE,
+                    blocking_value="0.0",
+                )
+            )
+        if (
+            section.name.lower() != "clean_body"
+            and not self._model.has_clean_body(key)
+        ):
+            edits.append(
+                ResolvedFieldEdit(
+                    section="clean_body",
+                    key=key,
+                    action="set",
+                    value="0.0",
+                    inheritance_mode=INHERITANCE_MODE_PRESERVE,
+                    blocking_value="0.0",
+                )
+            )
+        target_low = section.name.lower()
+        seen_excluded = set()
+        for name in tuple(excluded_sections or ()):
+            excluded_name = str(name or "").strip()
+            if not excluded_name:
+                continue
+            excluded_low = excluded_name.lower()
+            if (
+                excluded_low == target_low
+                or excluded_low in seen_excluded
+            ):
+                continue
+            excluded_section = self._model.section(excluded_name)
+            if (
+                excluded_section is None
+                or excluded_section.group == "service"
+            ):
+                continue
+            seen_excluded.add(excluded_low)
+            edits.append(
+                ResolvedFieldEdit(
+                    section=excluded_section.name,
+                    key=key,
+                    action="set",
+                    value="0.0",
+                    inheritance_mode=INHERITANCE_MODE_PRESERVE,
+                    blocking_value="0.0",
+                )
+            )
         self._apply_edits(edits, "Добавление предмета")
 
     # -------------------------------------------------- drag-and-drop

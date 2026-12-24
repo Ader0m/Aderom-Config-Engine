@@ -89,10 +89,54 @@ def forest_config_dir(forest, config_dir=None) -> Optional[Path]:
 
 
 def rel_path(p, base) -> str:
+    """Относительный путь ``p`` от ``base`` — единый примитив вычисления.
+
+    При разных дисках или недопустимых аргументах возвращает ``str(p)``.
+    """
+    if base is None:
+        return str(p)
     try:
         return os.path.relpath(str(p), str(base))
-    except ValueError:
+    except (TypeError, ValueError):
         return str(p)
+
+
+def forest_rel_path(forest, path, *, scan_dir=None) -> str:
+    """Канонический относительный путь файла леса VFS.
+
+    Единая политика разрешения (первый непустой результат):
+    1. ``forest.rel_paths[path]`` — уже посчитанный путь дерева;
+    2. путь относительно ``forest.scan_dir`` через :func:`rel_path`,
+       если файл лежит внутри каталога сканирования;
+    3. имя файла (``Path(path).name``), для безымянного пути —
+       ``str(path)``.
+
+    ``scan_dir`` — необязательная явная база (например, уже
+    нормализованный ``forest_scan_dir``); по умолчанию берётся
+    ``forest.scan_dir``.
+    """
+    path = Path(path)
+    rel_paths = getattr(forest, "rel_paths", None) or {}
+    try:
+        existing = rel_paths.get(path)
+    except (AttributeError, TypeError):
+        existing = None
+    if existing:
+        return str(existing)
+
+    if scan_dir is None:
+        scan_dir = getattr(forest, "scan_dir", None)
+    if scan_dir:
+        try:
+            path.relative_to(Path(scan_dir))
+        except (TypeError, ValueError):
+            pass
+        else:
+            relative = rel_path(path, scan_dir)
+            if relative:
+                return relative
+
+    return path.name or str(path)
 
 
 def pattern_match(name: str, mask: str) -> bool:
@@ -106,6 +150,16 @@ def pattern_match(name: str, mask: str) -> bool:
     ) + "$"
 
     return re.match(rx, str(name).lower()) is not None
+
+
+def path_is_file(path) -> bool:
+    """True, если путь указывает на существующий файл."""
+    if path is None:
+        return False
+    try:
+        return Path(path).is_file()
+    except (OSError, ValueError):
+        return False
 
 
 def read_bytes(path) -> bytes:
@@ -214,22 +268,6 @@ def scan_files(root_dir, suffixes=None):
     return sorted(out, key=lambda x: str(x).lower())
 
 
-def scan_ltx_files(root_dir):
-    """
-    Рекурсивно находит все .ltx файлы.
-    """
-    return scan_files(root_dir, {".ltx"})
-
-
-def scan_xml_files(root_dir):
-    """
-    Рекурсивно находит все .xml файлы.
-
-    XML — отдельный, независимый от LTX набор: у него нет #include и он
-    не участвует в проходе резолвера. Ядро лишь показывает его в дереве,
-    чтобы файл можно было открыть сырым текстом.
-    """
-    return scan_files(root_dir, {".xml"})
 
 
 def find_system_ltx(selected_dir) -> Optional[Path]:
@@ -307,19 +345,17 @@ def find_resolver_script(bases=None) -> Optional[Path]:
 
     Приоритет:
     1. Папка ``core/resolver/``.
-    2. Папка ``core/`` (совместимость со старым расположением).
-    3. Переданные базы.
-    4. Импорт через importlib.
+    2. Переданные базы.
+    3. Импорт через importlib.
     """
     tools_dir = Path(__file__).resolve().parent
     core_dir = tools_dir.parent
     resolver_dir = core_dir / "resolver"
 
-    for directory in (resolver_dir, core_dir):
-        for name in RESOLVER_CANDIDATES:
-            p = directory / name
-            if p.is_file():
-                return normalize_path(p)
+    for name in RESOLVER_CANDIDATES:
+        p = resolver_dir / name
+        if p.is_file():
+            return normalize_path(p)
 
     if bases is None:
         bases = build_search_bases(core_dir.parent, core_dir)

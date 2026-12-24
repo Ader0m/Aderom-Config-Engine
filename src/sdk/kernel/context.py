@@ -46,7 +46,10 @@ class ModuleContext:
         documents=None,
         patches=None,
         projects=None,
-        items=None,
+        cache=None,
+        assets=None,
+        localization=None,
+        textures=None,
         registrations=None,
         available_modules=None,
     ):
@@ -77,7 +80,10 @@ class ModuleContext:
         self.documents = documents
         self.patches = patches
         self.projects = projects
-        self.items = items
+        self.cache = cache
+        self.assets = assets
+        self.localization = localization
+        self.textures = textures
 
     def log(self, msg):
         self.ui.log(msg)

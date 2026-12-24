@@ -14,7 +14,9 @@ from sdk.features.documents.models import (
     ResolvedDraftInfo,
     ResolvedEditsHandle,
     ResolvedFieldEdit,
+    ResolvedImpactReport,
     ResolvedLineEdit,
+    ResolvedSection,
 )
 
 
@@ -91,7 +93,9 @@ class DocumentApi(Protocol):
         """Точечно изменить живой resolved-документ.
 
         Возвращает ``False``, если строка/документ не найдены или
-        изменение не удалось зафиксировать.
+        изменение не удалось зафиксировать. Низкоуровневая строковая
+        операция; полевое изменение (``key = value``) разбирается общим
+        impact-конвейером с режимом из настройки проекта по умолчанию.
         """
 
     def apply_resolved_line_edit_async(
@@ -109,7 +113,8 @@ class DocumentApi(Protocol):
         worker; в UI применяется готовый ``LineEditIntent``.
         ``section`` позволяет не строить LTX-индекс только ради имени
         секции. ``on_done(ok, error)`` вызывается в UI-потоке.
-        Возвращает ``False``, если очередь недоступна.
+        Возвращает ``False``, если очередь недоступна. Полевое изменение
+        в строке проходит impact-конвейер с режимом проекта по умолчанию.
         """
 
     def apply_resolved_field_edit(
@@ -118,8 +123,20 @@ class DocumentApi(Protocol):
         section: str,
         key: str,
         value: str,
+        *,
+        inheritance_mode: Optional[str] = None,
+        blocking_value: str = "",
     ) -> bool:
-        """Заменить или добавить поле в секции resolved-документа."""
+        """Заменить или добавить поле в секции resolved-документа.
+
+        ``inheritance_mode`` — явный режим шага (``ask``,
+        ``preserve_children``, ``propagate_children``); ``None`` берёт
+        настройку проекта ``inheritance_edit_policy``, при её отсутствии
+        действует ``preserve_children``. ``blocking_value`` — доменное
+        значение для наследников (например, ``"0.0"``). Приоритет:
+        явный режим шага > настройка проекта > встроенный
+        ``preserve_children``.
+        """
 
     def rename_resolved_field(
         self,
@@ -128,8 +145,15 @@ class DocumentApi(Protocol):
         old_key: str,
         new_key: str,
         value: str,
+        *,
+        inheritance_mode: Optional[str] = None,
+        blocking_value: str = "",
     ) -> bool:
-        """Переименовать поле, найдя его по секции и старому ключу."""
+        """Переименовать поле, найдя его по секции и старому ключу.
+
+        Необязательные ``inheritance_mode``/``blocking_value`` действуют
+        так же, как в :meth:`apply_resolved_field_edit`.
+        """
 
     def apply_resolved_field_edit_async(
         self,
@@ -138,12 +162,17 @@ class DocumentApi(Protocol):
         key: str,
         value: str,
         on_done=None,
+        *,
+        inheritance_mode: Optional[str] = None,
+        blocking_value: str = "",
     ) -> bool:
         """Поставить правку поля в фоновую очередь.
 
         ``on_done(ok, error)`` вызывается в UI-потоке после фиксации
         правки в документе. Возвращает ``False``, если очередь
-        недоступна и нужен синхронный путь.
+        недоступна и нужен синхронный путь. ``inheritance_mode`` и
+        ``blocking_value`` имеют тот же смысл и приоритет, что в
+        :meth:`apply_resolved_field_edit`.
         """
 
     def rename_resolved_field_async(
@@ -154,8 +183,15 @@ class DocumentApi(Protocol):
         new_key: str,
         value: str,
         on_done=None,
+        *,
+        inheritance_mode: Optional[str] = None,
+        blocking_value: str = "",
     ) -> bool:
-        """Фоновая версия :meth:`rename_resolved_field`."""
+        """Фоновая версия :meth:`rename_resolved_field`.
+
+        ``inheritance_mode`` и ``blocking_value`` действуют так же, как в
+        :meth:`apply_resolved_field_edit`.
+        """
 
     def apply_resolved_edits_async(
         self,
@@ -174,10 +210,40 @@ class DocumentApi(Protocol):
         undo/redo resolved-документа.
 
         ``edits`` — последовательность ``ResolvedFieldEdit`` с действиями
-        ``set``/``delete``; повтор ``(section, key)`` запрещён.
+        ``set``/``delete``; повтор ``(section, key)`` запрещён. У каждого
+        шага может быть свой ``inheritance_mode``/``blocking_value``:
+        приоритет явного режима шага > настройка проекта
+        ``inheritance_edit_policy`` > встроенный ``preserve_children``;
+        ``None`` в режиме означает настройку проекта.
         ``on_progress(done, total, message)`` и ``on_done(ok, error)``
         вызываются в UI-потоке. Возвращается handle с ``cancel()`` или
         ``None``, если операцию нельзя поставить в очередь.
+        """
+
+    def analyze_resolved_edits_async(
+        self,
+        tab_id: str,
+        edits: Sequence[ResolvedFieldEdit],
+        *,
+        on_done=None,
+    ) -> bool:
+        """Проанализировать влияние правок resolved-документа без записи.
+
+        Только предпросмотр: живой resolved-документ, черновик и стек
+        undo/redo не изменяются. Тяжёлый impact-анализ по актуальной
+        семантической модели/provenance документа и виртуальному
+        состоянию выполняется в фоновой задаче вне UI-потока.
+        ``on_done(report, error)`` вызывается в UI-потоке с
+        ``Optional[ResolvedImpactReport]`` и ``Optional[str]`` (ошибка
+        либо ``None``). Возвращает ``False``, если задачу нельзя
+        поставить в очередь.
+
+        Режим шага: явный ``ResolvedFieldEdit.inheritance_mode`` >
+        настройка проекта ``inheritance_edit_policy`` > встроенный
+        ``preserve_children``; ``None`` означает настройку проекта.
+        Сырые правки resolved-текста (``apply_resolved_line_edit*``)
+        используют режим проекта по умолчанию, а полевое изменение в них
+        разбирается тем же impact-конвейером.
         """
 
     def undo_resolved_document(self, tab_id: str) -> bool:
@@ -204,11 +270,18 @@ class DocumentApi(Protocol):
         current_text: str,
         line_sources: Sequence[Optional[LineSource]] = (),
         line_edit: Optional[ResolvedLineEdit] = None,
+        sections: Sequence[ResolvedSection] = (),
     ) -> bool:
         """Обновить resolved-черновик проекта (без записи в оригинал).
 
         ``line_edit`` позволяет обновить уже открытую resolved-вкладку
         точечно, не заменяя весь текст (он может быть в десятки мегабайт).
+        ``sections`` — семантическая модель/provenance для текущего
+        resolved-текста (из ``assemble_resolved(..., include_sections=True)``);
+        пустая последовательность означает недоступность модели или её
+        отсутствие у не-LTX документа. Provenance сохраняется в текущем
+        формате resolved-черновика проекта (версия 5, без миграции) и
+        обязательна для LTX-семантических правок.
         """
 
     def sync_resolved_tab(
@@ -230,6 +303,7 @@ class DocumentApi(Protocol):
         line_number: Optional[int] = None,
         request_id: Optional[int] = None,
         document_format: Optional[str] = None,
+        sections: Sequence[ResolvedSection] = (),
     ) -> bool:
         """Открыть (или сфокусировать) вкладку resolved-вида.
 
@@ -237,7 +311,11 @@ class DocumentApi(Protocol):
         ``document_format`` — ``"ltx"``/``"xml"``; ``None`` определяется
         по пути. ``request_id`` связывает событие ``FILE_OPENED`` с
         запросом; асинхронный обработчик передаёт id из
-        ``ctx.ui.current_file_request_id()``. Возвращает ``True``, если
+        ``ctx.ui.current_file_request_id()``. ``sections`` — начальная
+        семантическая модель/provenance из
+        ``assemble_resolved(..., include_sections=True)``; пустая
+        последовательность означает, что модель недоступна или будет
+        построена/пересчитана платформой. Возвращает ``True``, если
         вкладка открыта или активирована.
         """
 

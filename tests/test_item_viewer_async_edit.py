@@ -6,12 +6,12 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from tests.support import SRC  # noqa: F401
+from tests.item_domain_support import make_viewer_feature
 
 from tests.qt_support import qapp
 from sdk.features.items import ItemEntry, ItemField
-from sdk.features.documents import ResolvedDraftInfo
+from sdk.features.documents import ResolvedDraftInfo, ResolvedFieldEdit
 from ui.bus import EventBus
-from ui.platform.sdk_bridge import ItemCatalogApiAdapter
 from modules.item_browser.item_viewer import ItemCardView, ItemViewerFeature
 
 _app = qapp()
@@ -59,6 +59,7 @@ class _Documents:
         self.calls = []
         self.pending = []
         self.started = []
+        self.batch_started = []
 
     def has_resolved_document(self, tab_id):
         return True
@@ -98,6 +99,9 @@ class _Documents:
         key,
         value,
         on_done=None,
+        *,
+        inheritance_mode=None,
+        blocking_value="",
     ):
         self.started.append(("field", section, key, value))
         self.pending.append((section, key, value, on_done))
@@ -125,10 +129,28 @@ class _Documents:
         new_key,
         value,
         on_done=None,
+        *,
+        inheritance_mode=None,
+        blocking_value="",
     ):
         self.started.append(("rename", section, new_key, value))
         self.pending.append((section, new_key, value, on_done))
         return True
+
+    def apply_resolved_edits_async(
+        self,
+        tab_id,
+        edits,
+        *,
+        on_done=None,
+        on_progress=None,
+        owner=None,
+    ):
+        edits = tuple(edits)
+        self.batch_started.append((tab_id, edits))
+        if on_done is not None:
+            on_done(True, None)
+        return object()
 
     def complete_next(self, ok=True):
         section, key, value, on_done = self.pending.pop(0)
@@ -174,6 +196,9 @@ class _Services:
             overlay=overlay,
         )
 
+    def item_entry(self, tab_id, section):
+        raise AssertionError("синхронная сборка не должна вызываться")
+
 
 class _Tasks:
     """Запоминает фоновые задачи, чтобы тест сам их выполнил."""
@@ -208,7 +233,7 @@ class _Ctx:
         self.services = _Services()
         self.events = EventBus()
         self.documents = documents
-        self.items = ItemCatalogApiAdapter(self.services, ui)
+        self.items = self.services
         self.projects = ui
         self.paths = SimpleNamespace(
             key=lambda value: str(Path(value)).lower(),
@@ -236,7 +261,7 @@ class AsyncFieldQueueTest(unittest.TestCase):
         self.ui = _Ui()
         self.documents = _Documents()
         self.tasks = _Tasks()
-        self.feature = ItemViewerFeature(
+        self.feature = make_viewer_feature(
             _Ctx(self.ui, self.documents, self.tasks),
             _Session(),
         )
@@ -271,7 +296,7 @@ class AsyncFieldQueueTest(unittest.TestCase):
         self.assertEqual(len(self.card.entries), 1)
         self.assertEqual(self.card.entries[0].field("kind"), "i_med")
 
-    def test_known_field_line_goes_through_targeted_line_edit(self):
+    def test_known_field_line_still_uses_canonical_semantic_field_edits(self):
         self.feature._entry_by_section["item"] = ItemEntry(
             section="item",
             fields=(ItemField("kind", "i_food", 2),),
@@ -290,13 +315,40 @@ class AsyncFieldQueueTest(unittest.TestCase):
             )
         )
 
+        # Известный номер строки не превращает правку поля в сырую
+        # line-edit: модуль идёт через семантические входы платформы.
         self.assertEqual(
             self.documents.started,
             [
-                ("line", "item", 2, "kind = i_med"),
-                ("line", "item", 2, "item_kind = i_heavy"),
+                ("field", "item", "kind", "i_med"),
+                ("rename", "item", "item_kind", "i_heavy"),
             ],
         )
+        self.assertFalse(
+            [call for call in self.documents.started if call[0] == "line"]
+        )
+
+    def test_delete_field_uses_batch_resolved_edits_async(self):
+        self.assertTrue(
+            self.feature._delete_field("tab", "item", "cost")
+        )
+        self.assertEqual(
+            self.documents.batch_started,
+            [
+                (
+                    "tab",
+                    (
+                        ResolvedFieldEdit(
+                            "item",
+                            "cost",
+                            "delete",
+                            "",
+                        ),
+                    ),
+                ),
+            ],
+        )
+        self.assertEqual(self.documents.started, [])
 
     def test_module_has_no_local_field_queue_and_delegates_platform(self):
         self.assertFalse(hasattr(self.feature, "_field_jobs"))
@@ -346,7 +398,7 @@ class AsyncQueueBackendTest(unittest.TestCase):
         self.ui = _Ui()
         self.documents = _Documents()
         self.tasks = _Tasks()
-        self.feature = ItemViewerFeature(
+        self.feature = make_viewer_feature(
             _Ctx(self.ui, self.documents, self.tasks),
             _Session(),
         )
@@ -421,13 +473,13 @@ class AsyncQueueBackendTest(unittest.TestCase):
 
 class DeferredCardRefreshTest(unittest.TestCase):
     def _entry(self, name="Старое имя"):
-        from sdk.features.items import LocalizationString
+        from sdk.features.localization import LocalizationEntry
 
         return ItemEntry(
             section="item",
             fields=(ItemField("kind", "i_food", 2),),
             name_text=name,
-            name_source=LocalizationString(
+            name_source=LocalizationEntry(
                 "st_name",
                 name,
                 Path("text/rus/ru.xml"),

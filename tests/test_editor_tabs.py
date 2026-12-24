@@ -478,7 +478,227 @@ class EditorTabsOpenPublishTest(unittest.TestCase):
 
         self.assertIs(tabs.get_tab("base.raw:a.ltx"), first)
         self.assertEqual(first.text(), "[a2]\n")
-        self.assertEqual(tabs.tabText(tabs.indexOf(first)), "A2")
+        self.assertEqual(
+            tabs.tabText(tabs.indexOf(first)),
+            "[read-only] A2",
+        )
+
+    def test_raw_ltx_is_editable_only_when_project_allows(self):
+        tabs = EditorTabs(can_edit=lambda: False)
+        self.addCleanup(tabs.deleteLater)
+        tabs.show_text(
+            "[a]\nx = 1\n",
+            "[Raw]a.ltx",
+            readonly=False,
+            source_path="a.ltx",
+            tab_id="base.raw:a.ltx",
+        )
+        raw_tab = tabs.get_tab("base.raw:a.ltx")
+        self.assertTrue(raw_tab.editor.isReadOnly())
+        self.assertEqual(
+            tabs.tabText(tabs.indexOf(raw_tab)),
+            "[read-only] [Raw]a.ltx",
+        )
+
+        tabs._can_edit = lambda: True
+        tabs.set_editable(True)
+        self.assertFalse(raw_tab.editor.isReadOnly())
+        self.assertEqual(
+            tabs.tabText(tabs.indexOf(raw_tab)),
+            "[Raw]a.ltx",
+        )
+        tabs.set_tab_invalidated(
+            "base.raw:a.ltx",
+            True,
+            "Ожидает переназначения",
+        )
+        self.assertTrue(raw_tab.editor.isReadOnly())
+        self.assertEqual(
+            tabs.tabText(tabs.indexOf(raw_tab)),
+            "[read-only] [Raw]a.ltx",
+        )
+        tabs.set_tab_invalidated("base.raw:a.ltx", False)
+        self.assertFalse(raw_tab.editor.isReadOnly())
+        self.assertEqual(
+            tabs.tabText(tabs.indexOf(raw_tab)),
+            "[Raw]a.ltx",
+        )
+
+    def test_invalidated_raw_tab_stays_readonly_after_show_text(self):
+        tabs = EditorTabs(can_edit=lambda: True)
+        self.addCleanup(tabs.deleteLater)
+        tabs.show_text(
+            "[a]\nx = 1\n",
+            "[Raw]a.ltx",
+            readonly=False,
+            source_path="a.ltx",
+            tab_id="base.raw:a.ltx",
+        )
+        raw = tabs.get_tab("base.raw:a.ltx")
+        self.assertFalse(raw.editor.isReadOnly())
+
+        tabs.set_tab_invalidated(
+            "base.raw:a.ltx",
+            True,
+            "Ожидает переназначения",
+        )
+        self.assertTrue(raw.editor.isReadOnly())
+        self.assertEqual(
+            tabs.tabText(tabs.indexOf(raw)),
+            "[read-only] [Raw]a.ltx",
+        )
+
+        # Повторный show_text и повторный open_tab не снимают запрет,
+        # пока вкладка инвалидирована.
+        tabs.show_text(
+            "[a]\nx = 2\n",
+            "[Raw]a.ltx",
+            readonly=False,
+            source_path="a.ltx",
+            tab_id="base.raw:a.ltx",
+        )
+        self.assertTrue(raw.editor.isReadOnly())
+        self.assertEqual(
+            tabs.tabText(tabs.indexOf(raw)),
+            "[read-only] [Raw]a.ltx",
+        )
+        self.assertTrue(
+            tabs.open_tab(
+                "base.raw:a.ltx",
+                "[Raw]a.ltx",
+                raw,
+                source_path="a.ltx",
+            )
+        )
+        self.assertTrue(raw.editor.isReadOnly())
+        self.assertEqual(
+            tabs.tabText(tabs.indexOf(raw)),
+            "[read-only] [Raw]a.ltx",
+        )
+
+        tabs.set_tab_invalidated("base.raw:a.ltx", False)
+        self.assertFalse(raw.editor.isReadOnly())
+        self.assertEqual(
+            tabs.tabText(tabs.indexOf(raw)),
+            "[Raw]a.ltx",
+        )
+
+    def test_invalidated_default_tab_stays_readonly_after_open_file(self):
+        tabs = EditorTabs(can_edit=lambda: True)
+        self.addCleanup(tabs.deleteLater)
+        editor = tabs.ensure_default_tab()
+        self.assertFalse(editor.is_editable)
+        tabs.set_tab_invalidated(
+            DEFAULT_TAB_ID,
+            True,
+            "Ожидает переназначения",
+        )
+
+        self.assertTrue(
+            tabs.open_file("a.ltx", text="[a]\nx = 1\n")
+        )
+        self.assertTrue(editor.editor.isReadOnly())
+        self.assertEqual(
+            tabs.tabText(tabs.indexOf(editor)),
+            "[read-only] a.ltx",
+        )
+
+        tabs.set_tab_invalidated(DEFAULT_TAB_ID, False)
+        self.assertFalse(editor.editor.isReadOnly())
+        self.assertEqual(
+            tabs.tabText(tabs.indexOf(editor)),
+            "a.ltx",
+        )
+
+    def test_invalidated_tab_keeps_readonly_content_after_restore(self):
+        tabs = EditorTabs(can_edit=lambda: True)
+        self.addCleanup(tabs.deleteLater)
+        tabs.show_text(
+            "[a]\nx = 1\n",
+            "[Raw]a.ltx",
+            readonly=True,
+            source_path="a.ltx",
+            tab_id="base.raw:a.ltx",
+        )
+        raw = tabs.get_tab("base.raw:a.ltx")
+        self.assertTrue(raw.editor.isReadOnly())
+
+        tabs.set_tab_invalidated(
+            "base.raw:a.ltx",
+            True,
+            "Ожидает переназначения",
+        )
+        tabs.set_tab_invalidated("base.raw:a.ltx", False)
+        self.assertTrue(raw.editor.isReadOnly())
+        self.assertFalse(raw.is_editable)
+        self.assertEqual(
+            tabs.tabText(tabs.indexOf(raw)),
+            "[read-only] [Raw]a.ltx",
+        )
+        self.assertTrue(
+            tabs.open_tab(
+                "base.raw:a.ltx",
+                "[Raw]a.ltx",
+                raw,
+                source_path="a.ltx",
+            )
+        )
+        self.assertTrue(raw.editor.isReadOnly())
+        self.assertEqual(
+            tabs.tabText(tabs.indexOf(raw)),
+            "[read-only] [Raw]a.ltx",
+        )
+
+    def test_readonly_tag_follows_editable_state(self):
+        from ui.editor import ResolvedView
+
+        tabs = EditorTabs(can_edit=lambda: True)
+        self.addCleanup(tabs.deleteLater)
+        tabs.show_text(
+            "[a]\n",
+            "[Raw]a.ltx",
+            readonly=True,
+            source_path="a.ltx",
+            tab_id="base.raw:a.ltx",
+        )
+        raw_tab = tabs.get_tab("base.raw:a.ltx")
+        self.assertEqual(
+            tabs.tabText(tabs.indexOf(raw_tab)),
+            "[read-only] [Raw]a.ltx",
+        )
+        self.assertEqual(
+            tabs.session_tabs()[0]["title"],
+            "[Raw]a.ltx",
+        )
+
+        view = ResolvedView()
+        self.addCleanup(view._lexer_scheduler.stop)
+        tabs.open_tab(
+            "base.resolved:a.ltx",
+            "[Res]a.ltx",
+            view,
+            source_path="a.ltx",
+        )
+        self.assertEqual(
+            tabs.tabText(tabs.indexOf(view)),
+            "[read-only] [Res]a.ltx",
+        )
+
+        view.set_editable(True)
+        self.assertEqual(
+            tabs.tabText(tabs.indexOf(view)),
+            "[Res]a.ltx",
+        )
+        tabs.set_tab_dirty("base.resolved:a.ltx", True)
+        self.assertEqual(
+            tabs.tabText(tabs.indexOf(view)),
+            "* [Res]a.ltx",
+        )
+        view.set_editable(False)
+        self.assertEqual(
+            tabs.tabText(tabs.indexOf(view)),
+            "* [read-only] [Res]a.ltx",
+        )
 
 
 if __name__ == "__main__":

@@ -156,7 +156,3 @@ def is_basic_value(value) -> bool:
         return int(value) in _BASIC_VALUES
     except (TypeError, ValueError):
         return False
-
-
-def entries_for_combo(extended=False):
-    return EXTENDED_SOUND_TYPES if extended else BASIC_SOUND_TYPES

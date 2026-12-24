@@ -10,7 +10,6 @@ from .dragdrop import (
     encode_item_section,
 )
 from .models import (
-    ItemCardRequest,
     ItemCatalog,
     ItemCreationPlan,
     ItemEntry,
@@ -21,8 +20,6 @@ from .models import (
     ItemTextFieldEdit,
     ItemWeaponScopeGroup,
     ItemWeaponScopeVariant,
-    LocalizationString,
-    TextureRegion,
 )
 
 __all__ = [
@@ -32,7 +29,6 @@ __all__ = [
     "ItemSectionData",
     "decode_item_section",
     "encode_item_section",
-    "ItemCardRequest",
     "ItemCatalog",
     "ItemCreationPlan",
     "ItemEntry",
@@ -43,6 +39,4 @@ __all__ = [
     "ItemTextFieldEdit",
     "ItemWeaponScopeGroup",
     "ItemWeaponScopeVariant",
-    "LocalizationString",
-    "TextureRegion",
 ]

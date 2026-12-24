@@ -14,8 +14,10 @@ from app.documents import (
     RedoIntent,
     ResolvedDocumentSession,
     UndoIntent,
-    prepare_field_batch_target_job,
-    prepare_field_edits_batch,
+    prepare_impact_batch_target,
+    prepare_impact_batch_target_job,
+    prepared_field_batch_from_target,
+    sections_from_sdk,
 )
 from core.api.documents import edit_ltx_field
 from core.patching.ltx.document import (
@@ -23,7 +25,11 @@ from core.patching.ltx.document import (
     apply_line_operations_to_sources,
     plan_ltx_field_batch,
 )
-from sdk.features.documents import ResolvedFieldEdit
+from sdk.features.documents import (
+    ResolvedFieldEdit,
+    ResolvedSection,
+    ResolvedSectionValue,
+)
 from ui.bus import EventBus
 from ui.editor import ResolvedView
 from ui.editor_tabs import EditorTabs
@@ -124,6 +130,50 @@ TEXT = "[a]\nkind = i_food\ncost = 10\nitems = a, b\n[b]\nkind = i_food\ncost = 
 SOURCES = ("s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7")
 
 
+def _batch_sections():
+    a = ResolvedSection(
+        "a",
+        (),
+        (
+            ResolvedSectionValue("kind", "i_food", "a", "", ("a",)),
+            ResolvedSectionValue("cost", "10", "a", "", ("a",)),
+            ResolvedSectionValue("items", "a, b", "a", "", ("a",)),
+        ),
+    )
+    b = ResolvedSection(
+        "b",
+        (),
+        (
+            ResolvedSectionValue("kind", "i_food", "b", "", ("b",)),
+            ResolvedSectionValue("cost", "20", "b", "", ("b",)),
+        ),
+    )
+    return (a, b)
+
+
+def _large_sections():
+    return (
+        ResolvedSection(
+            "a",
+            (),
+            (
+                ResolvedSectionValue(
+                    "cost", "10", "a", "", ("a",)
+                ),
+            ),
+        ),
+    )
+
+
+def _prepared_batch(text, sources, edits, sections=None):
+    target = prepare_impact_batch_target(
+        text,
+        sections_from_sdk(sections or _batch_sections()),
+        edits,
+    )
+    return prepared_field_batch_from_target(target, text, sources)
+
+
 class BatchEngineTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -187,7 +237,7 @@ class BatchEngineTest(unittest.TestCase):
             )
 
     def test_session_batch_apply_undo_redo_one_step(self):
-        prepared = prepare_field_edits_batch(
+        prepared = _prepared_batch(
             TEXT,
             SOURCES,
             (
@@ -223,7 +273,7 @@ class BatchEngineTest(unittest.TestCase):
             line_sources=SOURCES,
             persist=lambda _document: False,
         )
-        prepared = prepare_field_edits_batch(
+        prepared = _prepared_batch(
             TEXT,
             SOURCES,
             (("a", "cost", "set", "50"),),
@@ -233,17 +283,20 @@ class BatchEngineTest(unittest.TestCase):
         self.assertEqual(document.line_sources, SOURCES)
 
     def test_process_target_has_no_source_map(self):
-        target = prepare_field_batch_target_job(
+        target = prepare_impact_batch_target_job(
             (
                 TEXT,
+                sections_from_sdk(_batch_sections()),
                 (("a", "cost", "set", "50"),),
+                "preserve_children",
+                None,
             )
         )
         self.assertIn("cost = 50", target.new_text)
         self.assertTrue(target.line_ops)
 
     def test_replace_only_batch_preserves_line_sources_identity(self):
-        prepared = prepare_field_edits_batch(
+        prepared = _prepared_batch(
             TEXT,
             SOURCES,
             (
@@ -278,7 +331,7 @@ class BatchEngineTest(unittest.TestCase):
         )
         view.set_editable(True)
         view.bind_document(document)
-        prepared = prepare_field_edits_batch(
+        prepared = _prepared_batch(
             TEXT,
             SOURCES,
             (
@@ -321,15 +374,40 @@ class BatchPlatformAsyncTest(unittest.TestCase):
         self.window = _Window()
         self.api.window = self.window
         self.api.project.create("batch", save_mode="root")
-        self.api._forest = object()
+        self.api.workspace.set_forest(object())
         self.tab_id = "base.resolved:system.ltx"
         self.root = root / "system.ltx"
+        self.owner_a = root / "a.ltx"
+        self.owner_b = root / "b.ltx"
+        self.owner_a.write_bytes(
+            "[a]\nkind = i_food\ncost = 10\nitems = a, b\n"
+            .replace("\n", "\r\n")
+            .encode("cp1251")
+        )
+        self.owner_b.write_bytes(
+            "[b]\nkind = i_food\ncost = 20\n"
+            .replace("\n", "\r\n")
+            .encode("cp1251")
+        )
+        source_a = SimpleNamespace(path=self.owner_a)
+        source_b = SimpleNamespace(path=self.owner_b)
+        sources = (
+            source_a,
+            source_a,
+            source_a,
+            source_a,
+            source_b,
+            source_b,
+            source_b,
+            source_b,
+        )
         self.api.open_resolved_tab(
             self.tab_id,
             "[Res]system.ltx",
             TEXT,
-            SOURCES,
+            sources,
             self.root,
+            sections=_batch_sections(),
         )
         self.document = self.api.resolved_document(self.tab_id)
 
@@ -355,6 +433,15 @@ class BatchPlatformAsyncTest(unittest.TestCase):
         self.assertIn("cost = 60", self.document.current_text)
         view = self.window.editor.get_tab(self.tab_id)
         self.assertEqual(view.text(), self.document.current_text)
+        self.assertEqual(self.api.project.active.resolved_drafts, {})
+        self.assertIn(
+            "cost = 50",
+            self.api.project.get_draft(self.owner_a).current_text,
+        )
+        self.assertIn(
+            "cost = 60",
+            self.api.project.get_draft(self.owner_b).current_text,
+        )
         self.assertTrue(self.api.undo_resolved_document(self.tab_id))
         self.assertEqual(view.text(), TEXT)
 
@@ -391,13 +478,21 @@ class BatchPlatformAsyncTest(unittest.TestCase):
     def test_large_batch_uses_process_without_sources_in_payload(self):
         tab_id = "base.resolved:large.ltx"
         large = "[a]\ncost = 10\n" + ("\n" * 400_000)
-        sources = tuple([None] * (large.count("\n") + 1))
+        owner_path = Path(self._tmp.name) / "large.ltx"
+        owner_path.write_bytes(
+            "[a]\ncost = 10\n".replace("\n", "\r\n").encode("cp1251")
+        )
+        owner_source = SimpleNamespace(path=owner_path)
+        sources = (owner_source, owner_source) + (None,) * (
+            large.count("\n") + 1 - 2
+        )
         self.api.open_resolved_tab(
             tab_id,
             "[Res]large.ltx",
             large,
             sources,
-            Path(self._tmp.name) / "large.ltx",
+            owner_path,
+            sections=_large_sections(),
         )
         self.api.process_executor = _RecordingExecutor()
         done = []
@@ -411,13 +506,17 @@ class BatchPlatformAsyncTest(unittest.TestCase):
         executor = self.api.process_executor
         self.assertEqual(len(executor.calls), 1)
         worker, jobs = executor.calls[0]
-        self.assertIs(worker, prepare_field_batch_target_job)
-        self.assertEqual(len(jobs[0]), 2)
+        self.assertIs(worker, prepare_impact_batch_target_job)
+        self.assertEqual(len(jobs[0]), 5)
         self.assertNotIn(sources, jobs[0])
         self.assertEqual(done, [(True, None)])
         self.assertIn("cost = 77", self.api.resolved_document(
             tab_id
         ).current_text)
+        self.assertIn(
+            "cost = 77",
+            self.api.project.get_draft(owner_path).current_text,
+        )
 
     def test_adapter_forwards_batch_contract(self):
         calls = []

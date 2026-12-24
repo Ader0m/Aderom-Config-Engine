@@ -11,7 +11,7 @@ from typing import Optional
 from runtime_guard import heavy_operation
 
 from core.patching.ltx.document import parse_key_line, parse_section_header
-from core.tools.cache import ObjectCache, file_stamp
+from core.tools.cache import file_stamp
 from core.tools.fs import (
     TEXT_FILE_SUFFIXES,
     normalize_path,
@@ -204,22 +204,18 @@ class ReferenceGraphBuilder:
         self._cache_service = cache_service
         self._fallback_cache = DisabledCache()
         if cache_service is not None:
-            # Файловый кэш графа — отдельный backend общего CacheService:
-            # ключи включают file stamp, поэтому смена файла не требует
-            # ручной инвалидации.
-            self._graph_file_cache = ObjectCache(max_entries=512)
-            cache_service.register_backend(
+            # Файловый кэш графа и кэш секций — namespace'ы общего
+            # CacheService: политику backend'ов задаёт платформа.
+            cache_service.configure_namespace(
                 GRAPH_FILE_NAMESPACE,
-                self._graph_file_cache,
+                storage="memory",
+                max_entries=512,
             )
-            self._graph_cache = ObjectCache(max_entries=64)
-            cache_service.register_backend(
+            cache_service.configure_namespace(
                 GRAPH_SECTION_NAMESPACE,
-                self._graph_cache,
+                storage="memory",
+                max_entries=64,
             )
-        else:
-            self._graph_file_cache = None
-            self._graph_cache = None
 
     def clear_cache(self):
         """Сбросить кэш построенных графов; file-cache остаётся по stamp."""
@@ -1074,13 +1070,6 @@ class ReferenceGraphBuilder:
 
         return assets
 
-    def _find_icons_texture(self, lines, start_idx):
-        """Совместимость: первая ссылка icons_texture в теле секции."""
-        for kind, raw_ref, match in self._find_section_assets(lines, start_idx):
-            if kind == "texture":
-                return raw_ref, match
-        return None, None
-
     @staticmethod
     def _texture_display_name(raw_ref: str) -> str:
         """Имя файла dds из пути: ui\\ui_icon.dds -> ui_icon.dds"""
@@ -1092,7 +1081,11 @@ class ReferenceGraphBuilder:
     def _make_asset_node(self, forest, kind, raw_ref, match,
                          file_path, resolved=False) -> GraphNode:
         """Узел ресурса секции: текстура (.dds) или визуальная модель (.ogf)."""
-        target = self._resolve_asset_path(forest, kind, raw_ref)
+        target = resolve_asset_path(
+            getattr(forest, "scan_dir", None),
+            kind,
+            raw_ref,
+        )
         # .ogf-модели обычно упакованы в игровые архивы и не открываются
         # внешней программой, поэтому физический путь для них не ищем.
         physical = (
@@ -1121,15 +1114,6 @@ class ReferenceGraphBuilder:
         normalized = str(raw_ref).replace("\\", "/")
         return normalized.rsplit("/", 1)[-1] or str(raw_ref)
 
-    @staticmethod
-    def _resolve_asset_path(forest, kind, raw_ref):
-        """Полный путь к dds/ogf относительно корня VFS."""
-        return resolve_asset_path(
-            getattr(forest, "scan_dir", None),
-            kind,
-            raw_ref,
-        )
-
     def _is_declaration(self, line: str, section: str) -> bool:
         """Проверяет, является ли строка объявлением секции."""
         header = parse_section_header(
@@ -1144,10 +1128,6 @@ class ReferenceGraphBuilder:
         )
 
     # ------------------------------------------------------------ сканирование .ltx
-
-    def _scan_ltx_file(self, file_path: Path, section: str) -> list[MatchInfo]:
-        """Сканирует .ltx файл на совпадения."""
-        return self._scan_vfs_file(file_path, section)
 
     def _scan_ltx_text(self, text: str, section: str) -> list[MatchInfo]:
         """Сканирует текст LTX (исходный или итоговый) на совпадения."""
@@ -1337,35 +1317,3 @@ class ReferenceGraphBuilder:
             return read_text_safe(file_path)
         except Exception:
             return None
-
-
-# ------------------------------------------------------------ совместимость
-
-def build_file_dependency_graph(forest):
-    """
-    Совместимость со старым API.
-    """
-    children = {}
-
-    for p in forest.files:
-        children[p] = list(forest.display_children.get(p, []))
-
-    return {
-        "roots": list(forest.roots),
-        "files": list(forest.files),
-        "children": children,
-        "parent": dict(forest.node_parent),
-        "subtree_counts": dict(forest.subtree_counts),
-        "include_children": {
-            k: set(v)
-            for k, v in getattr(forest, "include_children", {}).items()
-        },
-        "include_parents": {
-            k: set(v)
-            for k, v in getattr(forest, "include_parents", {}).items()
-        },
-        "dltx_attachments": {
-            k: set(v)
-            for k, v in getattr(forest, "dltx_attachments", {}).items()
-        },
-    }

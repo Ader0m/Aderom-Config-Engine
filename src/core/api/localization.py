@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 """Порт локализации: таблицы, сервис и индекс."""
 
-from core.catalogs.localization import LocalizationIndex
 from core.localization import (
     LOCALIZATION_VERSION,
     LocalizationEntry,
@@ -10,6 +9,13 @@ from core.localization import (
     append_localization_strings,
     edit_localization_text,
     localization_string_ids,
+    lookup_table,
+)
+from core.catalogs.localization import (
+    LocalizationIndex,
+    index_entry,
+    index_prefix,
+    index_text,
 )
 
 __all__ = [
@@ -20,5 +26,9 @@ __all__ = [
     "LocalizationTable",
     "append_localization_strings",
     "edit_localization_text",
+    "index_entry",
+    "index_prefix",
+    "index_text",
     "localization_string_ids",
+    "lookup_table",
 ]

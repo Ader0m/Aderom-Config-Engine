@@ -13,15 +13,19 @@ from core.patching.targets import resolve_patch_target
 from core.tools.cache import project_overlay_signature
 from core.tools.fs import (
     find_system_ltx,
+    forest_rel_path,
     game_root_from_scan_dir,
+    path_is_file as _path_is_file,
     read_bytes,
     read_text_safe,
     read_xml_text,
 )
+from core.tools.text import safe_filename_component as _safe_filename_component
 from core.tools.text_search import (
     DEFAULT_MAX_RESULT_FILES,
     search_text_files,
 )
+from core.tools.vfs import resolve_asset_path as _resolve_asset_path
 from core.tree.builder import add_virtual_file, remove_virtual_file
 from core.tree.query import search_nodes, sort_nodes
 
@@ -169,8 +173,8 @@ class TreeServices:
         )
 
     def rel_path(self, forest, path):
-        """Получить относительный путь файла."""
-        return forest.rel_paths.get(path, str(path))
+        """Получить относительный путь файла по единой политике VFS."""
+        return forest_rel_path(forest, path)
 
     def relative_path(self, forest, path):
         """Каноническое имя операции для SDK."""
@@ -211,6 +215,49 @@ class TreeServices:
     def read_xml_text(self, path):
         """Прочитать XML строго как windows-1251 (правило X-Ray)."""
         return read_xml_text(path)
+
+    def resolve_asset_path(self, scan_dir, kind, raw_ref):
+        """Найти VFS-файл ассета (текстура/модель) по ссылке LTX."""
+        return _resolve_asset_path(scan_dir, kind, raw_ref)
+
+    def file_exists(self, path) -> bool:
+        """Проверить, что путь указывает на существующий файл."""
+        return bool(_path_is_file(path))
+
+    def safe_filename_component(
+        self,
+        value,
+        fallback="",
+        *,
+        allow_spaces=False,
+    ):
+        """Безопасный компонент имени файла/тега."""
+        return _safe_filename_component(
+            value,
+            fallback,
+            allow_spaces=allow_spaces,
+        )
+
+    def forest_files(self, forest):
+        """Файлы дерева VFS (``forest.files``) с относительными путями.
+
+        Относительный путь вычисляет единая политика
+        :func:`core.tools.fs.forest_rel_path` (``forest.rel_paths`` →
+        путь относительно ``forest.scan_dir`` → имя файла). XML-список
+        леса сюда не входит: он не участвует в ранжировании/сканировании
+        LTX-домена.
+        """
+        raw_files = list(getattr(forest, "files", ()) or ())
+        result = []
+        seen = set()
+        for raw in raw_files:
+            path = Path(raw)
+            key = str(path)
+            if key in seen:
+                continue
+            seen.add(key)
+            result.append((path, forest_rel_path(forest, path)))
+        return tuple(result)
 
 
 __all__ = ["TreeServices"]

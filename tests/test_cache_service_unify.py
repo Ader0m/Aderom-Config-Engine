@@ -18,6 +18,12 @@ from app.projects import ProjectService
 from app.projects.assets import ProjectAssetRegistry
 from app.projects.readers import ProjectFileReaderRegistry
 from core.cache.service import CacheService
+from core.localization import (
+    LOCALIZATION_CHUNK_NAMESPACE,
+    LOCALIZATION_NAMESPACE,
+    LOCALIZATION_OVERLAY_NAMESPACE,
+    LocalizationService,
+)
 from core.catalogs.colors import ColorCatalog
 from core.catalogs.localization import LocalizationIndex
 from core.catalogs.sections import SectionCatalog
@@ -27,6 +33,11 @@ from core.resolver.service import ResolverService
 from core.tools import vfs
 from core.tools.paths import path_key
 from core.tree.builder import TreeBuilder
+from core.tree.graph import (
+    GRAPH_FILE_NAMESPACE,
+    GRAPH_SECTION_NAMESPACE,
+    ReferenceGraphBuilder,
+)
 from core.xml.resolver import XML_CACHE_VERSION, XmlResolver
 from core.xml.service import XmlResolveService
 from sdk.contracts import ProjectOverlay
@@ -543,6 +554,85 @@ class LegacySingleFlightAndManualCachesTest(unittest.TestCase):
             finally:
                 vfs.clear_cache()
                 vfs.configure_cache_service(cache)
+
+
+class NamespaceConfigurationPolicyTest(unittest.TestCase):
+    SERVICE_FILES = (
+        "core/localization.py",
+        "core/tools/vfs.py",
+        "core/tree/graph.py",
+        "core/patching/targets.py",
+        "app/patching/preview.py",
+    )
+
+    def test_services_configure_namespaces_through_cache_service(self):
+        for relative in self.SERVICE_FILES:
+            source = (ROOT / "src" / relative).read_text(encoding="utf-8")
+            with self.subTest(relative=relative):
+                self.assertNotIn("ObjectCache", source)
+                self.assertNotIn("register_backend", source)
+                self.assertIn("configure_namespace", source)
+
+    def test_internal_services_register_canonical_namespaces(self):
+        cache = CacheService()
+        previous_vfs = vfs._cache_service
+        previous_names = patch_targets._names_cache_service
+        try:
+            vfs.configure_cache_service(cache)
+            patch_targets.configure_cache_service(cache)
+            LocalizationService(cache_service=cache)
+            ReferenceGraphBuilder(cache_service=cache)
+            ProjectPreviewBuilder(
+                ProjectAssetRegistry(),
+                ProjectFileReaderRegistry(),
+                cache_service=cache,
+            )
+            namespaces = {
+                vfs.VFS_RESOLVE_NAMESPACE,
+                patch_targets.PATCH_NAMES_NAMESPACE,
+                LOCALIZATION_NAMESPACE,
+                LOCALIZATION_OVERLAY_NAMESPACE,
+                LOCALIZATION_CHUNK_NAMESPACE,
+                GRAPH_FILE_NAMESPACE,
+                GRAPH_SECTION_NAMESPACE,
+                ProjectPreviewBuilder.PREVIEW_CACHE_NAMESPACE,
+            }
+            self.assertTrue(
+                namespaces.issubset(cache.backend_stats().keys()),
+                namespaces - set(cache.backend_stats()),
+            )
+        finally:
+            vfs.configure_cache_service(previous_vfs)
+            patch_targets.configure_cache_service(previous_names)
+
+    def test_localization_namespace_keeps_disk_persistence(self):
+        with tempfile.TemporaryDirectory() as d:
+            cache_dir = Path(d) / "localization"
+            first = CacheService()
+            LocalizationService(
+                cache_dir=cache_dir,
+                cache_service=first,
+            )
+            first.set(
+                LOCALIZATION_NAMESPACE,
+                "table-key",
+                "table-value",
+                snapshot_id="s",
+            )
+
+            second = CacheService()
+            LocalizationService(
+                cache_dir=cache_dir,
+                cache_service=second,
+            )
+            self.assertEqual(
+                second.get(
+                    LOCALIZATION_NAMESPACE,
+                    "table-key",
+                    snapshot_id="s",
+                ),
+                "table-value",
+            )
 
 
 if __name__ == "__main__":

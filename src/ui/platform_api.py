@@ -17,7 +17,13 @@ from PyQt5.QtWidgets import (
     QMessageBox,
 )
 
-from sdk.features.projects import AssetDraftInfo, ProjectChanged
+from sdk.features.projects import (
+    AssetDraftInfo,
+    ProjectChanged,
+    ProjectSetting,
+    ProjectSettingChoice,
+)
+from sdk.kernel.registrations import RegistrationHandle
 from sdk.ui import DockSpec, TabSpec, WindowSpec
 from sdk.contracts import (
     AppPaths,
@@ -45,7 +51,14 @@ from .input_bindings import MouseBindingManager, ShortcutManager
 from .module_windows import ModuleWindowManager
 from .controllers.project_controller import ProjectControllerMixin
 from .controllers.project_save_queue import ProjectSaveQueue
-from .controllers.resolved import ResolvedDocumentMixin
+from .controllers.resolved import (
+    DEFAULT_INHERITANCE_MODE,
+    INHERITANCE_MODE_ASK,
+    INHERITANCE_MODE_PRESERVE,
+    INHERITANCE_MODE_PROPAGATE,
+    INHERITANCE_POLICY_SETTING_KEY,
+    ResolvedDocumentMixin,
+)
 from .controllers.section_card import SectionCardMixin
 from .platform.operations import OperationRegistry
 from .platform.registration import RegistrationHub
@@ -114,7 +127,6 @@ class PlatformApi(
         snapshot_service=None,
         operations=None,
         window_service=None,
-        items=None,
         app_settings=None,
         process_executor=None,
     ):
@@ -122,9 +134,9 @@ class PlatformApi(
         self.commands = commands
         self.tasks = tasks
         self.services = services
-        self.items = items
         self.paths = _coerce_paths(paths)
         self.hints = hints
+        self._module_loader = None
         self.window_service = window_service
         self.app_settings = app_settings or AppSettings()
         self.process_executor = process_executor
@@ -155,6 +167,33 @@ class PlatformApi(
         projects_dir = self.paths.projects_dir
         self.asset_types = ProjectAssetRegistry()
         self.project_setting_registry = ProjectSettingsRegistry()
+        self.project_setting_registry.register(
+            ProjectSetting(
+                key=INHERITANCE_POLICY_SETTING_KEY,
+                label="Изменение родителей",
+                kind="choice",
+                default=DEFAULT_INHERITANCE_MODE,
+                choices=(
+                    ProjectSettingChoice(
+                        value=INHERITANCE_MODE_PRESERVE,
+                        label="Сохранять значения наследников",
+                    ),
+                    ProjectSettingChoice(
+                        value=INHERITANCE_MODE_PROPAGATE,
+                        label="Применять значение к наследникам",
+                    ),
+                    ProjectSettingChoice(
+                        value=INHERITANCE_MODE_ASK,
+                        label="Ручной контроль",
+                    ),
+                ),
+                description=(
+                    "Режим по умолчанию для правок resolved-полей без "
+                    "явного режима шага."
+                ),
+            ),
+            owner="platform",
+        )
         self.file_readers = ProjectFileReaderRegistry()
         self.project = ProjectService(
             projects_dir,
@@ -243,7 +282,6 @@ class PlatformApi(
         commands.register("ui.editor_undo", self.request_editor_undo)
         commands.register("ui.editor_redo", self.request_editor_redo)
         commands.register("ui.editor_find", self.request_editor_find)
-        commands.register("ui.item_card_at_cursor", self.request_item_card_at_cursor)
 
 
     # -------------------------------------------------- запросы открытия
@@ -375,20 +413,6 @@ class PlatformApi(
         self._pending_file_actions.clear()
         self._pending_file_request_ids.clear()
 
-    # Совместимые алиасы: раньше лес и виртуальные пути жили прямо в
-    # PlatformApi. Теперь их владелец — WorkspaceSession.
-    @property
-    def _forest(self):
-        return self.workspace.forest
-
-    @_forest.setter
-    def _forest(self, value):
-        self.workspace.set_forest(value)
-
-    @property
-    def _virtual_paths(self):
-        return self.workspace.virtual_paths
-
     # -------------------------------------------------- регистрации (SDK)
     def register_menu(self, menu_title, label, callback, shortcut=None,
                       action=None, owner=None):
@@ -432,6 +456,130 @@ class PlatformApi(
     @property
     def file_actions(self):
         return self.registrations.file_actions
+
+    def register_editor_section_action(
+        self,
+        label,
+        handler,
+        shortcut=None,
+        predicate=None,
+        owner=None,
+    ):
+        """Зарегистрировать действие редактора над секцией под курсором."""
+        action_handle = self.registrations.register_editor_section_action(
+            label,
+            handler,
+            shortcut,
+            predicate,
+            owner=owner,
+        )
+        handles = [action_handle]
+        if shortcut:
+            handles.append(
+                self.register_shortcut(
+                    shortcut,
+                    lambda value=str(label): (
+                        self.run_editor_section_action(value)
+                    ),
+                    scope="editor",
+                    owner=owner,
+                )
+            )
+
+        def dispose():
+            for handle in reversed(handles):
+                handle.unsubscribe()
+
+        return RegistrationHandle(dispose, str(owner or ""))
+
+    @staticmethod
+    def _editor_section_predicate_allows(predicate, context):
+        if predicate is None:
+            return True
+        try:
+            return bool(predicate(context))
+        except Exception:
+            return False
+
+    def _iter_editor_section_actions(self, context, label=None):
+        """Единый отбор действий редактора по метке и predicate."""
+        wanted = None if label is None else str(label)
+        for action_label, handler, _shortcut, predicate in (
+            self.registrations.editor_section_actions
+        ):
+            text = str(action_label)
+            if wanted is not None and text != wanted:
+                continue
+            if not self._editor_section_predicate_allows(predicate, context):
+                if wanted is not None:
+                    return
+                continue
+            yield text, handler
+
+    def _execute_editor_section_action(self, label, handler, context):
+        try:
+            return bool(handler(context))
+        except Exception:
+            self.log(
+                "Ошибка действия редактора %s:\n%s"
+                % (label, traceback.format_exc())
+            )
+            return False
+
+    def editor_section_actions_for(self, context):
+        """Видимые модульные действия для контекста секции редактора."""
+        return tuple(
+            (
+                label,
+                lambda value=label, ctx=context: (
+                    self.run_editor_section_action(value, ctx)
+                ),
+            )
+            for label, _handler in self._iter_editor_section_actions(context)
+        )
+
+    def _current_editor_section_context(self):
+        if self.window is None:
+            return None
+        tabs = getattr(self.window, "editor", None)
+        if tabs is None:
+            return None
+        widget = tabs.currentWidget()
+        if widget is None:
+            return None
+        from .editor import ResolvedView
+
+        if not isinstance(widget, ResolvedView):
+            return None
+        return widget.editor_section_context()
+
+    def run_editor_section_action(self, label, context=None):
+        """Выполнить модульное действие редактора по метке."""
+        if context is None:
+            context = self._current_editor_section_context()
+        if context is None or not getattr(context, "section", ""):
+            return False
+        selected = next(
+            self._iter_editor_section_actions(context, label=label),
+            None,
+        )
+        if selected is None:
+            return False
+        _action_label, handler = selected
+        return self._execute_editor_section_action(label, handler, context)
+
+    def register_drop_mime(self, mime_type, owner=None):
+        return self.registrations.register_drop_mime(
+            mime_type,
+            owner=owner,
+        )
+
+    @property
+    def drop_mime_types(self):
+        return self.registrations.drop_mime_types
+
+    def accepts_drop_mime(self, mime_type):
+        return str(mime_type) in self.drop_mime_types
 
     @property
     def closing(self):
@@ -602,9 +750,25 @@ class PlatformApi(
 
 
     def has_forest(self):
-        return self._forest is not None
+        return self.workspace.forest is not None
 
     # -------------------------------------------------- настройки
+    def bind_module_loader(self, loader):
+        """Привязать загрузчик для отображаемых имён модулей."""
+        self._module_loader = loader
+
+    def module_title(self, module_id):
+        """Отображаемое имя модуля по его id (fallback — id)."""
+        module_id = str(module_id or "")
+        loader = self._module_loader
+        if loader is None or not module_id:
+            return module_id
+        record = loader.records.get(module_id)
+        if record is None:
+            return module_id
+        name = str(record.manifest.name or "").strip()
+        return name or module_id
+
     def show_app_settings(self):
         """Открыть общие настройки приложения."""
         if self.window is None:
@@ -1661,19 +1825,6 @@ class PlatformApi(
     def request_editor_find(self):
         if self.window is not None:
             self.window.editor.show_find()
-
-    def request_item_card_at_cursor(self):
-        """Открыть карточку предмета для resolved-вкладки под курсором."""
-        if self.window is None:
-            return False
-        tabs = getattr(self.window, "editor_tabs", None)
-        if tabs is None:
-            return False
-        widget = tabs.currentWidget()
-        opener = getattr(widget, "open_item_card_at_cursor", None)
-        if callable(opener):
-            return bool(opener())
-        return False
 
     def sort_file_tree_by_files_desc(self):
         """Платформенное действие над деревом, без знания SDK о виджете."""

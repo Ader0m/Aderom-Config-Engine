@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from tests.support import SRC  # noqa: F401
+from tests.item_domain_support import make_viewer_feature
 
 from PyQt5.QtCore import QItemSelectionModel, Qt
 from PyQt5.QtTest import QTest
@@ -685,7 +686,7 @@ class StandaloneWindowSelectionTest(unittest.TestCase):
 class FeatureMultiEditIntegrationTest(unittest.TestCase):
     def setUp(self):
         self.ctx = _Ctx()
-        self.feature = ItemViewerFeature(self.ctx, session=None)
+        self.feature = make_viewer_feature(self.ctx, session=None)
         self.addCleanup(self.feature.close)
         self.feature._project_id = "p1"
         self.feature._tab_id = "base.resolved:system.ltx"

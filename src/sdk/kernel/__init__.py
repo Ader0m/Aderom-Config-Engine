@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Ядро SDK: модуль, контекст, регистрации, версия, capabilities."""
 
-from .api import CommandApi, EventApi, TaskApi
+from .api import CommandApi, EventApi, TaskApi, TaskCancelled
 from .capabilities import (
     CapabilitiesApi,
     Capability,
@@ -56,6 +56,7 @@ __all__ = [
     "is_stable",
     "CoreApi",
     "TaskApi",
+    "TaskCancelled",
     "EventApi",
     "CommandApi",
 ]
